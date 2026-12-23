@@ -91,6 +91,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd files && sha256sum windows/* linux/*.tar.gz | sed 's|  .*/|  |' > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" windows/* linux/*.tar.gz SHA256SUMS.txt \
-            --repo "$GITHUB_REPOSITORY" --draft --title "Kutta 3D $GITHUB_REF_NAME" --generate-notes
+          mkdir out
+          find files -name '*.exe' -o -name '*.zip' -o -name '*.tar.gz' | xargs -I{} cp {} out/
+          cd out && test "$(ls | wc -l)" = 3
+          sha256sum * > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt .
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Kutta 3D ${GITHUB_REF_NAME#v}" --generate-notes
