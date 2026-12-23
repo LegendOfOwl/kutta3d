@@ -1,4 +1,4 @@
-//! Every user-visible string goes through here: Turkish by default, English on request.
+//! Every user-visible string goes through here, in Turkish and English.
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum Lang {
@@ -13,6 +13,16 @@ impl Lang {
             Lang::Turkish => turkish,
             Lang::English => english,
         }
+    }
+
+    /// Turkish on a Turkish system, English everywhere else.
+    pub fn of_system() -> Lang {
+        Lang::of_locale(&system_locale())
+    }
+
+    fn of_locale(name: &str) -> Lang {
+        let language = name.split(['-', '_', '.', '@']).next().unwrap_or("");
+        if language.eq_ignore_ascii_case("tr") { Lang::Turkish } else { Lang::English }
     }
 
     pub fn other(self) -> Lang {
@@ -89,5 +99,42 @@ impl Message {
     /// For a dialog that comes before anybody could choose a language.
     pub fn both(&self) -> String {
         format!("{}\n\n{}", self.turkish, self.english)
+    }
+}
+
+/// Name of the language that the user chose for the system, like `tr-TR` or `en_US.UTF-8`.
+#[cfg(windows)]
+fn system_locale() -> String {
+    const LENGTH: usize = 85; // LOCALE_NAME_MAX_LENGTH
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+        fn LCIDToLocaleName(locale: u32, name: *mut u16, length: i32, flags: u32) -> i32;
+    }
+    let mut name = [0u16; LENGTH];
+    // SAFETY: the buffer has the length that is passed along.
+    let n = unsafe { LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), name.as_mut_ptr(), LENGTH as i32, 0) };
+    String::from_utf16_lossy(&name[..(n.max(1) - 1) as usize])
+}
+
+#[cfg(not(windows))]
+fn system_locale() -> String {
+    let set = |variable: &&str| std::env::var(variable).ok().filter(|v| !v.is_empty());
+    ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(set).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    #[test]
+    fn turkish_only_on_turkish_systems() {
+        for name in ["tr", "tr-TR", "tr_TR.UTF-8", "TR_tr"] {
+            assert_eq!(Lang::of_locale(name), Lang::Turkish, "{name}");
+        }
+        for name in ["", "C", "C.UTF-8", "en-US", "de_DE@euro", "tru-TR"] {
+            assert_eq!(Lang::of_locale(name), Lang::English, "{name}");
+        }
+        assert!(!cfg!(windows) || system_locale().len() >= 2);
     }
 }

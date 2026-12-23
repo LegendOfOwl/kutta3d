@@ -14,7 +14,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --release --locked -p k3d-aero -p k3d-geom
       - name: Build
@@ -33,7 +33,7 @@ jobs:
           if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
           & $iscc "/DAppVersion=$v" packaging\windows\kutta3d.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: |
@@ -45,7 +45,7 @@ jobs:
     # The oldest runner on offer, so that the program also starts on older systems.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal
       - name: Software Vulkan and a virtual screen, for the test only
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers xvfb libxkbcommon-x11-0
@@ -58,7 +58,7 @@ jobs:
           test -s shot.png
       - name: The window opens
         run: |
-          timeout 900 xvfb-run -a target/dist/kutta3d --cells 1 --script "wait 5; shot $PWD/window.png; quit"
+          timeout 900 xvfb-run -a target/dist/kutta3d --cells 1 --script "wait 60; shot $PWD/window.png; quit"
           test -s window.png
       - name: Package
         run: |
@@ -68,7 +68,7 @@ jobs:
           cp target/dist/kutta3d packaging/linux/kutta3d.desktop packaging/linux/install.sh packaging/icon/kutta3d.png README.md README.tr.md LICENSE* "$d/"
           chmod +x "$d/kutta3d" "$d/install.sh"
           tar czf "dist/$d.tar.gz" "$d"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: |
@@ -84,7 +84,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: files
       - name: Draft release, published by hand

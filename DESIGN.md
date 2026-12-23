@@ -6,7 +6,7 @@ Priority: *balanced*. It must look great and run in real time, and its forces ar
 against known cases, with deviations reported honestly. Never claim it is validated CFD.
 
 Machine: Windows 11, RTX 4080 Laptop (12 GB) plus an Intel iGPU, i7-13650HX, 16 GB RAM.
-UI language: Turkish by default, English switchable. Code and comments: English.
+UI language: Turkish on Turkish systems, English elsewhere, switchable. Code and comments: English.
 
 ## Workspace
 

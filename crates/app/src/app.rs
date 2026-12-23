@@ -180,7 +180,7 @@ impl Studio {
         let tuner = measure.then(|| Tuner::new(engine.tunnel.million_cells));
         let software = info.device_type == wgpu::DeviceType::Cpu;
         engine.set_looks(settings.looks);
-        let english = options.english.or(settings.english).unwrap_or(false);
+        let english = options.english.or(settings.english).unwrap_or_else(|| Lang::of_system() == Lang::English);
         let viewport_texture = render_state.renderer.write().register_native_texture(
             &render_state.device,
             engine.render.output(),

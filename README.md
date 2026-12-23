@@ -25,7 +25,7 @@ From the [releases page](https://github.com/LegendOfOwl/kutta3d/releases):
 | `...-linux-x64.tar.gz` | Linux: unpack and run `./kutta3d`, or install with `./install.sh` |
 
 The Windows program is not signed, so Windows may warn at the first start: choose "More info" and "Run anyway".
-The interface is in Turkish and English; the button at the top right switches.
+The interface is in English and Turkish. It follows the system; the button at the top right switches.
 
 It needs a graphics card with Vulkan or DirectX 12. Speed depends on the card; fewer cells in the Tunnel tab keep it fluid on
 weaker ones. As an example, an RTX 4080 Laptop reaches 63-70 fps with 8 million cells and smoke. See

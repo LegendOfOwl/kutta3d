@@ -20,7 +20,12 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
     let scale = ui.ctx().pixels_per_point();
     app.viewport_pixels = [rect.width(), rect.height()].map(|n| (n * scale).round().max(1.0) as u32);
     let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-    ui.painter_at(rect).image(app.viewport_texture, rect, whole, Color32::WHITE);
+    if app.engine.sim.is_none() && app.engine.is_building() {
+        // Nothing was drawn yet, and slow cards take their time.
+        ui.painter_at(rect).rect_filled(rect, 0.0, theme::CANVAS);
+    } else {
+        ui.painter_at(rect).image(app.viewport_texture, rect, whole, Color32::WHITE);
+    }
     ui.set_clip_rect(rect);
 
     let view = Projection { camera: app.engine.camera, rect };
