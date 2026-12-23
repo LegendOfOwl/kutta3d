@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/geom", "crates/aero", "crates/sim", "crates/render", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+k3d-geom = { path = "crates/geom" }
+k3d-aero = { path = "crates/aero" }
+k3d-sim = { path = "crates/sim" }
+k3d-render = { path = "crates/render" }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+wgpu = "30.0.2"
+glam = { version = "0.34.4", features = ["serde", "bytemuck"] }
+gltf = "1.4.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+pollster = "1.0.3"
+rayon = "1.12.0"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tobj = "4.0.5"
+usvg = "0.51.0"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+incremental = true
+
+# Shipping build: slower to compile, a little faster and smaller.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 4
+incremental = false
+strip = true

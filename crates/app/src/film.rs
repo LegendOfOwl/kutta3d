@@ -1,0 +1,304 @@
+//! `--film plan.json --out folder`: shots rendered frame by frame to video files. Every frame
+//! advances the flow by the same amount, however long it takes, so nothing stutters.
+//!
+//! A plan is `{"size": [1920, 1080], "fps": 60, "shots": [...]}`; see [`Shot`] for what a shot can
+//! say. Needs `ffmpeg` on the PATH.
+
+use crate::{
+    camera_path::{CameraKey, camera_at, curve},
+    cli::Options,
+    engine::Engine,
+    files, gpu,
+    headless::{advance, wait_for_build},
+    i18n::Lang,
+};
+use eframe::egui_wgpu::WgpuSetupExisting;
+use k3d_geom::presets;
+use k3d_render::ViewSettings;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+};
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Film {
+    #[serde(default = "default_size")]
+    pub size: [u32; 2],
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    pub shots: Vec<Shot>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct Shot {
+    /// Of the video file, without extension.
+    pub name: String,
+    pub preset: String,
+    /// A `.k3d` or model file instead of a preset.
+    pub scene: Option<PathBuf>,
+    /// Million cells; none = automatic.
+    pub cells: Option<u32>,
+    pub seconds: f32,
+    /// Flow before the first frame, in chord passages.
+    pub warmup: f32,
+    /// Pictures averaged per frame along the camera path; 1 = no motion blur.
+    pub blur: u32,
+    /// Start and stop the camera gently.
+    pub ease: bool,
+    /// Changes to the default layers, e.g. `{"vortices": {"opacity": 0.3}}`.
+    pub view: Value,
+    /// Changes at a moment: `[[2.5, {"vortices": {"mode": "Vapour"}}]]`.
+    pub cuts: Vec<(f32, Value)>,
+    pub camera: Vec<CameraKey>,
+    /// Values over time: `{"alpha": [[0, 4], [3, 18]], "pace": [[0, 1]], "vortices.opacity": ...}`.
+    /// `alpha` in degrees, `pace` in chord passages per second of video, the rest are paths into
+    /// the layer settings.
+    pub tracks: BTreeMap<String, Vec<[f32; 2]>>,
+    pub beta: f32,
+    pub turbulence: Option<f32>,
+    pub re: Option<f32>,
+    pub speed: Option<f32>,
+    /// Chord passages per second of the scene's own animation.
+    pub anim_rate: Option<f32>,
+}
+
+fn default_size() -> [u32; 2] {
+    [1920, 1080]
+}
+
+fn default_fps() -> u32 {
+    60
+}
+
+impl Default for Shot {
+    fn default() -> Self {
+        Shot {
+            name: "shot".into(),
+            preset: "wing".into(),
+            scene: None,
+            cells: None,
+            seconds: 4.0,
+            warmup: 10.0,
+            blur: 1,
+            ease: true,
+            view: Value::Null,
+            cuts: vec![],
+            camera: vec![],
+            tracks: BTreeMap::new(),
+            beta: 0.0,
+            turbulence: None,
+            re: None,
+            speed: None,
+            anim_rate: None,
+        }
+    }
+}
+
+const DEFAULT_PACE: f32 = 1.2;
+/// More steps than this at once and the smoke would move by several cells per picture.
+const STEPS_PER_TICK: u64 = 12;
+
+/// Put `patch` over the settings, field by field.
+pub fn patch_view(view: &mut ViewSettings, patch: &Value) -> Result<(), String> {
+    fn merge(into: &mut Value, from: &Value) {
+        match (into, from) {
+            (Value::Object(into), Value::Object(from)) => {
+                for (key, value) in from {
+                    merge(into.entry(key).or_insert(Value::Null), value);
+                }
+            }
+            (into, from) => *into = from.clone(),
+        }
+    }
+    if patch.is_null() {
+        return Ok(());
+    }
+    let mut all = serde_json::to_value(&*view).map_err(|e| e.to_string())?;
+    merge(&mut all, patch);
+    *view = serde_json::from_value(all).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// `a.b.c` and a number as a patch.
+fn nested(path: &str, value: f32) -> Value {
+    path.rsplit('.').fold(Value::from(value), |inner, key| serde_json::json!({ key: inner }))
+}
+
+pub fn run(setup: &WgpuSetupExisting, options: &Options, plan: &Path, out: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(plan).map_err(|e| format!("{}: {e}", plan.display()))?;
+    let film: Film = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", plan.display()))?;
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let wanted: Vec<&str> = options.only.split(',').filter(|s| !s.is_empty()).collect();
+    for shot in film.shots.iter().filter(|s| wanted.is_empty() || wanted.contains(&s.name.as_str())) {
+        shoot(setup, &film, shot, options.still, out).map_err(|e| format!("{}: {e}", shot.name))?;
+    }
+    Ok(())
+}
+
+fn shoot(setup: &WgpuSetupExisting, film: &Film, shot: &Shot, still: Option<f32>, out: &Path) -> Result<(), String> {
+    let clock = std::time::Instant::now();
+    let scene = match &shot.scene {
+        Some(path) => files::load(path).map_err(|e| e.text(Lang::English).to_string())?,
+        None => presets::get(&shot.preset).ok_or("unknown preset")?,
+    };
+    let mut engine = Engine::new(&setup.device, &setup.queue, &setup.adapter, Arc::new(scene), shot.cells);
+    let [w, h] = film.size.map(|n| n & !1);
+    engine.render.resize(w, h);
+    if let Some(alphas) = shot.tracks.get("alpha") {
+        // The tunnel has to be large enough for every angle to come, or it would be replaced and
+        // the flow restarted in the middle of the shot.
+        let steepest = alphas.iter().map(|k| k[1]).max_by(|a, b| a.abs().total_cmp(&b.abs()));
+        engine.alpha = steepest.unwrap_or(engine.alpha);
+    }
+    engine.beta = shot.beta;
+    engine.turbulence = shot.turbulence.unwrap_or(engine.turbulence);
+    engine.re = shot.re.unwrap_or(engine.re);
+    engine.speed = shot.speed.unwrap_or(engine.speed);
+    engine.request(engine.scene.clone(), crate::builder::Change::Scene);
+    wait_for_build(&mut engine)?;
+    // Loading a scene sets the pace that suits it, so the one of the plan comes after.
+    engine.anim_rate = shot.anim_rate.unwrap_or(engine.anim_rate);
+
+    patch_view(&mut engine.view, &shot.view)?;
+    let mut cuts = shot.cuts.clone();
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut tracks = shot.tracks.clone();
+    tracks.values_mut().for_each(|keys| keys.sort_by(|a, b| a[0].total_cmp(&b[0])));
+    let mut camera = shot.camera.clone();
+    camera.sort_by(|a, b| a.t.total_cmp(&b.t));
+    if camera.is_empty() {
+        camera.push(CameraKey::of(&engine.camera, 0.0));
+    }
+    let pace = tracks.remove("pace").unwrap_or(vec![[0.0, DEFAULT_PACE]]);
+    let alpha = tracks.remove("alpha").unwrap_or(vec![[0.0, engine.alpha]]);
+
+    // What one needs to place a camera.
+    let (lo, hi) = engine.render.bounds(&engine.world, &engine.visible).unwrap_or_default();
+    println!(
+        "{}: model {lo:.2} .. {hi:.2}, chord {:.2}, {:.0} cells per chord, framed by {}",
+        shot.name,
+        engine.chord(),
+        engine.cells_per_chord(),
+        serde_json::to_string(&CameraKey::of(&engine.camera, 0.0)).unwrap_or_default()
+    );
+
+    let mut set = |engine: &mut Engine, t: f32| -> Result<(), String> {
+        while cuts.first().is_some_and(|c| c.0 <= t) {
+            patch_view(&mut engine.view, &cuts.remove(0).1)?;
+        }
+        for (path, keys) in &tracks {
+            patch_view(&mut engine.view, &nested(path, curve(keys, t, true)))?;
+        }
+        let a = curve(&alpha, t, true);
+        if a != engine.alpha {
+            engine.turn_to(a);
+        }
+        Ok(())
+    };
+    let aim = |engine: &mut Engine, t: f32| {
+        if let Some(c) = camera_at(&camera, t, shot.ease) {
+            engine.camera = c;
+        }
+    };
+    set(&mut engine, 0.0)?;
+    engine.attitude_changed();
+    aim(&mut engine, 0.0);
+    // `still` = one picture of that moment, for finding camera positions quickly.
+    let start = still.unwrap_or(0.0).max(0.0);
+    let warmup = engine.steps_for(shot.warmup);
+    for _ in 0..warmup / STEPS_PER_TICK {
+        advance(&mut engine, STEPS_PER_TICK as u32)?;
+    }
+    let dt = 1.0 / film.fps.max(1) as f32;
+    let frames = (shot.seconds * film.fps as f32).round() as u32;
+    let mut owed = 0.0;
+    let mut video = match still {
+        Some(_) => None,
+        None => Some(encoder(&out.join(format!("{}.mp4", shot.name)), [w, h], film.fps)?),
+    };
+    for k in 0..frames.max(1) {
+        let t = k as f32 * dt;
+        set(&mut engine, t)?;
+        aim(&mut engine, t);
+        owed += curve(&pace, t, true).max(0.0) * dt * engine.cells_per_chord() / engine.speed;
+        let steps = owed as u32;
+        owed -= steps as f32;
+        engine.lead = owed;
+        advance(&mut engine, steps)?;
+        if still.is_some() {
+            if t + dt < start && k + 1 < frames {
+                continue;
+            }
+            return gpu::save(&engine, &out.join(format!("{}_{start:.1}.png", shot.name)));
+        }
+        let mut picture = gpu::pixels(&engine)?;
+        if shot.blur > 1 {
+            // Half the time between two frames, like a film camera.
+            let mut sum: Vec<u32> = picture.iter().map(|v| u32::from(*v)).collect();
+            for j in 1..shot.blur {
+                aim(&mut engine, t + 0.5 * dt * j as f32 / shot.blur as f32);
+                advance(&mut engine, 0)?;
+                sum.iter_mut().zip(gpu::pixels(&engine)?).for_each(|(s, v)| *s += u32::from(v));
+            }
+            picture.iter_mut().zip(sum).for_each(|(p, s)| *p = ((s + shot.blur / 2) / shot.blur) as u8);
+        }
+        let pipe = video.as_mut().and_then(|v| v.stdin.as_mut()).ok_or("no video")?;
+        pipe.write_all(&picture).map_err(|e| format!("ffmpeg stopped: {e}"))?;
+    }
+    if let Some(mut video) = video {
+        drop(video.stdin.take());
+        if !video.wait().map_err(|e| e.to_string())?.success() {
+            return Err("ffmpeg failed".into());
+        }
+    }
+    println!("{}: {frames} frames in {:.0} s", shot.name, clock.elapsed().as_secs_f32());
+    Ok(())
+}
+
+fn encoder(path: &Path, [w, h]: [u32; 2], fps: u32) -> Result<std::process::Child, String> {
+    let mut c = Command::new("ffmpeg");
+    c.args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &fps.to_string()]);
+    c.args(["-i", "-", "-c:v", "libx264", "-preset", "fast", "-crf", "12", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+    c.arg(path).stdin(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // no console window
+    }
+    c.spawn().map_err(|e| format!("could not start ffmpeg: {e}"))
+}
+
+/// Whether videos can be written on this computer.
+pub fn has_ffmpeg() -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|p| p.join("ffmpeg.exe").is_file() || p.join("ffmpeg").is_file())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plans_and_patches() {
+        let film: Film = serde_json::from_str(
+            r#"{"shots": [{"name": "a", "cuts": [[1, {"dye": {"on": false}}]],
+                "tracks": {"alpha": [[0, 2], [2, 9]]}, "camera": [{"t": 0, "target": [0, 0, 0], "yaw": 5, "pitch": 1, "dist": 3}]}]}"#,
+        )
+        .unwrap();
+        assert!(film.fps == 60 && film.shots[0].blur == 1 && film.shots[0].camera[0].fov == 35.0);
+        assert!(serde_json::from_str::<Film>(r#"{"shots": [{"nmae": "a"}]}"#).is_err());
+        let mut view = ViewSettings::default();
+        patch_view(&mut view, &nested("vortices.opacity", 0.25)).unwrap();
+        patch_view(&mut view, &film.shots[0].cuts[0].1).unwrap();
+        assert!(view.vortices.opacity == 0.25 && !view.dye.on);
+        assert!(patch_view(&mut view, &nested("vortices.mode", 1.0)).is_err());
+    }
+}

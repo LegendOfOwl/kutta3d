@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kutta 3D
+Comment=Real-time 3D wind tunnel
+Comment[tr]=Gerçek zamanlı 3B rüzgâr tüneli
+Exec=kutta3d
+Icon=kutta3d
+StartupWMClass=kutta3d
+Terminal=false
+Categories=Education;Science;Engineering;

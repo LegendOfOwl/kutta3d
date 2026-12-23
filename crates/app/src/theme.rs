@@ -1,0 +1,188 @@
+//! Colours, text sizes and the few widgets that every panel uses.
+
+use eframe::egui::*;
+
+pub const ACCENT: Color32 = Color32::from_rgb(76, 198, 255);
+pub const TEXT: Color32 = Color32::from_rgb(224, 232, 240);
+pub const MUTED: Color32 = Color32::from_rgb(155, 170, 185);
+pub const WARNING: Color32 = Color32::from_rgb(232, 178, 92);
+pub const PANEL: Color32 = Color32::from_rgb(24, 30, 37);
+pub const CANVAS: Color32 = Color32::from_rgb(17, 23, 30);
+pub const RULE: Color32 = Color32::from_rgb(48, 60, 71);
+/// Plot lines. Checked for contrast and colour-blind separation on `PANEL`.
+pub const SERIES: [Color32; 3] =
+    [Color32::from_rgb(58, 159, 212), Color32::from_rgb(208, 138, 60), Color32::from_rgb(120, 190, 120)];
+/// The fast analysis on the wing; the first three as in its plots.
+pub const LATTICE_LIFT: Color32 = Color32::from_rgb(92, 188, 236);
+pub const LATTICE_INDUCED: Color32 = Color32::from_rgb(226, 160, 84);
+pub const LATTICE_PROFILE: Color32 = Color32::from_rgb(136, 204, 136);
+pub const LATTICE_DOWNWASH: Color32 = Color32::from_rgb(206, 216, 228);
+pub const LATTICE_TRANSITION: Color32 = Color32::from_rgb(198, 156, 240);
+/// x, y, z.
+pub const AXES: [Color32; 3] =
+    [Color32::from_rgb(240, 104, 101), Color32::from_rgb(102, 206, 135), Color32::from_rgb(103, 156, 250)];
+
+pub const SIDE_PANEL_WIDTH: f32 = 288.0;
+const VALUE_WIDTH: f32 = 66.0;
+const LABEL_SHARE: f32 = 0.40;
+
+pub fn install(ctx: &Context) {
+    ctx.set_theme(Theme::Dark);
+    ctx.global_style_mut(|style| {
+        style.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
+        style.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+        style.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
+        style.text_styles.insert(TextStyle::Monospace, FontId::monospace(13.0));
+        style.spacing.item_spacing = vec2(8.0, 6.0);
+        style.spacing.interact_size.y = 23.0;
+        style.spacing.button_padding = vec2(7.0, 3.0);
+        style.spacing.window_margin = Margin::same(14);
+        style.spacing.menu_margin = Margin::same(8);
+        // Room for the scroll bar, which would otherwise cover the last digit of the values.
+        style.spacing.scroll.floating_allocated_width = 9.0;
+        let v = &mut style.visuals;
+        v.panel_fill = PANEL;
+        v.window_fill = PANEL;
+        v.window_stroke = Stroke::new(1.0, RULE);
+        v.extreme_bg_color = Color32::from_rgb(14, 20, 26);
+        v.faint_bg_color = Color32::from_rgb(29, 37, 45);
+        v.selection.bg_fill = Color32::from_rgb(28, 69, 88);
+        v.selection.stroke = Stroke::new(1.0, ACCENT);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, RULE);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(38, 47, 56);
+        v.widgets.inactive.bg_fill = Color32::from_rgb(47, 61, 73);
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(46, 64, 76);
+        v.hyperlink_color = ACCENT;
+    });
+}
+
+pub fn frame() -> Frame {
+    Frame::new().fill(PANEL).inner_margin(Margin::symmetric(14, 10))
+}
+
+pub fn heading(ui: &mut Ui, title: &str) {
+    ui.label(RichText::new(title).size(18.0).strong());
+}
+
+/// Title of a group of controls.
+pub fn caption(ui: &mut Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).size(13.0).color(MUTED).strong());
+}
+
+pub fn note(ui: &mut Ui, text: &str) -> Response {
+    ui.label(RichText::new(text).size(12.0).color(MUTED))
+}
+
+/// Space between groups in a wrapping toolbar, where a separator would grow to full height.
+pub fn gap(ui: &mut Ui) {
+    ui.add_space(12.0);
+}
+
+/// A block that starts closed.
+pub fn foldout(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
+    let shown = CollapsingHeader::new(title).show(ui, content);
+    mark(ui, title, shown.header_response.rect);
+}
+
+/// Name on the left, value on the right.
+pub fn row(ui: &mut Ui, name: &str, value: impl Into<String>) -> Response {
+    ui.horizontal(|ui| {
+        ui.label(name);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.monospace(value.into()));
+    })
+    .response
+}
+
+/// Remember where a control is, so that a test script can click it by name.
+pub fn mark(ui: &Ui, name: &str, rect: Rect) {
+    ui.ctx().data_mut(|d| d.insert_temp(Id::unique(("script target", name)), rect));
+}
+
+pub fn marked(ctx: &Context, name: &str) -> Option<Rect> {
+    ctx.data(|d| d.get_temp(Id::unique(("script target", name))))
+}
+
+/// Number format of a slider row.
+#[derive(Clone, Copy)]
+pub struct Unit {
+    pub suffix: &'static str,
+    pub decimals: usize,
+    pub logarithmic: bool,
+}
+
+pub const PLAIN: Unit = Unit { suffix: "", decimals: 2, logarithmic: false };
+pub const DEGREES: Unit = Unit { suffix: "°", decimals: 1, logarithmic: false };
+pub const LOG: Unit = Unit { suffix: "", decimals: 2, logarithmic: true };
+
+/// Label, slider, value in fixed columns. Returns whether the value changed.
+pub fn slider(ui: &mut Ui, name: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, unit: Unit) -> bool {
+    ui.push_id(name, |ui| {
+        ui.horizontal(|ui| {
+            let width = ui.available_width();
+            let gap = ui.spacing().item_spacing.x;
+            let height = ui.spacing().interact_size.y;
+            label_cell(ui, name, width * LABEL_SHARE);
+            ui.spacing_mut().slider_width = (width * (1.0 - LABEL_SHARE) - VALUE_WIDTH - 2.0 * gap).max(40.0);
+            let mut slider = Slider::new(value, range.clone()).show_value(false).trailing_fill(true);
+            if unit.logarithmic {
+                slider = slider.logarithmic(true);
+            }
+            let bar = ui.add(slider);
+            mark(ui, name, bar.rect);
+            let speed = if unit.logarithmic {
+                f64::from(value.abs().max(1e-3)) * 0.01
+            } else {
+                f64::from(range.end() - range.start()) / 400.0
+            };
+            let mut number = DragValue::new(value).range(range).speed(speed).suffix(unit.suffix);
+            if unit.logarithmic {
+                number = number.max_decimals(unit.decimals);
+            } else {
+                number = number.fixed_decimals(unit.decimals);
+            }
+            let field = ui.add_sized([VALUE_WIDTH, height], number);
+            mark(ui, &format!("{name}#"), field.rect);
+            bar.changed() || field.changed()
+        })
+        .inner
+    })
+    .inner
+}
+
+/// A left-aligned label of fixed width; the full text shows on hover when cut.
+pub fn label_cell(ui: &mut Ui, name: &str, width: f32) {
+    let size = vec2(width, ui.spacing().interact_size.y);
+    let layout = Layout::left_to_right(Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_width(width);
+        ui.add(Label::new(name).truncate());
+    });
+}
+
+/// A button that remembers its place for test scripts.
+pub fn button(ui: &mut Ui, text: &str) -> Response {
+    button_if(ui, true, text)
+}
+
+/// Greyed out unless `enabled`. Unlike `add_enabled_ui` this also works in wrapping toolbars.
+pub fn button_if(ui: &mut Ui, enabled: bool, text: &str) -> Response {
+    let response = ui.add_enabled(enabled, Button::new(text));
+    mark(ui, text, response.rect);
+    response
+}
+
+/// A text toggle that remembers its place for test scripts.
+pub fn toggle(ui: &mut Ui, on: bool, text: &str) -> Response {
+    let response = ui.selectable_label(on, text);
+    mark(ui, text, response.rect);
+    response
+}
+
+pub fn checkbox(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
+    let response = ui.checkbox(on, text);
+    mark(ui, text, response.rect);
+    response
+}

@@ -1,0 +1,25 @@
+{
+  "size": [1920, 1080],
+  "fps": 60,
+  "shots": [
+    {
+      "name": "air-grid",
+      "preset": "wing",
+      "cells": 8,
+      "seconds": 6,
+      "warmup": 12,
+      "view": {
+        "air_grid": {"on": true, "sheets": "Upright", "spacing": 0.2},
+        "body": {"color": "Neutral"},
+        "dye": {"on": false},
+        "vortices": {"on": false},
+        "studio": {"grid": false, "tunnel": false, "rake": false}
+      },
+      "camera": [
+        {"t": 0, "target": [0.75, 0.0, 1.2], "yaw": 0, "pitch": 1, "dist": 20, "fov": 9},
+        {"t": 6, "target": [0.75, 0.0, 1.2], "yaw": -14, "pitch": 7, "dist": 17, "fov": 9}
+      ],
+      "tracks": {"alpha": [[0, 8]], "pace": [[0, 0.55]]}
+    }
+  ]
+}

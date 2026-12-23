@@ -1,0 +1,96 @@
+# Builds the downloads. Runs for a tag like v0.1.0, which also makes a draft release,
+# or by hand from the Actions tab, which only keeps the files as artifacts.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --release --locked -p k3d-aero -p k3d-geom
+      - name: Build
+        run: cargo build --profile dist --locked -p kutta3d
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/dist/kutta3d.exe dist/kutta3d.exe
+          Compress-Archive -Force -Path dist/kutta3d.exe, README.md, README.tr.md, LICENSE, LICENSE-kutta -DestinationPath "dist/kutta3d-$v-windows-x64-portable.zip"
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup -y --no-progress }
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DAppVersion=$v" packaging\windows\kutta3d.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+          if-no-files-found: error
+
+  linux:
+    # The oldest runner on offer, so that the program also starts on older systems.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Software Vulkan and a virtual screen, for the test only
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers xvfb libxkbcommon-x11-0
+      - run: cargo test --release --locked -p k3d-aero -p k3d-geom
+      - run: cargo build --profile dist --locked -p kutta3d
+      - name: It draws a picture without a graphics card
+        run: |
+          target/dist/kutta3d --list-gpus
+          timeout 900 target/dist/kutta3d --preset wing --cells 1 --shot shot.png --seconds 1
+          test -s shot.png
+      - name: The window opens
+        run: |
+          timeout 900 xvfb-run -a target/dist/kutta3d --cells 1 --script "wait 5; shot $PWD/window.png; quit"
+          test -s window.png
+      - name: Package
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          d="kutta3d-$v-linux-x64"
+          mkdir -p "$d" dist
+          cp target/dist/kutta3d packaging/linux/kutta3d.desktop packaging/linux/install.sh packaging/icon/kutta3d.png README.md README.tr.md LICENSE* "$d/"
+          chmod +x "$d/kutta3d" "$d/install.sh"
+          tar czf "dist/$d.tar.gz" "$d"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/*.tar.gz
+            shot.png
+            window.png
+          if-no-files-found: error
+
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+      - name: Draft release, published by hand
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd files && sha256sum windows/* linux/*.tar.gz | sed 's|  .*/|  |' > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" windows/* linux/*.tar.gz SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --draft --title "Kutta 3D $GITHUB_REF_NAME" --generate-notes

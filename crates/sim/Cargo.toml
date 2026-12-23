@@ -1,0 +1,12 @@
+[package]
+name = "k3d-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+k3d-geom.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+pollster.workspace = true
+wgpu.workspace = true

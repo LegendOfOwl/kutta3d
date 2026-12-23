@@ -1,0 +1,307 @@
+# Kutta 3D: design contract
+
+A real-time 3D wind tunnel for the desktop (Rust, wgpu 30, eframe/egui 0.38), the 3D
+successor of github.com/crgimenes/kutta (2D, Go, MIT; its license is in LICENSE-kutta).
+Priority: *balanced*. It must look great and run in real time, and its forces are checked
+against known cases, with deviations reported honestly. Never claim it is validated CFD.
+
+Machine: Windows 11, RTX 4080 Laptop (12 GB) plus an Intel iGPU, i7-13650HX, 16 GB RAM.
+UI language: Turkish by default, English switchable. Code and comments: English.
+
+## Workspace
+
+| crate | path | role | may depend on |
+|---|---|---|---|
+| `k3d-geom` | crates/geom | sections, lofts, mesh import, SDF baking, scene model, file formats | - |
+| `k3d-aero` | crates/aero | fast classical analysis: section solver, lifting line, vortex lattice, stability | - |
+| `k3d-sim` | crates/sim | GPU lattice-Boltzmann solver, loads, `validate` example | geom |
+| `k3d-render` | crates/render | offscreen 3D renderer | geom (sim only as a dev-dependency for the `shots` example) |
+| `kutta3d` | crates/app | window, UI, editor, timeline | all |
+
+Each crate has one owner at a time. Do not edit another crate; if its contract blocks you,
+say so in your report. `crates/geom/src/types.rs` (Domain, Sdf, Part) is frozen.
+Use the `wgpu` crate directly in sim and render (same 30.0.2 that eframe re-exports).
+API sources are in `~/.cargo/registry/src/*/` : read them, do not guess wgpu 30 / egui 0.38
+signatures. No new dependencies without a strong reason. No network access is needed.
+
+World frame: x downstream, y up, z span. The wind always blows along +x; angle of attack
+rotates the model. One world unit is normally the root chord.
+
+## k3d-geom
+
+Existing: `profile.rs` (NACA 4/5, Bezier nodes, cut, .dat), `mesh.rs` (TriMesh, loft, prism,
+primitives, STL/OBJ/GLB loader), `types.rs`. To write: `wing.rs`, `sdf.rs`, `scene.rs`,
+`afoil.rs`, `svg.rs`, `presets.rs`.
+
+### scene.rs (serde, JSON, extension `.k3d`)
+
+```rust
+pub struct Scene { pub version: u32, pub name: String, pub objects: Vec<Object>, pub loop_len: f32 /*s*/, pub ground: bool }
+pub struct Object { pub name: String, pub shape: Shape, pub color: [f32;3], pub visible: bool,
+    pub base: Pose, pub keys: Vec<Key>, pub ctl: Vec<f32> /*live deflection, deg, one per control*/,
+    pub spin: f32 /*revolutions per second of animation time about the object's local x axis*/ }
+pub struct Pose { pub pos: Vec3, pub rot: Vec3 /*Euler degrees*/, pub scale: f32 }
+pub struct Key { pub t: f32, pub pose: Pose, pub ctl: Vec<f32>, pub smooth: bool }
+pub enum Shape {
+    Wing(WingParams),
+    Prism { profile: Profile, chord: f32, width: f32, round: f32 },
+    Ellipsoid { size: Vec3 }, Cylinder { d: f32, len: f32 }, Box { size: Vec3 },
+    Fuselage { length: f32, diameter: f32, nose: f32, tail: f32 },
+    Propeller { diameter: f32, blades: u32, chord: f32, pitch_deg: f32, hub: f32 },
+    Model { path: String, mesh: EmbeddedMesh /*compact, so scenes are self-contained*/, size: f32, up_z: bool, shell: bool },
+}
+```
+
+* `Object::pose_at(t) -> (Pose, Vec<f32>)`: with no keys, `base` and `ctl`; else interpolate the
+  keys (component-wise, clamped at both ends, smoothstep when the left key is `smooth`).
+  `set_key`, `delete_key`, sorted insert, replace within 1e-3 s.
+* `Scene::build(vox: f32) -> Vec<Part>`-style baking split in two: `Object::build_meshes()`
+  gives rigid pieces (`Piece { name, mesh, hinge: Option<Hinge { origin, axis, control, sign }> }`),
+  then SDFs are baked per piece. `sdf_vox` is in world units; divide by object scale.
+* `Scene::transforms(t, alpha_deg, beta_deg, pivot) -> Vec<Mat4>`: world_from_part, one per
+  part, in `build` order. world = AoA/sideslip rotation about `pivot` * object pose * spin *
+  hinge deflection. Positive alpha is nose up (trailing edge down). Positive deflection is
+  trailing edge down.
+* `Scene::is_symmetric(t range, beta)`: true only if mirroring z leaves everything unchanged
+  (no beta, no z offset, no x/y rotation, no antisymmetric control in use, no Model/Propeller).
+* `Scene::reference() -> RefValues { area, chord, span, aspect, is_wing }` for coefficients:
+  planform area and mean aerodynamic chord of the main wing if there is one, else frontal area
+  and length.
+* `Scene::auto_domain(alpha range, budget_cells, margin, symmetric, ground, ref) -> Domain`:
+  bounds over the whole loop and the given alpha; L = max(x extent, y extent) (>= ref chord),
+  m = max(0.5 L, 1.2 * max(y extent, min(z extent, L))) * margin; upstream 1.2 L (min m),
+  downstream 2.8 L * margin, sides and top m; dx = cbrt(volume/budget); n rounded to multiples of 4,
+  max 1024 per axis. With `ground`, the floor sits just under the lowest point
+  (clearance parameter, default 0.12 * body height).
+
+### wing.rs
+
+```rust
+pub struct WingParams { root: Profile, tip: Option<Profile>, span, chord, taper, sweep_deg /*quarter chord*/,
+  twist_deg /*tip relative to root, negative = washout*/, dihedral_deg, winglet: f32 /*height, 0=off*/,
+  winglet_cant_deg, controls: Vec<Control>, both_sides: bool }
+pub struct Control { name, hinge: f32 /*x/c*/, s0: f32, s1: f32 /*semi-span fractions*/, anti: bool /*aileron*/ }
+```
+Local origin: root quarter chord. Watertight loft, one ring list from the left tip to the right tip.
+Rounded tips (a few shrinking stations). Winglet: stations continue along a blended arc.
+A control region truncates the main wing at the hinge by clamping ring points beyond the hinge
+to the hinge line (same point count, so the loft stays watertight; duplicate stations at s0/s1
+form the step faces). The control surface itself is a separate loft of the section aft of the
+hinge with a semicircular nose centred on the hinge axis, radius = half the local thickness, so
+wing and flap always overlap and stay sealed at any deflection. Left and right are separate pieces.
+
+### sdf.rs
+
+`bake(mesh, vox, shell: Option<f32>) -> Sdf`. Band 5 voxels, padding of band+1 around the mesh,
+capped at 24 M voxels (coarsen vox if needed). Unsigned distance: subdivide triangles to
+<= 8 voxel edges, splat exact point-triangle distance into voxels within the band, in parallel
+(rayon, z slabs). Sign: signed crossing count along x, y and z columns (jittered sample
+positions), inside if the winding is non-zero on at least 2 of 3 axes; plain parity if the mesh is
+not consistently wound (`open_edge_fraction` > 0.02). `shell: Some(t)` instead gives |d| - t for
+open meshes. Must bake a wing at ~100x40x500 voxels in under ~150 ms in release.
+
+### afoil.rs, svg.rs, presets.rs
+
+* `.afoil` import (s-expressions of the 2D original): objects with shape/handles/pivot/keys/
+  naca/dat/svg, 1 chord = 144 cells there; becomes Prism objects with keys converted.
+* SVG import: every filled subpath a Prism (usvg), scaled to unit length, y flipped.
+* Presets: `wing` (default: NACA 2412, AR 6, taper 0.6, sweep 10, flap + aileron), `delta`, `winglet`,
+  `airliner` (fuselage, wing, tail), `car` (Prism from a side silhouette, ground on),
+  `sphere`, `cylinder`, `propeller`, `neko` (the cat), `flap_demo` (animated).
+
+## k3d-sim
+
+D3Q19 on the GPU, all WGSL (generate the per-direction code from Rust so it is unrolled).
+
+* **Storage**: two SoA buffers of `f_i - w_i` (f16 scaled by 32768 where the GPU has `SHADER_F16`, else f32; forces agree to 0.5 %, speed x1.7) (`i*N + c`), pull scheme: buffers hold
+  post-collision values; a step pulls, applies walls, collides, writes. `geo: array<u32>` packs
+  the signed distance in cells (f16 in the low 16 bits, positive in fluid, clamped at +-8) and the part id (high 16 bits; bit 31 marks a blunt edge or plate thinner than a cell, where slip stops).
+* **Geometry pass** (`geo.wgsl`): clear to +8, then for each visible part one dispatch over its
+  world AABB: transform the cell centre into the part frame, sample its SDF trilinearly from one
+  shared atlas buffer, scale to cells, keep the minimum. Runs whenever transforms change.
+* **Walls**: interpolated bounce-back (Bouzidi) with q = phi_f/(phi_f - phi_s), clamped to
+  [0.05, 1]. For incoming direction i at fluid cell x (wall toward opp(i)), with f~ post-collision:
+  q < 0.5: f_i = 2q f~_opp(x) + (1-2q) f~_opp(x + c_i); q >= 0.5: f_i = f~_opp(x)/(2q) + (2q-1)/(2q) f~_i(x).
+  Moving walls add 6 w_i (c_i . u_w) for q < 0.5 and that divided by 2q otherwise. Wall velocity
+  comes from per-part matrices W = (I - M_prev * M_cur^-1) / (dx * steps) (affine), clamped to |u| <= 0.12.
+  Fall back to q = 0.5 when x + c_i is solid. Skip the neighbour search when phi > 1.75.
+  Solid cells store equilibrium at (rho = 1, u_wall), so newly uncovered cells start sane.
+* **Collision**: recursive-regularized BGK. Second-order neq moments Pi_ab from the pulled
+  populations; third-order ones by recursion: a_xxy = 2 ux Pxy + uy Pxx, a_yzz = 2 uz Pyz + uy Pzz,
+  a_xzz = 2 uz Pxz + ux Pzz, a_xyy = 2 uy Pxy + ux Pyy, a_yyz = 2 uy Pyz + uz Pyy, a_xxz = 2 ux Pxz + uz Pxx.
+  With A = equilibrium moment + (1 - 1/tau) * neq moment, reconstruct
+  f_i - w_i = w_i { drho + 3 c.j + 4.5 H2:A2 + 4.5 [ 3(Hxxy+Hyzz)(Axxy+Ayzz) + (Hxxy-Hyzz)(Axxy-Ayzz)
+  + 3(Hxzz+Hxyy)(Axzz+Axyy) + (Hxzz-Hxyy)(Axzz-Axyy) + 3(Hyyz+Hxxz)(Ayyz+Axxz) + (Hyyz-Hxxz)(Ayyz-Axxz) ] },
+  H_xxy = (cx^2 - 1/3) cy and so on, equilibrium A_xxy = rho ux^2 uy. A CPU unit test must check that
+  this conserves mass and momentum and reproduces the second-order moments.
+  Smagorinsky LES: tau_eff = (tau + sqrt(tau^2 + 18 sqrt(2) Cs^2 |Pi|/rho))/2, |Pi| = sqrt(Pi_ab Pi_ab), Cs = 0.12.
+  Beyond 2..6 cells from a body Cs^2 becomes max(0.17 Cs^2, |F|^1.5 (1 - F) / 22), F = Q / E (coherent structure model), read from
+  the derived texture of the last batch, so plain shear is not damped.
+  Clamp |u| <= 0.35 and rho in [0.5, 2] as a safety net.
+* **Oncoming turbulence** (`SimParams::turbulence`, app default 1 %): 32 frozen divergence-free plane waves, 0.15..1.2 reference lengths,
+  at least 7 cells, imposed on all fixed boundary cells and in the initial state; phases advance every step through a dynamic uniform.
+* **Boundaries**: inlet, top and sides pinned to equilibrium (rho 1, U); outlet zero-gradient
+  with a viscosity sponge over the last ~8 % of the length; `symmetric`: specular reflection at
+  z = 0; `ground`: half-way bounce-back at y = 0 with belt speed U.
+* **Wall cells**: the viscosity floor there is the linear stability limit |u| / 8, twice that only where the wall does not slip
+  (blunt edges, behind a laminar separation). What it costs is total pressure at thin noses, about 0.5 / N in CD for N cells per chord.
+  `laminar` replaces the turbulent wall law by a Thwaites layer (`layer.wgsl`) that separates at lambda < -0.09 and never comes back:
+  for smooth round bodies below their drag crisis, not for wings. `wander` moves all bodies within one cell so that a mean over whole
+  periods does not depend on where the nose lies between the cells. `PartLoad.pressure` is the pressure share of the force.
+  In the app `Scene::is_laminar` decides about the first (`Scene::surface`: Auto, Turbulent, Laminar) from the shapes and the effective Re; it takes
+  8 bytes per cell, and without room for them in the budget the walls stay turbulent, which the panel says. `wander` (8) is on only during a
+  polar sweep: `Metrics` then takes the mean over exactly the last period and is settled after one. It costs no measurable speed, but the cells
+  that the walls uncover make the surface pressure blotchy (frame to frame jumps, p99.5: 2 -> 11 of 255), so it is off otherwise. Readings at
+  rest are not mixed into a swept curve.
+* **Loads**: momentum exchange on every wall link in the last substep of a batch, corrected for
+  moving walls and with the ambient pressure removed, accumulated with fixed-point i32 atomics into
+  [part][z cell] bins (force, moment about a reference point, reversed-flow count, wet count) plus a
+  NaN/clamp counter. Read back asynchronously through a small ring of staging buffers; the UI thread
+  never blocks. A NaN resets the flow by itself and is reported.
+* **Outputs** (written only in the last substep): `macro_tex` rgba16float (nx, ny, nz):
+  xyz = u/U, w = Cp = (rho-1)/3 / (0.5 U^2), zero velocity inside solids; `derived_tex` rgba16float:
+  xyz = vorticity * ref_len / U, w = Q-criterion * (ref_len/U)^2, zeroed within ~1 cell of walls.
+
+```rust
+pub struct SimParams { pub u: f32 /*lattice inlet speed, 0.02..0.12*/, pub re: f32 /*on ref_len*/, pub cs: f32, pub wall_model: bool,
+  pub turbulence: f32 /*rms per component over u*/, pub coherent: bool }
+impl Solver {
+  pub fn new(dev: &wgpu::Device, q: &wgpu::Queue, d: Domain, p: SimParams) -> Solver;
+  pub fn memory_bytes(d: &Domain) -> u64;                 // for budgeting before allocation
+  pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits;  // and required_features
+  pub fn domain(&self) -> &Domain;  pub fn params(&self) -> SimParams;  pub fn set_params(&mut self, SimParams);
+  pub fn set_parts(&mut self, parts: &[Arc<Sdf>]);         // flow is kept
+  pub fn set_transforms(&mut self, world: &[Mat4], visible: &[bool], teleport: bool); // teleport: no wall velocity
+  pub fn set_moment_ref(&mut self, p: Vec3);
+  pub fn reset(&mut self);
+  pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, steps: u32);  // geometry + steps + outputs; steps may be 0 (geometry/outputs only)
+  pub fn after_submit(&mut self); /* kept for callers, does nothing: the encoder starts the readback */  pub fn poll(&mut self) -> Option<Loads>;      // newest finished result
+  pub fn macro_view(&self) -> &wgpu::TextureView; pub fn derived_view(&self) -> &wgpu::TextureView; pub fn geo_buffer(&self) -> &wgpu::Buffer;
+  pub fn steps_done(&self) -> u64;  pub fn effective_re(&self) -> f32; // after the minimum-viscosity clamp
+}
+pub struct Loads { pub step: u64, pub parts: Vec<PartLoad>, pub span: Vec<Vec3>, pub gpu_ms: Option<f32>, pub unstable: bool }
+pub struct PartLoad { pub force: Vec3, pub moment: Vec3, pub reversed: f32, pub wet: f32 }
+```
+Forces are divided by the dynamic pressure, so `force` is an area in world units^2: CL = force.y / S.
+`moment` likewise in units^3, about the moment reference. With `symmetric` the solver returns totals
+for the *full* model (x, y doubled, z cancelled). `span[k]` is force per unit span at z cell k, all parts.
+
+Validation (`cargo run --release -p k3d-sim --example validate`): Taylor-Green decay vs. analytic
+viscosity; sphere Cd at Re 100 (1.09) and 300 (0.66), with confinement stated; circular cylinder
+Strouhal number at Re ~200 in a thin span; wing CL slope against lifting-line theory
+(a = 2 pi AR/(AR+2)) at AR 6; mirrored vs. full domain agreement; MLUPS. Prints a table with
+expected, measured and deviation. Whole run under ~60 s, cases selectable by argument.
+
+## k3d-render
+
+Offscreen HDR renderer, output Rgba8 texture shown by egui (check in egui-wgpu which format and
+gamma convention `register_native_texture` expects).
+
+```rust
+impl Renderer {
+  pub fn new(dev, queue) -> Renderer;
+  pub fn resize(&mut self, w: u32, h: u32) -> bool;      // true if output view changed
+  pub fn output(&self) -> &wgpu::TextureView; pub fn output_texture(&self) -> &wgpu::Texture;
+  pub fn set_parts(&mut self, parts: &[Part]);
+  pub fn bind_fields(&mut self, f: &Fields);             // after a new solver or new textures
+  pub fn render(&mut self, enc: &mut wgpu::CommandEncoder, f: &Frame);
+}
+/// Everything the renderer reads from the solver, so render does not depend on sim outside its examples.
+pub struct Fields<'a> { pub domain: Domain, pub macro_view: &'a wgpu::TextureView, pub derived_view: &'a wgpu::TextureView,
+   pub geo: &'a wgpu::Buffer /*array<u32>, x + nx*(y + ny*z): pack2x16float(phi_cells, _) low half; part id in the high 16 bits*/ }
+pub struct Frame<'a> { pub camera: Camera, pub view: &'a ViewSettings, pub world: &'a [Mat4], pub visible: &'a [bool],
+   pub selected: Option<usize> /*object*/, pub flow_cells: f32 /*steps*U this frame*/, pub time: f32, pub arrows: &'a [Arrow] }
+pub struct Camera { pub target: Vec3, pub yaw: f32, pub pitch: f32, pub dist: f32, pub fov_deg: f32 }  // + eye(), view_proj(aspect), ray(ndc, aspect), project()
+pub struct Arrow { pub from: Vec3, pub to: Vec3, pub color: [f32;3] }
+```
+`ViewSettings` (Clone, PartialEq, Serialize, Deserialize, Default) holds every toggle below.
+
+Layers: (1) dark studio background, tunnel box outline, fine floor grid; (2) bodies, lit
+physically plausibly, soft contact shading, coloured neutral / surface Cp / near-wall speed;
+selection outline; (3) slice planes on x, y, z, each with position, field (speed, Cp, vorticity
+magnitude, streamwise vorticity, spanwise vorticity) and opacity, cut out exactly at the body; (4) smoke: GPU
+particles (up to 1 M, default 300 k) advected with RK2 through `macro_tex`, emitted from a rake
+(position, height, width, count of filaments) or the whole inlet, drawn as velocity-stretched soft
+streaks, tinted white or by speed; (5) streamlines: seeds on the same rake, integrated on the GPU, drawn as
+camera-facing lit ribbons coloured by speed; (6) vortices: ray-marched Q-criterion
+isosurface (threshold slider), translucent, coloured by streamwise vorticity sign, and a
+vorticity-fog mode; (7) force arrows; (8) bloom, tone mapping, mild vignette.
+When the domain is symmetric, mirror everything to z < 0 (sample at |z| and flip w and the
+matching vorticity components) so the user always sees the full model and flow.
+Materials: `TriMesh::mat` holds one index per triangle into `materials` (sRGB colour, roughness, metalness), filled by the GLB and OBJ loaders;
+textures count with their mean colour, clear glass as dark. `EmbeddedMesh` stores the indices as runs, both fields are left out for one material
+and default when missing, so files work in both directions. `Object::own_colors` chooses between them and `color`; a surface field covers both.
+The vertex (24 bytes: position, snorm16 normal and metalness, unorm8 colour and roughness) carries the material. `finish` in `scene.wgsl` adds
+a split-sum reflection of a computed studio (dark floor, pale walls, two rows of lamps along x) to the diffuse light of before.
+Colours: `palette.rs` defines every palette once (ramps for speed, pressure, signed and unsigned vorticity, plus the
+colours of streamlines and of the two senses of rotation). The shaders get the chosen one as uniforms (`ramp`, `tint`, `mist` in
+`common.wgsl`), legends and overlays through `field_color(palette, ..)`; a test compares both. `ViewSettings::palette` is one
+choice for all models. Zero of a signed value is always the middle of its ramp. `Classic` follows the 2D original: speed 051040-1070c0-20c0a0-d0e030-ff3020 over 0..2U (Cp:
+blue 206cff - white eceef2 - red ff442a over +-1.5; vorticity: blue 3090ff - near black - orange ff6030).
+The dye layer releases passive grains just off the part meshes and carries them with the real velocity field (`dye.wgsl`);
+nothing is added to the flow for display. Vortex surfaces are cubic B-spline smoothed Q at two levels.
+The default is `VortexMode::Smoke`: a passive density on the solver grid (`cloud.wgsl`, MacCormack with a limiter), fed in the wall layer,
+carried every 1.2 cells of flow and shifted by the remainder when shown. `Vapour` shows |vorticity| instead. Both are marched in
+`volume.wgsl` and lit through `light.wgsl` (half resolution: optical depth to the key light, sky visibility). `cs_show` puts the density of
+either mode into `show.w`. Smoke costs 3 rgba16f textures (24 bytes per cell), allocated only while it is shown.
+Streamlines are traced through a running average of the velocity (`mean.wgsl`, 0.7 reference lengths of wind), because lines through one
+instant of a turbulent wake are kinked and jump. Colour: pale at wind speed, blue slower, amber faster.
+Grid of air (`AirGrid`, `air.wgsl`, `air_draw.wgsl`, off by default): one upright sheet, one level sheet or both, made of material points.
+Columns are released together every `spacing` reference lengths of wind (timelines), rows at fixed heights (streak lines), so the undisturbed
+mesh is square. The points form a ring by age, as in the smoke lines, and move with RK2 by `flow_cells`, so pause, slow motion and film mode
+keep them in step. They follow the running mean of `mean.wgsl` (1.5 reference lengths of wind; 0.3 while a body moves; updated once per cell of flow):
+a line remembers every gust, and at 1 % turbulence the instantaneous field crumples the mesh upstream of the body already. Without turbulence both agree. About two points per cell of flow grid (160 000 at most), one in `sub` rows and columns is drawn, the rest shape the curves.
+Links through a body are cut (`phi_at` along the link); a mesh stretched 2.2 to 5.5 times or crumpled fades out. A new layout is filled in through the frozen
+current field. Colour `stream_map`, drawn out 1.5 times. Ignored GPU tests: `air_grid_stays_square_in_a_uniform_stream`, `upper_air_arrives_first`.
+In film mode `Engine::lead` hands the fraction of a solver step to what the flow carries, so lines pass evenly at any pace.
+Film mode (`crates/app/src/film.rs`): a JSON plan of shots (camera keys, tracks over time, cuts of layer settings), rendered with a fixed
+flow step per frame and piped to ffmpeg. The camera panel writes such a plan and starts a second process.
+Frame cost target: < 5 ms at 1600x900 on the RTX 4080 with everything on except fog.
+A `shots` example runs solver + renderer headlessly and writes PNGs; it is how the look is checked.
+
+## k3d-aero
+
+Classical aerodynamics on the CPU, independent of the flow simulation. Written from published theory only: XFOIL and
+XFLR5 are GPL, so none of their code, text or icons may enter this project. Their results are used as reference data.
+
+* `foil`: linear-vorticity panels coupled with two-equation integral boundary layers and e^N transition, solved together
+  by Newton. `solve`, `inviscid`, `polar`, `polars`, `at_cl`, text polar read and write, section edits (flap, scale, gap, blend).
+* `wing`: `Airplane` made of `Surface`s with `Station`s; nonlinear `lifting_line`, `vortex_lattice` (drag in the Trefftz
+  plane, profile drag from section polars), `neutral_point`, `trim`, `stability`.
+* App side: `analysis.rs` runs on a worker thread, converts the scene to an `Airplane` and caches section polars;
+  `panels/analysis.rs` is the window (key A).
+* On the wing: `app/overlay.rs` turns a report into `k3d_render::Overlay` (sheet of panels, fills, strokes; world units),
+  `Renderer::set_overlay` keeps it until the next one. Switches: `ViewSettings::lattice`. Places come from `geom::wing::Skin`
+  (span share, x/c, side of the loft) and the matrices of the drawn parts, never from the lattice's own corners, so a late
+  report cannot leave the wing; totals and balance points are hidden until the report fits the scene. Panels are matched by
+  `Lattice::rows` and `strip_edges`. Colours: Cp above minus Cp below on the scale of the pressure legend, doubled as needed.
+  Span lift and induced drag use the circulation of a strip, not its `cl`: the outermost strip also holds the pull on the tip edge.
+* Signs: positive `beta` in the scene is nose toward +z, in `Flight` wind from +z; `analysis.rs` turns it round and moves the
+  main wing to z = 0, where the lattice mirrors.
+* `app/readout.rs` decides where the large CD and L/D of the measurement panel come from: the fast analysis for a scene of
+  wings only, at rest, symmetric, away from the ground, not stalled and with a current report; the simulation otherwise. The last report is held for
+  2.5 s while a new one is made, and the analysis comes back after 0.4 s of being usable, so the source does not flicker.
+  CL, Cm, the plots and the CSV files of the measurement panel are always those of the simulation, and say so.
+* `app/export.rs` writes the tables (CSV, and the polar text of XFOIL and XFLR5, which some readers take apart by line and column).
+* `app/reshape.rs` changes a whole section (flap, thickness, camber, trailing edge, blend) from the outline it had when the
+  group was opened, and `profile::fit` turns the result into nodes: least squares for the handles, more nodes until the
+  outline is within 0.02 % of the chord (0.052 % measured at worst, between nodes beside a flap hinge). Custom sections go to the analysis
+  through `profile::open_path`, which finds a blunt trailing edge.
+* Checks: examples `foil_compare` and `wing_compare` against `validation/xflr5`. XFLR5's lifting line ignores sweep, so
+  it is no reference for swept wings.
+
+## kutta3d (app)
+
+* Central 3D viewport: orbit (left drag on empty space), pan (right/middle drag), zoom (wheel), F frames
+  the model, 1/3/7 axis views. Click selects an object; gizmo W move, E rotate, R scale.
+* Left panel "Sahne": presets, object list, parameters of the selected object. Right panel "Ölçümler": CL,
+  CD, L/D, Cm, centre of pressure, flow state (attached/separating/stalled), Re, plots: live CL-alpha
+  polar, CL-CD, spanwise load against the ellipse, force history. View controls grouped by layer.
+* Bottom: timeline (scrub, keys, drag keys, copy/paste pose, loop length, play), and the section editor
+  as a mode: pen, drag nodes and handles, insert/delete, auto-smooth, cut into two parts, NACA/.dat/SVG load.
+* Undo/redo by scene snapshots. File: new, open, save, save as, import model, export CSV, screenshot.
+* Flow: Re (log slider), inlet speed, quality (cell budget 1/3/6/12 M), margin, ground, symmetry auto/off,
+  steps per frame auto (targets 60 fps from the measured GPU time) or fixed. Space pause, N step, . reset.
+* Geometry is rebuilt on a worker thread, newest request wins; the UI never stalls.
+* CLI: `--scene file`, `--preset name`, `--fullscreen`, `--hide-ui`, `--udp addr` (the original's
+  text protocol: AOA, SPD, CTRL, GLOW, STREAMLINES, PARTICLES, MODE, DEMO), `--shot out.png --seconds n`.
