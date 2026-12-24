@@ -4,13 +4,15 @@ use crate::{
     app::{Plot, Replace, Studio, Sweep},
     builder::Change,
     camera_path::CameraKey,
-    engine, files,
+    engine::{self, Engine},
+    files,
     film::{Film, Shot},
     history::History,
     i18n::Message,
     import::How,
+    panels::stations,
     remote::Command,
-    setup::Extras,
+    setup::{self, Extras},
     section_editor::{self, Section, SectionEditor},
     timeline,
 };
@@ -18,7 +20,7 @@ use eframe::egui::ViewportCommand;
 use k3d_geom::{
     presets,
     profile::{self, NacaProblem, Profile},
-    scene::{Object, Pose, Scene},
+    scene::{Object, Pose, Scene, Shape},
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -108,14 +110,21 @@ impl Studio {
     /// Forget what the mouse is holding: the object, key or node may be another one now.
     fn cancel_drags(&mut self) {
         self.gizmo_drag = None;
+        self.station_drag = None;
         self.timeline.cancel_drag();
     }
 
-    fn after_history_jump(&mut self) {
+    pub fn after_history_jump(&mut self) {
         self.cancel_drags();
         self.engine.request(self.history.scene.clone(), Change::Geometry);
         self.engine.metrics.polar.clear();
         let selected = self.selected.filter(|i| *i < self.scene().objects.len());
+        // The chosen station may be gone.
+        let stations = match self.selected_object().map(|o| &o.shape) {
+            Some(Shape::Wing(wing)) if !wing.breaks.is_empty() => wing.breaks.len() + 2,
+            _ => 0,
+        };
+        self.station = self.station.filter(|k| *k < stations);
         // Keep the section editor open, on the outline that is current now.
         let editor = self.section_editor.take();
         self.select(selected);
@@ -123,7 +132,7 @@ impl Studio {
             && let Some(object) = self.scene().objects.get(editor.object)
             && let Some(profile) = section_editor::profile_of(&object.shape, editor.section)
         {
-            editor.reload(&profile.clone());
+            editor.reload(&profile);
             self.section_editor = Some(editor);
         }
     }
@@ -133,15 +142,16 @@ impl Studio {
         if self.selected != index {
             self.section_editor = None;
             self.gizmo_drag = None;
+            self.station = None;
         }
         self.selected = index;
         self.refresh_text_fields();
     }
 
     fn refresh_text_fields(&mut self) {
-        let section = self.section_editor.as_ref().map_or(Section::Root, |e| e.section);
+        let section = self.chosen_section().unwrap_or_default();
         let object = self.selected_object();
-        let naca = match object.and_then(|o| section_editor::profile_of(&o.shape, section)) {
+        let naca = match object.and_then(|o| section_editor::profile_of(&o.shape, section)).as_deref() {
             Some(Profile::Naca(code)) => code.clone(),
             _ => String::new(),
         };
@@ -204,18 +214,21 @@ impl Studio {
 
     pub fn open_section_editor(&mut self, section: Section) {
         if let Some(index) = self.selected
-            && let Some(profile) = section_editor::profile_of(&self.scene().objects[index].shape, section)
+            && let Some(profile) = section_editor::profile_of(&self.scene().objects[index].shape, section).map(|p| p.into_owned())
         {
-            let mut editor = SectionEditor::new(index, section, profile);
+            let mut editor = SectionEditor::new(index, section, &profile);
             if let Some(old) = &self.section_editor {
-                editor.continue_from(old, profile);
+                editor.continue_from(old, &profile);
+            }
+            if let Shape::Wing(wing) = &self.scene().objects[index].shape {
+                self.station = (!wing.breaks.is_empty()).then(|| stations::station_of(wing, section));
             }
             self.section_editor = Some(editor);
             self.refresh_text_fields();
         }
     }
 
-    /// Use the code typed into the NACA field for the open section, else the root.
+    /// Use the code typed into the NACA field for the open or chosen section, else the root.
     pub fn apply_naca(&mut self) {
         let code = self.naca_input.trim().to_lowercase();
         if code == "neko" {
@@ -226,8 +239,30 @@ impl Studio {
             self.show_message(naca_message(&code, problem));
             return;
         }
-        let section = self.section_editor.as_ref().map_or(Section::Root, |e| e.section);
-        self.set_section(section, Profile::Naca(code));
+        self.set_section(self.chosen_section().unwrap_or_default(), Profile::Naca(code));
+    }
+
+    /// The one that the NACA field stands for and a dropped `.dat` is meant for: that of the open editor, else of
+    /// the chosen station.
+    pub fn chosen_section(&self) -> Option<Section> {
+        match (&self.section_editor, self.station, self.selected_object().map(|o| &o.shape)) {
+            (Some(editor), ..) => Some(editor.section),
+            (None, Some(k), Some(Shape::Wing(wing))) => Some(stations::section_of(wing, k)),
+            _ => None,
+        }
+    }
+
+    /// Mark a station of the selected wing. An open editor follows; `open` opens it.
+    pub fn choose_station(&mut self, station: Option<usize>, open: bool) {
+        self.station = station;
+        let section = match (station, self.selected_object().map(|o| &o.shape)) {
+            (Some(k), Some(Shape::Wing(wing))) => Some(stations::section_of(wing, k)),
+            _ => None,
+        };
+        match section {
+            Some(section) if open || self.section_editor.is_some() => self.open_section_editor(section),
+            _ => self.refresh_text_fields(),
+        }
     }
 
     /// Replace a section of the selected object and show it in the open editor.
@@ -267,7 +302,7 @@ impl Studio {
     }
 
     /// Back to where the sweep began.
-    fn end_sweep(&mut self) {
+    pub fn end_sweep(&mut self) {
         if let Some(sweep) = self.sweep.take() {
             self.engine.playing = sweep.was_playing;
             self.set_alpha(sweep.previous_alpha);
@@ -322,6 +357,9 @@ impl Studio {
         self.engine.playing = false;
         self.playback.running = true;
         self.engine.metrics.polar.clear();
+        if let Some(c) = &mut self.compare {
+            c.pair.engine.metrics.polar.clear();
+        }
         self.plot = Plot::Polar;
         self.set_alpha(*sweep.alphas.start() as f32);
         self.sweep = Some(sweep);
@@ -330,7 +368,8 @@ impl Studio {
     pub fn advance_sweep(&mut self) {
         let Some(sweep) = &self.sweep else { return };
         let alpha = self.engine.alpha.round() as i32;
-        if !self.engine.metrics.settled() || !self.engine.metrics.polar.contains_key(&alpha) {
+        let done = |e: &Engine| e.metrics.settled() && e.metrics.polar.contains_key(&alpha);
+        if !done(&self.engine) || self.compare.as_ref().is_some_and(|c| !done(&c.pair.engine)) {
             return;
         }
         if alpha + sweep.step <= *sweep.alphas.end() {
@@ -359,7 +398,10 @@ impl Studio {
                 Command::Demo(seconds) => self.remote.demo_after = seconds,
             }
         }
+        // Two flows wait for the loads of their rotors at every new angle; the demo waits with them.
+        let waiting = self.engine.driven && !self.engine.rotors_ready() && self.compare.is_some();
         match self.remote.demo_pose().filter(|_| self.sweep.is_none()) {
+            Some(_) if waiting => {}
             Some(goal) => {
                 // Glide from wherever the user left the controls.
                 let gain = 1.0 - (-frame_seconds.min(0.2) * 0.7).exp();
@@ -407,7 +449,7 @@ impl Studio {
             }
             Replace::Preset(name) => {
                 if let Some(scene) = presets::get(&name) {
-                    self.load_scene(scene, None, &Extras::default());
+                    self.load_scene(scene, None, &setup::of_preset(&name));
                 }
             }
             Replace::File(path) => self.import_as(path, How::Replace),
@@ -415,9 +457,21 @@ impl Studio {
     }
 
     pub fn load_scene(&mut self, scene: Scene, file: Option<PathBuf>, extras: &Extras) {
+        // The size and speed of a rotor say nothing about a wing or a car.
+        if self.scene().is_led_by_rotor() && !scene.is_led_by_rotor() && extras.setup.is_none() {
+            let fresh = crate::analysis::Settings::default();
+            (self.analysis.settings.chord_m, self.analysis.settings.speed) = (fresh.chord_m, fresh.speed);
+        }
+        if extras.setup.is_none() {
+            let left = setup::without_preset(self.setup());
+            self.engine.re = left.re;
+            let s = &mut self.analysis.settings;
+            (s.chord_m, s.speed, s.mass) = (left.real_chord, left.real_speed, left.mass);
+        }
         let scene = Arc::new(scene);
         self.file = file;
         self.section_editor = None;
+        self.station = None;
         self.cancel_drags();
         self.sweep = None;
         self.engine.playhead = 0.0;
@@ -437,8 +491,12 @@ impl Studio {
         if let Some(page) = extras.analysis {
             (self.analysis_page, self.panels.analysis) = (page, true);
         }
+        // The design that others are compared with stays when another one is loaded.
+        let beside = self.history.beside.take();
         self.history = History::new(scene.clone(), self.setup());
+        self.history.beside = beside;
         self.engine.metrics.polar.clear();
+        self.engine.rotors.kept.retain(|_| scene.main_rotor().is_some());
         self.panels.timeline |= scene.objects.iter().any(|o| !o.keys.is_empty());
         self.select((!scene.objects.is_empty()).then_some(0));
         self.engine.request(scene, Change::Scene);
@@ -457,6 +515,7 @@ impl Studio {
             setup: Some(self.setup()),
             camera: Some(CameraKey::of(&self.engine.camera, 0.0)),
             analysis: self.panels.analysis.then_some(self.analysis_page),
+            note: None,
         }
     }
 
@@ -494,6 +553,19 @@ impl Studio {
         }
     }
 
+    /// The selected wing as a table or for XFLR5, in the size of the real one.
+    pub fn export_wing(&mut self) {
+        let Some(object) = self.selected_object() else { return };
+        let Shape::Wing(wing) = &object.shape else { return };
+        let name = self.lang.name(&object.name).to_string();
+        let metres = self.analysis.settings.chord_m / self.scene().reference().chord.max(1e-6) * object.pose_at(0.0).0.scale;
+        let table = self.lang.t("Tablo, CSV", "Table, CSV");
+        let dialog = rfd::FileDialog::new().add_filter("XFLR5, XML", &["xml"]).add_filter(table, &["csv"]).set_file_name(format!("{name}.xml"));
+        let Some(path) = dialog.save_file() else { return };
+        let message = files::save_wing(&path, &name, wing, metres).unwrap_or_else(|e| e);
+        self.show_message(message);
+    }
+
     pub fn screenshot_dialog(&mut self) {
         let dialog = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name("kutta3d.png");
         if let Some(path) = dialog.save_file() {
@@ -525,7 +597,16 @@ impl Studio {
         let scene = work.join("scene.k3d");
         files::save(self.scene(), &self.extras(), &scene).map_err(|e| e.text(self.lang).to_string())?;
         let e = &self.engine;
+        let beside = match &self.compare {
+            Some(c) => {
+                let path = work.join("beside.k3d");
+                files::save(c.pair.design(), &Extras::default(), &path).map_err(|e| e.text(self.lang).to_string())?;
+                Some(path)
+            }
+            None => None,
+        };
         let shot = Shot {
+            beside,
             name: path.file_stem().unwrap_or_default().to_string_lossy().into(),
             scene: Some(scene),
             cells: Some(e.tunnel.million_cells),
@@ -539,6 +620,7 @@ impl Studio {
             re: Some(e.re),
             speed: Some(e.speed),
             anim_rate: Some(e.anim_rate),
+            real: Some(e.real),
             ..Default::default()
         };
         let film = Film { size: [1920, 1080], fps: 60, shots: vec![shot] };

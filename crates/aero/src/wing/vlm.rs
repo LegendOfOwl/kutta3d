@@ -143,6 +143,7 @@ fn between(a: &Station, b: &Station, t: f64) -> Station {
         eta: l(a.eta, b.eta),
         camber,
         alpha0: l(a.alpha0, b.alpha0),
+        kink: false,
         thickness: l(a.thickness, b.thickness),
     }
 }
@@ -185,6 +186,9 @@ fn columns(surface: &Surface, index: usize, n: usize) -> Result<Vec<Col>, String
             || (1..len.len() - 1).any(|i| {
                 if (len[i] / total - sf).abs() > 1e-6 {
                     return false;
+                }
+                if surface.stations[i].kink {
+                    return true;
                 }
                 let dir = |a: usize, b: usize| unit(sub(surface.stations[b].le, surface.stations[a].le));
                 dot(dir(i - 1, i), dir(i, i + 1)) < 0.985

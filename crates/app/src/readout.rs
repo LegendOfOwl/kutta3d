@@ -23,6 +23,8 @@ pub enum Standing {
     Moving,
     /// Near the ground, which the analysis leaves out.
     Ground,
+    /// In the slipstream of a propeller, likewise.
+    Washed,
     Stalled,
     /// Calculated as a symmetric wing although it is not.
     Tilted,
@@ -60,6 +62,8 @@ pub fn judge(report: Option<&Report>, now: &Present) -> (Standing, bool) {
         Standing::Moving
     } else if scene.ground {
         Standing::Ground
+    } else if scene.main_rotor().is_some() {
+        Standing::Washed
     } else if r.is_stalled() {
         Standing::Stalled
     } else if r.tilted {
@@ -145,7 +149,8 @@ mod tests {
         assert_eq!(standing(preset("winglet"), 4.0), Standing::Good);
         assert_eq!(standing(preset("wing"), 20.0), Standing::Stalled);
         assert_eq!(standing(preset("airliner"), 3.0), Standing::Bodies);
-        for name in ["car", "sphere", "propeller"] {
+        assert_eq!(standing(preset("propeller_wing"), 4.0), Standing::Washed);
+        for name in ["car", "sphere", "propeller", "helicopter"] {
             assert_eq!(standing(preset(name), 0.0), Standing::Absent, "{name}");
         }
         let mut wing = preset("wing");

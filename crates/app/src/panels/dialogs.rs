@@ -71,9 +71,10 @@ fn shortcuts(l: Lang) -> [Group; 4] {
             vec![
                 ("Q  D", l.t("duman, boya", "smoke, dye")),
                 ("B  S", l.t("duman çizgileri, akım çizgileri", "smoke lines, streamlines")),
-                ("H", l.t("hava ızgarası", "air grid")),
-                ("V", l.t("kesit: hız, basınç, girdap, kapalı", "slice: speed, pressure, vorticity, off")),
+                ("H  P", l.t("hava ızgarası, yağmur ve toz", "air grid, rain and dust")),
+                ("V", l.t("kesit: hız, basınç, girdap, helisellik, Q", "slice: speed, pressure, vorticity, helicity, Q")),
                 ("A", l.t("analiz penceresi", "analysis window")),
+                ("C", l.t("iki tasarımı karşılaştır", "compare two designs")),
                 ("G", l.t("parlama", "glow")),
                 ("F", l.t("modeli çerçevele", "frame the model")),
                 ("1  3  7", l.t("yandan, arkadan, üstten", "side, back, top")),

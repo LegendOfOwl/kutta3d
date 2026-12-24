@@ -1,6 +1,7 @@
 //! GPU resources and the frame protocol of the solver.
 
 use crate::codegen::{COMPACT_SCALE, Flags, step_shader};
+use crate::disc::{self, Disc, DiscLoad, GpuDiscs, MAX_DISCS, RINGS, Reader, SECTORS, SUMS, WAKE_MAX};
 use crate::lattice;
 use glam::{DMat4, DVec3, Mat4, Vec3, Vec4};
 use k3d_geom::types::{Domain, MAX_PARTS, Sdf};
@@ -67,11 +68,22 @@ pub struct SimParams {
     /// And keep it for every wall cell in `Solver::shear_buffer`, which takes
     /// `Solver::SHEAR_BYTES` per cell.
     pub shear: bool,
+    /// Speed in which everything that comes out is measured, cells per step; 0: that of the wind.
+    /// The two textures, the shear and `Loads` are then over this speed and its dynamic pressure. For
+    /// rotors that blow far faster than the wind, as in hover. The loads of discs, `DiscLoad` and `re` stay with the wind.
+    pub unit: f32,
+}
+
+impl SimParams {
+    /// `unit`, or the speed of the wind.
+    pub fn measure(&self) -> f32 {
+        if self.unit > 0.0 { self.unit } else { self.u }
+    }
 }
 
 impl Default for SimParams {
     fn default() -> Self {
-        SimParams { u: 0.08, re: 20000.0, cs: 0.12, wall_model: true, turbulence: 0.0, coherent: true, laminar: false, wander: 0.0, friction: false, shear: false }
+        SimParams { u: 0.08, re: 20000.0, cs: 0.12, wall_model: true, turbulence: 0.0, coherent: true, laminar: false, wander: 0.0, friction: false, shear: false, unit: 0.0 }
     }
 }
 
@@ -95,6 +107,8 @@ pub struct Loads {
     pub unstable: bool,
     /// Cells at which the velocity or density limiter was active, per step (rounded up).
     pub limited: u32,
+    /// What the discs put into the air, in the order of `Solver::set_discs`.
+    pub discs: Vec<DiscLoad>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -125,6 +139,7 @@ impl Loads {
         }
         self.span.iter_mut().zip(&before.span).for_each(|(a, b)| *a = 0.5 * (*a + *b));
         self.limited = self.limited.max(before.limited);
+        self.discs.iter_mut().zip(&before.discs).for_each(|(a, b)| a.average(b));
     }
 }
 
@@ -140,11 +155,16 @@ pub struct Options {
     /// Store populations as 16-bit floats, if the device can: half the memory and more
     /// speed. The rounding error is far below that of the grid.
     pub compact: bool,
+    /// Speed limit of the slipstream behind a disc, see `WAKE_MAX`.
+    pub wake_max: f32,
+    /// Take the preference for the axes of the grid out of the equilibrium, see `lattice::ghost`.
+    /// Round slipstreams stay round. Off only to show what it does.
+    pub isotropic: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { periodic: [false; 3], workgroup: [64, 1, 1], tau_min: TAU_MIN, compact: true }
+        Options { periodic: [false; 3], workgroup: [64, 1, 1], tau_min: TAU_MIN, compact: true, wake_max: WAKE_MAX, isotropic: true }
     }
 }
 
@@ -161,6 +181,8 @@ struct StepParams {
     wall_model: f32,
     gusts: f32,
     coherent: f32,
+    unit: f32,
+    pad: [f32; 3],
     walls: [Vec4; 3 * MAX_PARTS],
     gust: [Gust; GUSTS],
 }
@@ -249,6 +271,8 @@ struct DerivedParams {
 struct LayerParams {
     n: [u32; 3],
     u: f32,
+    unit: f32,
+    pad: [f32; 3],
 }
 
 /// Uniform of friction.wgsl.
@@ -293,8 +317,10 @@ struct Slot {
     /// Steps in the batch.
     steps: u32,
     u: f32,
+    unit: f32,
     mref: Vec3,
     friction: bool,
+    discs: Vec<Reader>,
 }
 
 const FREE: u8 = 0;
@@ -317,6 +343,18 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let _ = self.0.compare_exchange(BUSY, FREE, Release, Acquire);
     }
+}
+
+/// What the discs need on the GPU, made when the first one comes.
+struct DiscGpu {
+    uniform: wgpu::Buffer,
+    table: wgpu::Buffer,
+    sums: wgpu::Buffer,
+    layout: wgpu::BindGroupLayout,
+    groups: [wgpu::BindGroup; 2],
+    pipe_step: wgpu::ComputePipeline,
+    pipe_last: wgpu::ComputePipeline,
+    pipe_look: wgpu::ComputePipeline,
 }
 
 /// The GPU half of a wind tunnel. Dropping it destroys its buffers and textures at once,
@@ -376,6 +414,9 @@ pub struct Solver {
     pipe_part: wgpu::ComputePipeline,
     pipe_derived: wgpu::ComputePipeline,
 
+    discs: Vec<Disc>,
+    disc_gpu: Option<DiscGpu>,
+
     /// Index of the buffer that holds the current state.
     cur: usize,
     steps: u64,
@@ -419,6 +460,9 @@ const CLOCK: wgpu::BindingType = wgpu::BindingType::Buffer {
     has_dynamic_offset: true,
     min_binding_size: wgpu::BufferSize::new(16),
 };
+/// Bindings of the step shader; the last three only while there are discs.
+const STEP_TYPES: [wgpu::BindingType; 12] =
+    [UNIFORM, storage(true), storage(true), storage(false), storage(false), TEX_OUT, CLOCK, TEX_IN, storage(true), UNIFORM, storage(true), storage(false)];
 const fn storage(read_only: bool) -> wgpu::BindingType {
     wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Storage { read_only },
@@ -485,7 +529,7 @@ fn pack_sdf(data: &[f32], band: f32) -> impl Iterator<Item = u32> + '_ {
 fn sane(p: SimParams) -> SimParams {
     let or = |v: f32, d: f32| if v.is_finite() { v } else { d };
     let d = SimParams::default();
-    SimParams { u: or(p.u, d.u).clamp(1e-3, 0.2), re: or(p.re, d.re).max(1e-3), cs: or(p.cs, d.cs).clamp(0.0, 1.0), turbulence: or(p.turbulence, 0.0).clamp(0.0, 0.2), wander: or(p.wander, 0.0).max(0.0), ..p }
+    SimParams { u: or(p.u, d.u).clamp(1e-3, 0.2), re: or(p.re, d.re).max(1e-3), cs: or(p.cs, d.cs).clamp(0.0, 1.0), turbulence: or(p.turbulence, 0.0).clamp(0.0, 0.2), wander: or(p.wander, 0.0).max(0.0), unit: or(p.unit, 0.0).clamp(0.0, 0.35), ..p }
 }
 
 impl Solver {
@@ -602,20 +646,13 @@ impl Solver {
             (set, buffer(dev, "timestamps", 16, B::QUERY_RESOLVE | B::COPY_SRC))
         });
 
-        let step_layout = layout(dev, "step", &[UNIFORM, storage(true), storage(true), storage(false), storage(false), TEX_OUT, CLOCK, TEX_IN, storage(true)]);
+        let step_layout = layout(dev, "step", &STEP_TYPES[..9]);
         let geo_layout = layout(dev, "geo", &[UNIFORM_DYN, storage(false), storage(true)]);
         let layer_layout = layout(dev, "layer", &[UNIFORM, storage(true), TEX_IN, storage(true), storage(false)]);
         let shear_layout = layout(dev, "friction", &[UNIFORM, UNIFORM, storage(true), TEX_IN, storage(true), storage(false), storage(false)]);
         let derived_layout = layout(dev, "derived", &[UNIFORM, storage(true), TEX_IN, TEX_OUT]);
 
-        let flags = Flags { n: d.n, symmetric: d.symmetric, ground: d.ground, periodic: opt.periodic, workgroup: opt.workgroup, compact: opt.compact };
-        let hot = |measure, write| {
-            let desc = wgpu::ShaderModuleDescriptor {
-                label: Some("step"),
-                source: wgpu::ShaderSource::Wgsl(step_shader(&flags, measure, write).into()),
-            };
-            dev.create_shader_module(desc)
-        };
+        let hot = |measure, write| Self::step_module(dev, &d, &opt, measure, write, false);
         let module = |label, src: &str| {
             dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) })
         };
@@ -635,7 +672,7 @@ impl Solver {
         let (shear, rub) = (Self::make_shear(dev, if p.shear { n } else { 1 }), Self::make_rub(dev, 0));
         let shear_uniform = buffer(dev, "friction params", size_of::<FrictionParams>() as u64, B::UNIFORM | B::COPY_DST);
         let shear_group = Self::make_shear_group(dev, &shear_layout, &shear_uniform, &uniform, &geo, &macro_view, &layer[0], &shear, &rub);
-        let step_groups = Self::make_step_groups(dev, &step_layout, &uniform, &clock, &geo, &f, &bins, &macro_view, &derived_view, &layer[0]);
+        let step_groups = Self::make_step_groups(dev, &step_layout, &uniform, &clock, &geo, &f, &bins, &macro_view, &derived_view, &layer[0], &[]);
         let derived_group = group(
             dev,
             &derived_layout,
@@ -706,6 +743,8 @@ impl Solver {
             step_groups,
             geo_group,
             derived_group,
+            discs: vec![],
+            disc_gpu: None,
             cur: 0,
             steps: 0,
             drift: 0.0,
@@ -715,6 +754,12 @@ impl Solver {
             serial: 0,
             single: None,
         }
+    }
+
+    fn step_module(dev: &wgpu::Device, d: &Domain, opt: &Options, measure: bool, write: bool, discs: bool) -> wgpu::ShaderModule {
+        let flags = Flags { n: d.n, symmetric: d.symmetric, ground: d.ground, periodic: opt.periodic, workgroup: opt.workgroup, compact: opt.compact, isotropic: opt.isotropic };
+        let source = wgpu::ShaderSource::Wgsl(step_shader(&flags, measure, write, discs).into());
+        dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("step"), source })
     }
 
     fn make_layer(dev: &wgpu::Device, cells: u64) -> [wgpu::Buffer; 2] {
@@ -782,8 +827,64 @@ impl Solver {
 
     fn rebind_steps(&mut self) {
         self.step_groups = Self::make_step_groups(
-            &self.dev, &self.step_layout, &self.uniform, &self.clock, &self.geo, &self.f, &self.bins, &self.macro_view, &self.derived_view, &self.layer[0],
+            &self.dev, &self.step_layout, &self.uniform, &self.clock, &self.geo, &self.f, &self.bins, &self.macro_view, &self.derived_view, &self.layer[0], &[],
         );
+        if let Some(mut g) = self.disc_gpu.take() {
+            g.groups = self.disc_groups(&g.layout, [&g.uniform, &g.table, &g.sums]);
+            self.disc_gpu = Some(g);
+        }
+    }
+
+    fn disc_groups(&self, l: &wgpu::BindGroupLayout, more: [&wgpu::Buffer; 3]) -> [wgpu::BindGroup; 2] {
+        Self::make_step_groups(&self.dev, l, &self.uniform, &self.clock, &self.geo, &self.f, &self.bins, &self.macro_view, &self.derived_view, &self.layer[0], &more)
+    }
+
+    fn make_disc_gpu(&self) -> DiscGpu {
+        use wgpu::BufferUsages as B;
+        let dev = &self.dev;
+        let uniform = buffer(dev, "discs", size_of::<GpuDiscs>() as u64, B::UNIFORM | B::COPY_DST);
+        let table = buffer(dev, "disc loads", (MAX_DISCS * RINGS * SECTORS * 8) as u64, B::STORAGE | B::COPY_DST);
+        let sums = buffer(dev, "disc sums", (MAX_DISCS * SUMS * 4) as u64, B::STORAGE | B::COPY_SRC | B::COPY_DST);
+        let layout = layout(dev, "step with discs", &STEP_TYPES);
+        let [pipe_step, pipe_last, pipe_look] = std::thread::scope(|scope| {
+            [(false, true), (true, true), (true, false)]
+                .map(|(measure, write)| {
+                    let layout = &layout;
+                    scope.spawn(move || pipeline(dev, layout, &Self::step_module(dev, &self.d, &self.opt, measure, write, true), "step"))
+                })
+                .map(|thread| thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+        });
+        let groups = self.disc_groups(&layout, [&uniform, &table, &sums]);
+        DiscGpu { uniform, table, sums, layout, groups, pipe_step, pipe_last, pipe_look }
+    }
+
+    /// Replace the actuator discs, up to `MAX_DISCS`; the flow is kept. Call it as often as they
+    /// move, tilt or change their load: each batch runs with the discs as they are at `encode`.
+    /// `Disc::check` tells whether they can act as asked. The first disc compiles its shaders,
+    /// which takes a moment (seconds with DirectX); without discs the steps are those of a tunnel
+    /// that never had one.
+    pub fn set_discs(&mut self, discs: &[Disc]) {
+        assert!(discs.len() <= MAX_DISCS, "{} discs; at most {MAX_DISCS} are possible", discs.len());
+        self.discs = discs.to_vec();
+        if !discs.is_empty() {
+            self.prepare_discs();
+        }
+    }
+
+    /// Compile the shaders for discs now, where nobody waits for it, and not at the first `set_discs`.
+    pub fn prepare_discs(&mut self) {
+        if self.disc_gpu.is_none() {
+            self.disc_gpu = Some(self.make_disc_gpu());
+        }
+    }
+
+    /// Whether `set_discs` is quick.
+    pub fn has_disc_shaders(&self) -> bool {
+        self.disc_gpu.is_some()
+    }
+
+    pub fn discs(&self) -> &[Disc] {
+        &self.discs
     }
 
     fn make_bins(dev: &wgpu::Device, d: &Domain, parts: usize) -> wgpu::Buffer {
@@ -793,20 +894,22 @@ impl Solver {
         buffer(dev, "load bins", size, B::STORAGE | B::COPY_SRC | B::COPY_DST)
     }
 
-    /// Every slot holds the bins, the two time stamps and the friction sums.
+    /// Every slot holds the bins, the two time stamps, the friction sums and those of the discs.
     fn make_slots(dev: &wgpu::Device, bins: u64, rub: u64) -> Vec<Slot> {
         use wgpu::BufferUsages as B;
         (0..STAGING)
             .map(|_| Slot {
-                buf: buffer(dev, "load readback", bins.next_multiple_of(8) + 16 + rub, B::MAP_READ | B::COPY_DST),
+                buf: buffer(dev, "load readback", bins.next_multiple_of(8) + 16 + rub + (MAX_DISCS * SUMS * 4) as u64, B::MAP_READ | B::COPY_DST),
                 state: Default::default(),
                 serial: 0,
                 step: 0,
                 epoch: 0,
                 steps: 0,
                 u: 0.0,
+                unit: 0.08,
                 mref: Vec3::ZERO,
                 friction: false,
+                discs: vec![],
             })
             .collect()
     }
@@ -822,6 +925,7 @@ impl Solver {
         group(dev, l, &[wgpu::BindingResource::Buffer(one), geo.as_entire_binding(), atlas.as_entire_binding()])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_step_groups(
         dev: &wgpu::Device,
         l: &wgpu::BindGroupLayout,
@@ -833,23 +937,22 @@ impl Solver {
         out: &wgpu::TextureView,
         derived: &wgpu::TextureView,
         layer: &wgpu::Buffer,
+        discs: &[&wgpu::Buffer],
     ) -> [wgpu::BindGroup; 2] {
         [0, 1].map(|i| {
-            group(
-                dev,
-                l,
-                &[
-                    uniform.as_entire_binding(),
-                    geo.as_entire_binding(),
-                    f[i].as_entire_binding(),
-                    f[1 - i].as_entire_binding(),
-                    bins.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(out),
-                    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: clock, offset: 0, size: wgpu::BufferSize::new(16) }),
-                    wgpu::BindingResource::TextureView(derived),
-                    layer.as_entire_binding(),
-                ],
-            )
+            let mut entries = vec![
+                uniform.as_entire_binding(),
+                geo.as_entire_binding(),
+                f[i].as_entire_binding(),
+                f[1 - i].as_entire_binding(),
+                bins.as_entire_binding(),
+                wgpu::BindingResource::TextureView(out),
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: clock, offset: 0, size: wgpu::BufferSize::new(16) }),
+                wgpu::BindingResource::TextureView(derived),
+                layer.as_entire_binding(),
+            ];
+            entries.extend(discs.iter().map(|b| b.as_entire_binding()));
+            group(dev, l, &entries)
         })
     }
 
@@ -1027,6 +1130,8 @@ impl Solver {
             wall_model: if !self.p.wall_model { 0.0 } else if self.p.laminar { 2.0 } else { 1.0 },
             gusts: if self.p.turbulence > 0.0 { GUSTS as f32 } else { 0.0 },
             coherent: if self.p.coherent && self.p.cs > 0.0 { 18.0 * 2f32.sqrt() * COHERENT } else { 0.0 },
+            unit: self.p.measure(),
+            pad: [0.0; 3],
             walls,
             gust: gusts(self.p.turbulence, self.p.u, (self.d.ref_len / self.d.dx) as f64, self.drift),
         }
@@ -1129,7 +1234,7 @@ impl Solver {
         enc.clear_buffer(&self.bins, 0, None);
         let laminar = self.p.laminar && self.p.wall_model;
         if laminar {
-            self.upload(enc, &self.layer_uniform, bytemuck::bytes_of(&LayerParams { n: self.d.n, u: self.p.u }));
+            self.upload(enc, &self.layer_uniform, bytemuck::bytes_of(&LayerParams { n: self.d.n, u: self.p.u, unit: self.p.measure(), pad: [0.0; 3] }));
             if self.need_init {
                 enc.clear_buffer(&self.layer[0], 0, None);
             }
@@ -1137,16 +1242,28 @@ impl Solver {
         let friction = self.p.friction || self.p.shear;
         if friction {
             let ref_cells = self.d.ref_len / self.d.dx;
-            let age = (self.drift + steps as f64 * self.p.u as f64) as f32 / ref_cells;
+            // In lengths of the measuring speed.
+            let pace = self.p.measure() / self.p.u;
+            let age = (self.drift + steps as f64 * self.p.u as f64) as f32 * pace / ref_cells;
             let [longest, shortest] = SHEAR_TIME;
             let time = if self.geo_dirty { shortest } else { (0.25 * age).clamp(shortest, longest) };
-            let blend = -(-(steps as f32 * self.p.u) / (time * ref_cells)).exp_m1();
+            let blend = -(-(steps as f32 * self.p.u * pace) / (time * ref_cells)).exp_m1();
             let flags = self.d.symmetric as u32 | (self.d.ground as u32) << 1 | (self.geo_dirty as u32) << 2 | (self.p.shear as u32) << 3;
             self.upload(enc, &self.shear_uniform, bytemuck::bytes_of(&FrictionParams { n: self.d.n, blend, flags, pad: [0; 3] }));
             enc.clear_buffer(&self.rub, 0, None);
             if self.need_init {
                 enc.clear_buffer(&self.shear, 0, None);
             }
+        }
+        let mut disc_readers = vec![];
+        let mut blowing = false;
+        if let (Some(g), false) = (&self.disc_gpu, self.discs.is_empty()) {
+            let (uniform, table, readers) = disc::pack(&self.discs, &self.d, self.p.u, self.opt.wake_max, self.shift[1].as_vec3());
+            self.upload(enc, &g.uniform, bytemuck::bytes_of(&uniform));
+            self.upload(enc, &g.table, bytemuck::cast_slice(&table));
+            enc.clear_buffer(&g.sums, 0, None);
+            disc_readers = readers;
+            blowing = uniform.count > 0;
         }
         {
             let timestamp_writes = self.query.as_ref().map(|(set, _)| wgpu::ComputePassTimestampWrites {
@@ -1175,14 +1292,18 @@ impl Solver {
                     pass.dispatch_workgroups(sx, sy, sz);
                 }
             }
+            let (look, last, step, step_groups) = match &self.disc_gpu {
+                Some(g) if blowing => (&g.pipe_look, &g.pipe_last, &g.pipe_step, &g.groups),
+                _ => (&self.pipe_look, &self.pipe_last, &self.pipe_step, &self.step_groups),
+            };
             for s in 0..steps.max(1) {
                 pass.set_pipeline(match steps {
-                    0 => &self.pipe_look,
-                    _ if s + LOAD_STEPS >= steps => &self.pipe_last,
-                    _ => &self.pipe_step,
+                    0 => look,
+                    _ if s + LOAD_STEPS >= steps => last,
+                    _ => step,
                 });
                 let tick = s as u64 * clocks as u64 / steps.max(1) as u64 * CLOCK_STRIDE;
-                pass.set_bind_group(0, &self.step_groups[self.cur], &[tick as u32]);
+                pass.set_bind_group(0, &step_groups[self.cur], &[tick as u32]);
                 pass.dispatch_workgroups(sx, sy, sz);
                 if steps > 0 {
                     self.cur ^= 1;
@@ -1225,9 +1346,13 @@ impl Solver {
             if friction {
                 enc.copy_buffer_to_buffer(&self.rub, 0, &s.buf, size.next_multiple_of(8) + 16, self.rub.size());
             }
+            if let (Some(g), false) = (&self.disc_gpu, disc_readers.is_empty()) {
+                enc.copy_buffer_to_buffer(&g.sums, 0, &s.buf, size.next_multiple_of(8) + 16 + self.rub.size(), g.sums.size());
+            }
+            s.discs = disc_readers;
             s.friction = friction;
             (s.serial, s.step, s.epoch, s.steps) = (self.serial, self.steps, self.epoch, steps);
-            (s.u, s.mref) = (self.p.u, self.mref);
+            (s.u, s.unit, s.mref) = (self.p.u, self.p.measure(), self.mref);
             s.state.store(BUSY, Release);
             let ticket = Ticket(s.state.clone());
             enc.map_buffer_on_submit(&s.buf, wgpu::MapMode::Read, .., move |r| ticket.finish(r.is_ok()));
@@ -1277,7 +1402,7 @@ impl Solver {
         let size = self.bins.size() as usize;
         let v: &[i32] = bytemuck::cast_slice(&bytes[..size]);
         let (nz, dx) = (self.d.n[2] as usize, self.d.dx);
-        let q = 0.5 * s.u as f64 * s.u as f64;
+        let q = 0.5 * s.unit as f64 * s.unit as f64;
         let samples = s.steps.clamp(1, LOAD_STEPS);
         let k = samples as f64;
         let to_force = (dx * dx) as f64 / q / FIX / k;
@@ -1310,6 +1435,8 @@ impl Solver {
             let count = |n: i64| (n as f64 * twice / k) as f32;
             out.parts.push(PartLoad { force: f.as_vec3(), pressure: p.as_vec3(), friction: friction.as_vec3(), moment: m.as_vec3(), reversed: count(sum[6]), wet: count(sum[7]) });
         }
+        let sums = &rub[self.rub.size() as usize / 4..];
+        out.discs = s.discs.iter().zip(sums.chunks_exact(SUMS)).map(|(r, v)| r.read(v, s.u, k, self.d.symmetric)).collect();
         out.limited = (v[v.len() - 2] as u32).div_ceil(samples);
         out.unstable = v[v.len() - 1] != 0;
         if self.query.is_some() {
@@ -1452,7 +1579,8 @@ pub fn read_layer(s: &Solver) -> Vec<[f32; 2]> {
     bytemuck::cast_slice::<u8, u32>(&view).iter().map(|w| [half(*w as u16), half((*w >> 16) as u16)]).collect()
 }
 
-/// Blocking full-precision (rho - 1, u) per cell from the populations.
+/// Blocking full-precision (rho - 1, u) per cell from the populations. Within a disc the speed
+/// is half a step of its force ahead of that in the macroscopic texture.
 #[doc(hidden)]
 pub fn read_state(s: &Solver) -> Vec<[f32; 4]> {
     let n = s.d.cells() as usize;
@@ -1465,7 +1593,8 @@ pub fn read_state(s: &Solver) -> Vec<[f32; 4]> {
     let view = b.slice(..).get_mapped_range().unwrap();
     let bytes: &[u8] = &view;
     let f: Vec<f32> = if s.opt.compact {
-        bytemuck::cast_slice::<u8, u16>(bytes).iter().map(|h| half(*h) / COMPACT_SCALE).collect()
+        let table: Vec<f32> = (0..=u16::MAX).map(|h| half(h) / COMPACT_SCALE).collect();
+        bytemuck::cast_slice::<u8, u16>(bytes).iter().map(|h| table[*h as usize]).collect()
     } else {
         bytemuck::cast_slice(bytes).to_vec()
     };

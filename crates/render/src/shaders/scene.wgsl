@@ -70,11 +70,12 @@ fn grid_line(c: vec2f, px: f32) -> f32 {
 // ---- bodies
 struct Part { m: mat4x4f, color: vec4f, look: vec4f };
 @group(1) @binding(0) var<storage, read> parts: array<Part>;
+@group(1) @binding(1) var<storage, read> caught: array<vec2u>; // see drops.wgsl
 struct BodyV {
   @builtin(position) pos: vec4f,
   @location(0) p: vec3f,
   @location(1) n: vec3f,
-  @location(2) @interpolate(flat) look: vec2f, // roughness, metalness
+  @location(2) @interpolate(flat) look: vec3f, // roughness, metalness, 1 if no quantity is painted on it
   @location(3) @interpolate(flat) color: vec3f,
 };
 // `n.w` is the metalness; `c` the colour of the material in sRGB with its roughness.
@@ -84,7 +85,7 @@ struct BodyV {
   let own = part.look.x > 0.5;
   let look = select(part.look.yz, vec2f(c.a, n.w), own);
   let color = select(part.color.rgb, to_linear(c.rgb), own);
-  return BodyV(g.vp * vec4f(w, 1.0), w, (part.m * vec4f(n.xyz, 0.0)).xyz, look, color);
+  return BodyV(g.vp * vec4f(w, 1.0), w, (part.m * vec4f(n.xyz, 0.0)).xyz, vec3f(look, part.look.w), color);
 }
 fn field_ao(p: vec3f, n: vec3f) -> f32 {
   // Along the normal the distance grows one to one over open space; where it
@@ -97,6 +98,22 @@ fn field_ao(p: vec3f, n: vec3f) -> f32 {
   }
   return clamp(1.0 - 1.1 * occ, 0.0, 1.0);
 }
+// Local catch efficiency: hits around a point of the surface over the area around it, both taken a
+// cell off the wall and with the weights of a quadratic B-spline.
+fn catch_at(p: vec3f, n: vec3f) -> f32 {
+  let at = cell_of(p + n * g.lo.w);
+  let base = vec3i(round(at));
+  let last = vec3i(g.n.xyz) - 1;
+  var sum = vec2f(0.0);
+  for (var k = 0; k < 27; k++) {
+    let q = base + vec3i(k % 3, k / 3 % 3, k / 9) - 1;
+    if any(q < vec3i(0)) || any(q > last) { continue; }
+    let d = abs(vec3f(q) - at);
+    let w = select(0.5 * (1.5 - d) * (1.5 - d), 0.75 - d * d, d < vec3f(0.5));
+    sum += w.x * w.y * w.z * vec2f(caught[geo_index(q)]);
+  }
+  return sum.x / max(sum.y, 1.0) * g.drops[4].x;
+}
 @fragment fn fs_body(in: BodyV) -> @location(0) vec4f {
   let v = normalize(g.eye.xyz - in.p);
   var n = normalize(in.n);
@@ -104,7 +121,7 @@ fn field_ao(p: vec3f, n: vec3f) -> f32 {
   if dot(n, v) < -0.15 { n = -n; }
   var ao = 1.0;
   var albedo = in.color;
-  let mode = i32(g.misc.x);
+  let mode = select(i32(g.misc.x), 0, in.look.z > 0.5);
   if has_flow() && inside_box(in.p) {
     ao = field_ao(in.p, n);
     if mode == 1 { albedo = cp_map(flow_fluid(in.p + n * (1.2 * g.lo.w)).w); }
@@ -114,6 +131,10 @@ fn field_ao(p: vec3f, n: vec3f) -> f32 {
       var s = vec4f(0.0);
       for (var k = 0; k < 4 && s.w == 0.0; k++) { s = shear_at(in.p - vec3f(1.5 * f32(k) * g.lo.w, 0.0, 0.0), n); }
       albedo = select(vec3f(0.12), friction_map(s.xyz), s.w > 0.0);
+    }
+    if mode == 4 {
+      let beta = catch_at(in.p, normalize(in.n));
+      albedo = mix(vec3f(0.06), ramp(4u, 0.5 + 0.5 * clamp(beta, 0.0, 1.0)), g.drops[4].y);
     }
     if mode > 0 {
       // Keep the colours close to the legend: flatter light, no tint.

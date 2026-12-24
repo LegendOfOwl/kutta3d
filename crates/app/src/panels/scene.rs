@@ -89,7 +89,8 @@ fn add_menu(app: &mut Studio, ui: &mut Ui) {
         ui.set_min_width(180.0);
         for name in ["wing", "sphere", "box", "cylinder", "fuselage", "propeller"] {
             if ui.button(l.name(name)).clicked() {
-                let objects = new_objects(name);
+                let mut objects = new_objects(name);
+                fit_rotor(app, &mut objects);
                 app.add_objects(objects);
             }
         }
@@ -99,6 +100,23 @@ fn add_menu(app: &mut Studio, ui: &mut Ui) {
         }
         ui.label(RichText::new(drop_hint(l)).size(12.0).color(theme::MUTED));
     });
+}
+
+/// A propeller that comes into a scene gets a size and a rotation that suit it, and a place in front of the wing.
+fn fit_rotor(app: &Studio, objects: &mut [Object]) {
+    let scene = app.scene();
+    let metres = crate::rotor::metres(app.analysis.settings.chord_m, scene.reference().chord);
+    for o in objects {
+        let Body::Rotor(p) = &mut o.shape else { continue };
+        if scene.has_wing() {
+            let k = 1.4 * scene.reference().chord / p.diameter;
+            (p.diameter, p.chord, p.pitch) = (p.diameter * k, p.chord * k, p.pitch * k);
+        }
+        if let Some((lo, hi)) = scene.bounds() {
+            o.base.pos = Vec3::new(lo.x - 0.25 * p.diameter, 0.5 * (lo.y + hi.y), 0.5 * (lo.z + hi.z));
+        }
+        p.rpm = crate::rotor::sensible_rpm(p, metres, app.analysis.settings.speed);
+    }
 }
 
 fn drop_hint(l: Lang) -> &'static str {

@@ -23,6 +23,8 @@ pub enum Page {
     Section,
     Span,
     Stability,
+    /// Propeller or helicopter, where the scene has one.
+    Rotor,
 }
 
 const SIDE: f32 = 250.0;
@@ -33,6 +35,11 @@ pub fn show(app: &mut Studio, ctx: &Context) {
         return;
     }
     let l = app.lang;
+    // Without a wing the other pages have nothing to say.
+    let (rotor, has_wing) = (app.scene().main_rotor().is_some(), !app.scene().is_led_by_rotor());
+    if rotor != (app.analysis_page == Page::Rotor) && (!rotor || !has_wing) {
+        app.analysis_page = if rotor { Page::Rotor } else { Page::Wing };
+    }
     let mut open = true;
     // Inside the picture also in a small window; the title bar and the margins need the rest.
     let room = ctx.content_rect().size() - PLACE.to_vec2() - vec2(44.0, 92.0);
@@ -46,7 +53,10 @@ pub fn show(app: &mut Studio, ctx: &Context) {
         .collapsible(true)
         .show(ctx, |ui| {
             Panel::left("analysis settings").exact_size(SIDE).resizable(false).show(ui, |ui| {
-                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| settings(app, ui));
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.analysis_page {
+                    Page::Rotor => super::rotor::settings(app, ui),
+                    _ => settings(app, ui),
+                });
             });
             CentralPanel::default().show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -55,7 +65,11 @@ pub fn show(app: &mut Studio, ctx: &Context) {
                         (Page::Section, l.t("Kesit", "Section")),
                         (Page::Span, l.t("Açıklık dağılımı", "Span loads")),
                         (Page::Stability, l.t("Stabilite", "Stability")),
+                        (Page::Rotor, "Rotor"),
                     ] {
+                        if (page == Page::Rotor && !rotor) || (page != Page::Rotor && rotor && !has_wing) {
+                            continue;
+                        }
                         if theme::toggle(ui, app.analysis_page == page, name).clicked() {
                             app.analysis_page = page;
                         }
@@ -64,6 +78,9 @@ pub fn show(app: &mut Studio, ctx: &Context) {
                 });
                 ui.separator();
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if app.analysis_page == Page::Rotor {
+                        return super::rotor::page(app, ui);
+                    }
                     let Some(report) = &app.analysis.report.clone() else {
                         theme::note(ui, &waiting(app, l));
                         return;
@@ -76,6 +93,7 @@ pub fn show(app: &mut Studio, ctx: &Context) {
                         Page::Section => section(report, ui, l),
                         Page::Span => span(app, report, ui),
                         Page::Stability => stability(report, ui, l),
+                        Page::Rotor => {}
                     }
                 });
             });
@@ -85,16 +103,19 @@ pub fn show(app: &mut Studio, ctx: &Context) {
 
 fn export_menu(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
-    let ready = app.analysis.report.is_some();
+    let on_rotor = app.analysis_page == Page::Rotor;
+    let ready = if on_rotor { super::rotor::report(app).is_some() } else { app.analysis.report.is_some() };
     let name = l.t("Dışa aktar", "Export");
     let menu = ui.add_enabled_ui(ready, |ui| {
         ui.menu_button(name, |ui| {
             ui.set_min_width(230.0);
-            for table in Table::ALL {
+            for table in if on_rotor { &Table::ROTOR[..] } else { &Table::ALL[..] }.iter().copied() {
                 let (name, help) = match table {
                     Table::WingPolar => (l.t("Kanat poları, CSV…", "Wing polar, CSV…"), l.t("α, CL, CD, CDi, CDv, Cm, L/D", "α, CL, CD, CDi, CDv, Cm, L/D")),
                     Table::Span => (l.t("Açıklık dağılımı, CSV…", "Span loads, CSV…"), l.t("Şu anki hücum açısında", "At the present angle of attack")),
                     Table::SectionPolars => (l.t("Kesit polarları, CSV…", "Section polars, CSV…"), l.t("Tüm Reynolds sayıları tek dosyada", "All Reynolds numbers in one file")),
+                    Table::RotorCurve => (l.t("Rotor eğrisi, CSV…", "Rotor curve, CSV…"), l.t("Pervanede J, CT, CP, verim; helikopterde hıza göre güç", "J, CT, CP, efficiency of a propeller; power over speed of a helicopter")),
+                    Table::BladeLoads => (l.t("Pal boyunca yük, CSV…", "Load along the blade, CSV…"), l.t("Şu anki hızda", "At the present speed")),
                     Table::SectionTexts => (
                         l.t("Kesit polarları, XFOIL/XFLR5…", "Section polars, XFOIL/XFLR5…"),
                         l.t("Seçilen klasöre her Reynolds sayısı için bir metin dosyası", "One text file per Reynolds number, in a folder of your choice"),
@@ -114,6 +135,9 @@ fn export_menu(app: &mut Studio, ui: &mut Ui) {
 fn keep_bar(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
     ui.horizontal_wrapped(|ui| {
+        if let Some(b) = &app.analysis.beside {
+            ui.label(RichText::new(format!("• B: {}", b.title(l))).size(12.0).color(theme::DESIGN_B));
+        }
         let help = l.t(
             "Eğriler soluk çizgi olarak kalır; kanadı değiştirip karşılaştırın. En çok dört eğri, sonra en eskisi gider. CSV'ye de yazılır.",
             "The curves stay as pale lines; change the wing and compare. Up to four, then the oldest goes. They are in the CSV as well.",
@@ -300,14 +324,14 @@ fn switches(on: &mut k3d_render::Lattice, ui: &mut Ui, l: Lang) {
     }
 }
 
-fn chart(ui: &mut Ui, title: &str, x: (&str, &str), series: Vec<Series>, from_zero: bool) {
+pub fn chart(ui: &mut Ui, title: &str, x: (&str, &str), series: Vec<Series>, from_zero: bool) {
     ui.label(RichText::new(title).size(13.0).strong());
     // The friction at the nose would flatten everything behind it.
     let clip_spikes = title.contains("Cf");
-    plots::show(ui, &Chart { x_label: x.0, x_short: x.1, series, empty: "–", from_zero, clip_spikes });
+    plots::show(ui, &Chart { x_label: x.0, x_short: x.1, series, empty: "–", from_zero, clip_spikes, ..Default::default() });
 }
 
-fn series<'a>(name: &'a str, color: Color32, points: impl Iterator<Item = (f64, f64)>) -> Series<'a> {
+pub fn series<'a>(name: &'a str, color: Color32, points: impl Iterator<Item = (f64, f64)>) -> Series<'a> {
     Series { name, points: points.map(|(x, y)| [x as f32, y as f32]).collect(), dots: false, color }
 }
 
@@ -326,7 +350,8 @@ fn wing(app: &Studio, r: &Report, ui: &mut Ui) {
     };
     // Below the new ones, without a name in the plot: that stands above.
     let kept = |f: &dyn Fn(&VlmResult) -> (f64, f64)| -> Vec<Series> {
-        app.analysis.kept.iter().zip(theme::KEPT).map(|(k, color)| series("", color, k.attached().map(f))).collect()
+        let kept = app.analysis.kept.iter().zip(theme::KEPT).chain(app.analysis.beside.iter().map(|b| (b, theme::DESIGN_B)));
+        kept.map(|(k, color)| series("", color, k.attached().map(f))).collect()
     };
     let simulated = |f: &dyn Fn(&crate::metrics::PolarPoint) -> f32| Series {
         name: &dots,

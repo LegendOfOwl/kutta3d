@@ -10,7 +10,10 @@ const MAX_UNDO: usize = 100;
 struct Snapshot {
     scene: Arc<Scene>,
     setup: Arc<Setup>,
+    beside: Option<Arc<Scene>>,
 }
+
+/// Equal files. The design beside is not part of one.
 
 impl PartialEq for Snapshot {
     fn eq(&self, o: &Self) -> bool {
@@ -21,6 +24,8 @@ impl PartialEq for Snapshot {
 pub struct History {
     pub scene: Arc<Scene>,
     pub setup: Arc<Setup>,
+    /// The frozen design B of a comparison. Undo and redo cover it as well.
+    pub beside: Option<Arc<Scene>>,
     saved: Snapshot,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -31,11 +36,12 @@ pub struct History {
 impl History {
     pub fn new(scene: Arc<Scene>, setup: Setup) -> Self {
         let setup = Arc::new(setup);
-        History { scene: scene.clone(), setup: setup.clone(), saved: Snapshot { scene, setup }, undo: vec![], redo: vec![], dragging: false }
+        let saved = Snapshot { scene: scene.clone(), setup: setup.clone(), beside: None };
+        History { scene, setup, beside: None, saved, undo: vec![], redo: vec![], dragging: false }
     }
 
     fn now(&self) -> Snapshot {
-        Snapshot { scene: self.scene.clone(), setup: self.setup.clone() }
+        Snapshot { scene: self.scene.clone(), setup: self.setup.clone(), beside: self.beside.clone() }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -72,6 +78,20 @@ impl History {
         self.setup = Arc::new(setup);
     }
 
+    /// Freeze another design beside the scene, or none.
+    pub fn set_beside(&mut self, design: Option<Arc<Scene>>) {
+        self.step(false);
+        self.beside = design;
+    }
+
+    /// The scene and the design beside it change places. Returns false without one.
+    pub fn swap(&mut self) -> bool {
+        let Some(design) = self.beside.clone() else { return false };
+        self.step(false);
+        self.beside = Some(std::mem::replace(&mut self.scene, design));
+        true
+    }
+
     fn step(&mut self, during_drag: bool) {
         if !(self.dragging && during_drag) {
             self.undo.push(self.now());
@@ -101,7 +121,7 @@ impl History {
         self.dragging = false;
         let Some(earlier) = self.undo.pop() else { return false };
         self.redo.push(self.now());
-        (self.scene, self.setup) = (earlier.scene, earlier.setup);
+        (self.scene, self.setup, self.beside) = (earlier.scene, earlier.setup, earlier.beside);
         true
     }
 
@@ -109,7 +129,7 @@ impl History {
         self.dragging = false;
         let Some(later) = self.redo.pop() else { return false };
         self.undo.push(self.now());
-        (self.scene, self.setup) = (later.scene, later.setup);
+        (self.scene, self.setup, self.beside) = (later.scene, later.setup, later.beside);
         true
     }
 }
@@ -148,6 +168,30 @@ mod tests {
         h.end_drag();
         h.edit(true, |s| s.loop_len = 2.0);
         assert!(h.undo() && h.scene.loop_len == 1.0);
+    }
+
+    /// Freezing, replacing and dropping B are steps of undo, but nothing to save.
+    #[test]
+    fn the_design_beside_is_part_of_it() {
+        let mut h = history();
+        let length = |h: &History| h.beside.as_ref().map(|b| b.loop_len);
+        h.set_beside(Some(h.scene.clone()));
+        assert!(!h.is_dirty() && length(&h) == Some(0.0));
+        h.edit(false, |s| s.loop_len = 3.0);
+        assert!(h.is_dirty() && length(&h) == Some(0.0) && h.scene.loop_len == 3.0);
+        h.set_beside(Some(h.scene.clone()));
+        h.set_beside(None);
+        assert!(h.undo() && length(&h) == Some(3.0));
+        assert!(h.undo() && length(&h) == Some(0.0) && h.scene.loop_len == 3.0);
+        assert!(h.undo() && h.scene.loop_len == 0.0 && length(&h) == Some(0.0) && !h.is_dirty());
+        assert!(h.undo() && h.beside.is_none() && !h.undo());
+        assert!(h.redo() && h.redo() && h.redo() && length(&h) == Some(3.0) && h.redo() && h.beside.is_none());
+        // Swapped twice is as before, and each time is one step.
+        assert!(!h.swap() && h.undo() && h.undo() && h.swap());
+        assert!(h.scene.loop_len == 0.0 && length(&h) == Some(3.0) && !h.is_dirty());
+        assert!(h.undo() && h.scene.loop_len == 3.0 && length(&h) == Some(0.0) && h.redo() && h.swap());
+        h.edit(false, |s| s.loop_len = 5.0);
+        assert!(h.scene.loop_len == 5.0 && length(&h) == Some(0.0) && h.undo() && h.scene.loop_len == 3.0);
     }
 
     #[test]

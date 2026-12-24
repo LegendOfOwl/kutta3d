@@ -7,8 +7,10 @@ pub mod dialogs;
 mod inspector;
 mod layers;
 pub mod measure;
+pub mod rotor;
 mod scene;
 mod solver;
+pub mod stations;
 
 use crate::{
     app::{LeftTab, Studio},

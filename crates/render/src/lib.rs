@@ -9,12 +9,14 @@
 //! frame per submission.
 
 mod camera;
+mod drops;
 mod gpu;
 mod palette;
 mod view;
 
 pub use camera::{Camera, PITCH_LIMIT};
-pub use palette::{Palette, field_color, field_range, friction_color};
+pub use drops::{Caught, DropKind, DropMotion, Track, TrackPoint, drag_factor};
+pub use palette::{Palette, catch_color, field_color, field_range, friction_color};
 pub use view::*;
 
 use bytemuck::{Pod, Zeroable};
@@ -57,6 +59,29 @@ pub struct Frame<'a> {
     pub arrows: &'a [Arrow],
     /// Friction coefficient at the end of the colour scale, see `friction_range`.
     pub friction_range: f32,
+    /// How the particles with weight move, from the size and speed of the real thing.
+    pub drops: DropMotion,
+    /// Speed of the wind in the unit of the fields: 1, unless they are over another speed.
+    pub wind: f32,
+    /// Turning rotors, at most `MAX_SPINNERS`.
+    pub spinners: &'a [Spinner],
+}
+
+pub const MAX_SPINNERS: usize = 4;
+
+/// A turning rotor. Its blades are no walls for the flow, so nothing is painted on them, and smoke leaves their tips.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spinner {
+    pub part: usize,
+    pub centre: Vec3,
+    /// Unit vector; the blades turn right-handed about it.
+    pub axis: Vec3,
+    /// Along one blade.
+    pub blade: Vec3,
+    pub radius: f32,
+    pub blades: u32,
+    /// Angle since the last frame, radians.
+    pub turned: f32,
 }
 
 /// End of the scale of skin friction for a Reynolds number: about three times that of a flat
@@ -150,7 +175,10 @@ struct Globals {
     misc: Vec4,
     oil: Vec4,
     air: [Vec4; 4],
+    drops: [Vec4; 6],
     colors: palette::Uniforms,
+    wind: Vec4,
+    spinners: [Vec4; 3 * MAX_SPINNERS],
 }
 
 #[repr(C)]
@@ -201,6 +229,8 @@ struct PartGpu {
     mesh: Arc<TriMesh>,
     buf: Option<Buffer>,
     count: u32,
+    /// Corners of its box in its own frame.
+    bounds: Option<[Vec3; 2]>,
     object: usize,
     color: [f32; 3],
     own_colors: bool,
@@ -347,8 +377,9 @@ pub type Prepared = Vec<(Arc<TriMesh>, Vec<RenderVertex>)>;
 pub struct Renderer {
     dev: Device,
     queue: Queue,
-    l: gpu::Layouts,
-    p: gpu::Pipes,
+    /// Shared with twins.
+    l: Arc<gpu::Layouts>,
+    p: Arc<gpu::Pipes>,
     t: gpu::Targets,
     globals: Buffer,
     sampler: Sampler,
@@ -369,6 +400,8 @@ pub struct Renderer {
     light_age: u32,
     /// Cells of flow since the cloud was last carried.
     cloud_lag: f32,
+    /// What every rotor turned meanwhile.
+    swept: [f32; MAX_SPINNERS],
     blank: TextureView,
     domain: Option<Domain>,
     parts: Vec<PartGpu>,
@@ -397,6 +430,12 @@ pub struct Renderer {
     /// Lives gone by, whole and fraction.
     dye_clock: f64,
     line_points: Buffer,
+    /// Particles with weight, only while they are shown.
+    falling: Option<drops::Layer>,
+    /// The surfaces read their catch from here when there is none.
+    no_catch: Buffer,
+    /// Whether the graphics memory holds the catch on the surfaces, 8 bytes per cell.
+    pub allow_catch: bool,
     /// Friction lines: their points, made when first shown, and whether the solver gives any shear.
     oil: Option<(Buffer, BindGroup, BindGroup)>,
     has_shear: bool,
@@ -437,6 +476,16 @@ impl Renderer {
 
     pub fn new(dev: &Device, queue: &Queue) -> Renderer {
         let (l, p) = gpu::build(dev);
+        Renderer::with(dev, queue, Arc::new(l), Arc::new(p))
+    }
+
+    /// Another renderer for a second flow beside this one. It shares the compiled shaders, which
+    /// are most of the work of making one.
+    pub fn twin(&self) -> Renderer {
+        Renderer::with(&self.dev, &self.queue, self.l.clone(), self.p.clone())
+    }
+
+    fn with(dev: &Device, queue: &Queue, l: Arc<gpu::Layouts>, p: Arc<gpu::Pipes>) -> Renderer {
         let t = gpu::targets(dev, &l, 64, 64);
         let buffer = |label, size, usage| {
             dev.create_buffer(&BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
@@ -455,7 +504,8 @@ impl Renderer {
         let Volume { show, show_group, peak, peak_group, volume_group, light, light_group } = volume_fields(dev, &l, &t, [1; 3], false, &blank);
         let storage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
         let part_buf = buffer("parts", (MAX_PARTS * size_of::<PartU>()) as u64, storage);
-        let part_group = group(dev, &l.parts, &[(0, part_buf.as_entire_binding())]);
+        let no_catch = buffer("no catch", 16, storage);
+        let part_group = group(dev, &l.parts, &[(0, part_buf.as_entire_binding()), (1, no_catch.as_entire_binding())]);
         let nodes = buffer("smoke nodes", 64, storage);
         let (nodes_group, smoke_group) = smoke_groups(dev, &l, &t, &nodes);
         let air_points = buffer("air grid", 64, storage);
@@ -467,6 +517,9 @@ impl Renderer {
         Renderer {
             stream_ro: group(dev, &l.stream, &[(0, lines_pts.as_entire_binding())]),
             line_points: lines_pts,
+            falling: None,
+            no_catch,
+            allow_catch: true,
             oil: None,
             has_shear: false,
             mean: None,
@@ -497,6 +550,7 @@ impl Renderer {
             economy: false,
             light_age: 0,
             cloud_lag: 0.0,
+            swept: [0.0; MAX_SPINNERS],
             blank,
             domain: None,
             parts: vec![],
@@ -543,6 +597,43 @@ impl Renderer {
         (self.nodes_group, self.smoke_group) = smoke_groups(&self.dev, &self.l, &self.t, &self.nodes);
         self.air_ro = smoke_groups(&self.dev, &self.l, &self.t, &self.air_points).1;
         (self.dye_rw, self.dye_ro) = dye_groups(&self.dev, &self.l, &self.t, &self.grains, &self.ports, &self.part_buf, &self.light);
+        if let Some(f) = &mut self.falling {
+            f.rebind(&self.dev, &self.l, &self.t, &self.part_buf);
+        }
+    }
+
+    fn rebind_catch(&mut self) {
+        let caught = self.falling.as_ref().map_or(&self.no_catch, |f| &f.caught);
+        self.part_group = group(&self.dev, &self.l.parts, &[(0, self.part_buf.as_entire_binding()), (1, caught.as_entire_binding())]);
+    }
+
+    /// What the bodies catch of the particles with weight, while these are shown.
+    pub fn caught(&self) -> Option<Caught> {
+        self.falling.as_ref().map(|f| f.result)
+    }
+
+    /// Count anew from the next picture on: the flow has changed.
+    pub fn recount_catch(&mut self) {
+        if let Some(f) = &mut self.falling {
+            f.recount = true;
+        }
+    }
+
+    /// Release one particle and one weightless grain of air at a point and draw their ways.
+    pub fn follow(&mut self, from: Vec3) {
+        if let Some(f) = &mut self.falling {
+            f.follow(from);
+        }
+    }
+
+    pub fn unfollow(&mut self) {
+        if let Some(f) = &mut self.falling {
+            f.unfollow();
+        }
+    }
+
+    pub fn track(&self) -> Option<&Track> {
+        self.falling.as_ref().map(|f| &f.path).filter(|p| !p.heavy.is_empty())
     }
 
     /// Graphics over the model until the next call. They are not tied to `ViewSettings`.
@@ -596,7 +687,8 @@ impl Renderer {
                     self.queue.write_buffer(&b, 0, bytes);
                     b
                 });
-                PartGpu { mesh: p.mesh.clone(), buf, count: v.len() as u32, object: 0, color: [0.8; 3], own_colors: false }
+                let bounds = p.mesh.pos.iter().fold(None, |b: Option<[Vec3; 2]>, v| Some(b.map_or([*v; 2], |[lo, hi]| [lo.min(*v), hi.max(*v)])));
+                PartGpu { mesh: p.mesh.clone(), buf, count: v.len() as u32, bounds, object: 0, color: [0.8; 3], own_colors: false }
             });
             g.object = p.object;
             g.color = p.color;
@@ -651,6 +743,7 @@ impl Renderer {
             self.plan = None;
             self.dye_plan = None;
             self.air_plan = None;
+            self.falling.iter_mut().for_each(drops::Layer::forget);
         }
         self.domain = Some(f.domain);
     }
@@ -660,6 +753,7 @@ impl Renderer {
         self.plan = None;
         self.dye_plan = None;
         self.air_plan = None;
+        self.falling.iter_mut().for_each(drops::Layer::forget);
         self.mean = None;
         self.cloud = None;
         self.show_group = self.make_show_group();
@@ -687,6 +781,13 @@ impl Renderer {
         let oil_on = flow && self.has_shear && v.body.show && v.body.friction_lines && self.has_ports;
         let vort_on = flow && v.vortices.on && v.vortices.opacity > 0.0;
         let bloom_on = v.post.bloom > 0.0;
+        // Turning blades disturb neither the averages of the flow nor what the walls catch.
+        let is_blade = |i: usize| f.spinners.iter().any(|s| s.part == i);
+        let still: Vec<Mat4> = f.world.iter().enumerate().map(|(i, m)| if is_blade(i) { Mat4::IDENTITY } else { *m }).collect();
+        let walls: Vec<bool> = match f.spinners {
+            [] => f.visible.to_vec(),
+            _ => (0..self.parts.len()).map(|i| f.visible.get(i).copied().unwrap_or(true) && !is_blade(i)).collect(),
+        };
         let outline = f.selected.is_some_and(|s| {
             self.parts.iter().enumerate().any(|(i, p)| p.object == s && f.visible.get(i).copied().unwrap_or(true))
         });
@@ -743,11 +844,44 @@ impl Renderer {
         } else {
             self.air_plan = None;
         }
+        let drops_on = flow && v.drops.on;
+        let show_catch = drops_on && self.allow_catch && v.body.show && v.body.color == BodyColor::Catch;
+        let drops_advance = if f.flow_cells.is_finite() { f.flow_cells.max(0.0) } else { 0.0 };
+        let mut falling = None;
+        if drops_on {
+            let new = self.falling.is_none();
+            let layer = self.falling.get_or_insert_with(|| drops::Layer::new(&self.dev, &self.l, &self.t, &self.part_buf));
+            layer.poll();
+            let (work, rebind) = layer.prepare(
+                (&self.dev, &self.queue),
+                &d,
+                &self.parts,
+                (&still, &walls),
+                f.drops,
+                drops_advance,
+                self.economy,
+                show_catch,
+            );
+            falling = Some(work);
+            if new || rebind {
+                layer.rebind(&self.dev, &self.l, &self.t, &self.part_buf);
+                self.rebind_catch();
+            }
+        } else if self.falling.take().is_some() {
+            self.rebind_catch();
+        }
+        let drops_u = falling.as_ref().map_or([Vec4::ZERO; 6], |w| {
+            let mut u = w.uniforms;
+            u[5].w = v.drops.kind as u32 as f32;
+            u
+        });
         // The cloud moves by whole cells: many tiny steps would blur it. What is left over is
         // made up for when it is shown.
         let cloud_on = vort_on && v.vortices.mode == VortexMode::Smoke;
         let mut carry = 0.0;
+        let mut swept = [0.0; MAX_SPINNERS];
         if cloud_on {
+            self.swept.iter_mut().zip(f.spinners).for_each(|(sum, s)| *sum += s.turned.abs());
             if self.cloud.is_none() {
                 self.cloud = Some(Cloud::new(&self.dev, &self.l, d.n));
                 self.cloud_lag = 0.0;
@@ -757,6 +891,7 @@ impl Renderer {
             if self.cloud_lag >= CLOUD_STEP {
                 carry = self.cloud_lag.min(4.0);
                 self.cloud_lag = 0.0;
+                swept = std::mem::take(&mut self.swept);
             }
         } else if self.cloud.take().is_some() {
             // It would be stale when it is wanted again, and it is large.
@@ -771,8 +906,8 @@ impl Renderer {
                 m.age += way(steps);
                 m.owed += way(steps);
                 m.still += way(steps);
-                if steps > 0.0 && m.world != f.world {
-                    m.world = f.world.to_vec();
+                if steps > 0.0 && m.world != still {
+                    m.world.clone_from(&still);
                     m.still = 0.0;
                 }
                 // Around a moving body an old average would show where it has been.
@@ -788,7 +923,7 @@ impl Renderer {
                     m.owed = 0.0;
                 }
             } else {
-                self.mean = Some(Mean::new(&self.dev, &self.l, d.n, &self.line_points, f.world));
+                self.mean = Some(Mean::new(&self.dev, &self.l, d.n, &self.line_points, &still));
                 blend = 1.0;
             }
         } else {
@@ -883,14 +1018,28 @@ impl Renderer {
             ),
             post: Vec4::new(v.post.exposure.max(0.0), v.post.bloom.max(0.0), v.post.vignette.clamp(0.0, 1.0), outline as u32 as f32),
             oil: Vec4::new(f.friction_range.max(1e-9), self.has_shear as u32 as f32, OIL_LINES as f32, OIL_POINTS as f32),
-            misc: Vec4::new(if v.body.color == BodyColor::Friction && !self.has_shear { 0.0 } else { v.body.color as u32 as f32 }, lo.y, d.ground as u32 as f32, period),
+            misc: Vec4::new(match v.body.color {
+                BodyColor::Friction if !self.has_shear => 0.0,
+                BodyColor::Catch if !show_catch => 0.0,
+                c => c as u32 as f32,
+            }, lo.y, d.ground as u32 as f32, period),
             air: [
                 Vec4::new(air.cols as f32, air.rows() as f32, self.air_clock as f32, air_advance),
                 Vec4::new(air.fine, air.sub as f32, air.life, air.upright as f32),
                 air.at,
                 Vec4::new(v.air_grid.strength.clamp(0.0, 1.0), 0.16 * v.air_grid.strength.clamp(0.0, 1.0), 0.0, 0.0),
             ],
+            drops: drops_u,
             colors: v.palette.uniforms(),
+            wind: Vec4::new(f.wind, f.spinners.len().min(MAX_SPINNERS) as f32, 0.0, 0.0),
+            spinners: {
+                let mut out = [Vec4::ZERO; 3 * MAX_SPINNERS];
+                for ((s, swept), out) in f.spinners.iter().zip(swept).zip(out.chunks_exact_mut(3)) {
+                    let gap = std::f32::consts::TAU / s.blades.max(1) as f32;
+                    out.copy_from_slice(&[s.centre.extend(s.radius), s.axis.extend(gap), s.blade.extend(swept)]);
+                }
+                out
+            },
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
 
@@ -902,7 +1051,7 @@ impl Renderer {
             let color = Vec3::from(p.color.map(|c| c.clamp(0.0, 1.0).powf(2.2)));
             let visible = f.visible.get(i).copied().unwrap_or(true);
             let plain = Material::default();
-            let look = Vec4::new(p.own_colors as u32 as f32, plain.rough, plain.metal, 0.0);
+            let look = Vec4::new(p.own_colors as u32 as f32, plain.rough, plain.metal, is_blade(i) as u32 as f32);
             pu[i] = PartU { m, color: color.extend(visible as u32 as f32), look };
             if v.body.show && p.buf.is_some() && visible {
                 drawn.push(i);
@@ -946,6 +1095,10 @@ impl Renderer {
         if let Some(o) = &self.overlay {
             ink.extend_from_slice(&o.fill);
             stroke_mesh(&o.strokes, c, h as f32, &mut ink, &mut strokes);
+        }
+        if let Some(t) = self.track() {
+            let ways = [(&t.air, TRACK_COLORS[1]), (&t.heavy, TRACK_COLORS[0])].map(|(way, color)| track_strokes(way, color));
+            stroke_mesh(&ways.concat(), c, h as f32, &mut ink, &mut strokes);
         }
         let ink = self.ink.fill(&self.dev, &self.queue, &ink);
         let strokes = self.strokes.fill(&self.dev, &self.queue, &strokes);
@@ -1058,6 +1211,24 @@ impl Renderer {
             }
         }
 
+        if let (Some(w), Some(f)) = (&falling, &mut self.falling) {
+            f.clear(enc, w);
+            {
+                let mut p = enc.begin_compute_pass(&ComputePassDescriptor { label: Some("drops"), timestamp_writes: None });
+                p.set_bind_group(0, &self.group0, &[]);
+                f.compute(&mut p, &self.p, w, drops_advance);
+            }
+            f.read(enc);
+        }
+
+        let draw_drops = |p: &mut RenderPass| {
+            if let (Some(w), Some(f)) = (&falling, &self.falling) {
+                p.set_pipeline(&self.p.drops);
+                p.set_bind_group(1, &f.ro, &[]);
+                p.draw(0..4, 0..w.shown);
+            }
+        };
+
         let t = &self.t;
         // A second pass is only needed for what samples the depth buffer.
         let second = vort_on || smoke_on || dye_on;
@@ -1139,6 +1310,7 @@ impl Renderer {
                 }
             }
             if !second {
+                draw_drops(&mut p);
                 draw_air(&mut p);
                 draw_overlay(&mut p);
             }
@@ -1214,6 +1386,7 @@ impl Renderer {
                 p.set_bind_group(1, &self.smoke_group, &[]);
                 p.draw(0..4, 0..plan.filaments * plan.strands * plan.nodes);
             }
+            draw_drops(&mut p);
             draw_air(&mut p);
             draw_overlay(&mut p);
         }
@@ -1504,6 +1677,20 @@ fn stroke_mesh(strokes: &[Stroke], c: &Camera, height: f32, ink: &mut Vec<InkVer
     }
 }
 
+/// Colours of the followed particle and of the air released with it, sRGB.
+pub const TRACK_COLORS: [[f32; 3]; 2] = [[1.0, 0.76, 0.30], [0.42, 0.80, 1.0]];
+
+/// A followed path as strokes of a length that shows no joints, with a head where it is now.
+fn track_strokes(way: &[TrackPoint], [r, g, b]: [f32; 3]) -> Vec<Stroke> {
+    let step = way.len().div_ceil(200).max(1);
+    let mut points: Vec<Vec3> = way.iter().step_by(step).map(|p| p.pos).collect();
+    points.extend(way.last().map(|p| p.pos));
+    points.dedup();
+    let n = points.len().saturating_sub(1);
+    let line = |(i, w): (usize, &[Vec3])| Stroke { from: w[0], to: w[1], color: [r, g, b, 1.0], width: 2.0, head: i + 1 == n };
+    points.windows(2).enumerate().map(line).collect()
+}
+
 /// Shaft and head as triangles (position, normal, colour), about as thick on
 /// screen at any distance.
 fn arrow_mesh(a: &Arrow, c: &Camera, height: f32, size: f32, out: &mut Vec<[f32; 9]>) {
@@ -1589,12 +1776,12 @@ mod tests {
         }
     }
 
-    struct Gpu {
-        dev: Device,
-        q: Queue,
+    pub(crate) struct Gpu {
+        pub dev: Device,
+        pub q: Queue,
     }
 
-    fn gpu() -> Gpu {
+    pub(crate) fn gpu() -> Gpu {
         let inst = Instance::new(InstanceDescriptor::new_without_display_handle());
         let high = RequestAdapterOptions { power_preference: PowerPreference::HighPerformance, ..Default::default() };
         let ad = pollster::block_on(inst.request_adapter(&high)).expect("a graphics card");
@@ -1605,16 +1792,48 @@ mod tests {
     }
 
     impl Gpu {
-        fn frame(&self, r: &mut Renderer, view: &ViewSettings, world: &[Mat4], cells: f32) {
+        /// Bind a uniform wind without any body.
+        pub fn blow(&self, r: &mut Renderer, d: Domain) {
+            let size = Extent3d { width: d.n[0], height: d.n[1], depth_or_array_layers: d.n[2] };
+            let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+            let wind = self.dev.create_texture(&TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D3,
+                format: TextureFormat::Rgba16Float,
+                usage,
+                view_formats: &[],
+            });
+            let cells = (d.n[0] * d.n[1] * d.n[2]) as usize;
+            // 1.0 as half floats: velocity (1, 0, 0), Cp 0.
+            let texels = [0x3c00u16, 0, 0, 0].repeat(cells);
+            let rows = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8 * d.n[0]), rows_per_image: Some(d.n[1]) };
+            self.q.write_texture(wind.as_image_copy(), bytemuck::cast_slice(&texels), rows, size);
+            let still = volume_texture(&self.dev, "still", d.n, usage);
+            let usage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
+            let geo = self.dev.create_buffer(&BufferDescriptor { label: None, size: 4 * cells as u64, usage, mapped_at_creation: false });
+            // 8.0 as a half float: far from any wall.
+            self.q.write_buffer(&geo, 0, bytemuck::cast_slice(&vec![0x4800u32; cells]));
+            r.bind_fields(&Fields { domain: d, macro_view: &wind.create_view(&Default::default()), derived_view: &still, geo: &geo, shear: None });
+
+        }
+
+        pub fn frame(&self, r: &mut Renderer, view: &ViewSettings, world: &[Mat4], cells: f32) {
+            self.frame_with(r, view, world, cells, DropMotion::default());
+        }
+
+        pub fn frame_with(&self, r: &mut Renderer, view: &ViewSettings, world: &[Mat4], cells: f32, drops: DropMotion) {
             let camera = Camera::default();
-            let f = Frame { camera, view, world, visible: &[], selected: None, flow_cells: cells, time: 0.0, arrows: &[], friction_range: 0.015 };
+            let f = Frame { camera, view, world, visible: &[], selected: None, flow_cells: cells, time: 0.0, arrows: &[], friction_range: 0.015, drops, wind: 1.0, spinners: &[] };
             let mut enc = self.dev.create_command_encoder(&Default::default());
             r.render(&mut enc, &f);
             self.q.submit([enc.finish()]);
             self.dev.poll(PollType::wait_indefinitely()).unwrap();
         }
 
-        fn read<T: Pod>(&self, from: &Buffer) -> Vec<T> {
+        pub fn read<T: Pod>(&self, from: &Buffer) -> Vec<T> {
             let usage = BufferUsages::MAP_READ | BufferUsages::COPY_DST;
             let buf = self.dev.create_buffer(&BufferDescriptor { label: None, size: from.size(), usage, mapped_at_creation: false });
             let mut enc = self.dev.create_command_encoder(&Default::default());
@@ -1640,30 +1859,7 @@ mod tests {
         let gpu = gpu();
         let d = Domain { n: [240, 80, 40], dx: 0.025, origin: vec3(-1.5, -1.0, 0.0125), symmetric: true, ground: false, ref_len: 1.0 };
         let mut r = Renderer::new(&gpu.dev, &gpu.q);
-        let size = Extent3d { width: d.n[0], height: d.n[1], depth_or_array_layers: d.n[2] };
-        let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
-        let wind = gpu.dev.create_texture(&TextureDescriptor {
-            label: None,
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D3,
-            format: TextureFormat::Rgba16Float,
-            usage,
-            view_formats: &[],
-        });
-        let cells = (d.n[0] * d.n[1] * d.n[2]) as usize;
-        // 1.0 as half floats: velocity (1, 0, 0), Cp 0.
-        let texels = [0x3c00u16, 0, 0, 0].repeat(cells);
-        let rows = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8 * d.n[0]), rows_per_image: Some(d.n[1]) };
-        gpu.q.write_texture(wind.as_image_copy(), bytemuck::cast_slice(&texels), rows, size);
-        let still = volume_texture(&gpu.dev, "still", d.n, usage);
-        let usage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
-        let geo = gpu.dev.create_buffer(&BufferDescriptor { label: None, size: 4 * cells as u64, usage, mapped_at_creation: false });
-        // 8.0 as a half float: far from any wall.
-        gpu.q.write_buffer(&geo, 0, bytemuck::cast_slice(&vec![0x4800u32; cells]));
-        r.bind_fields(&Fields { domain: d, macro_view: &wind.create_view(&Default::default()), derived_view: &still, geo: &geo, shear: None });
-
+        gpu.blow(&mut r, d);
         let view = only_air(Sheets::Both);
         let plan = air_plan(&view.air_grid, &d);
         // The steps of a busy, uneven frame rate, for more than a life of the grid.

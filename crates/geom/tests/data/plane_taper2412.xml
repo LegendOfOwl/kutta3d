@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE explane>
+<explane version="1.0">
+<Units><length_unit_to_meter>1</length_unit_to_meter><mass_unit_to_kg>1</mass_unit_to_kg></Units>
+<Plane><Name>taper2412</Name><Description></Description><has_body>false</has_body>
+<wing><name>taper2412_wing</name><Type>MAINWING</Type><Position>0,0,0</Position><Tilt_angle>0</Tilt_angle><Symetric>true</Symetric><isFin>false</isFin><isDoubleFin>false</isDoubleFin><isSymFin>false</isSymFin>
+<Sections><Section><y_position>0</y_position><Chord>1.0</Chord><xOffset>0.00000</xOffset><Dihedral>0</Dihedral><Twist>0</Twist><x_number_of_panels>13</x_number_of_panels><x_panel_distribution>COSINE</x_panel_distribution><y_number_of_panels>20</y_number_of_panels><y_panel_distribution>-SINE</y_panel_distribution><Left_Side_FoilName>NACA 2412</Left_Side_FoilName><Right_Side_FoilName>NACA 2412</Right_Side_FoilName></Section><Section><y_position>2.4</y_position><Chord>0.6</Chord><xOffset>0.52318</xOffset><Dihedral>0</Dihedral><Twist>0</Twist><x_number_of_panels>13</x_number_of_panels><x_panel_distribution>COSINE</x_panel_distribution><y_number_of_panels>20</y_number_of_panels><y_panel_distribution>-SINE</y_panel_distribution><Left_Side_FoilName>NACA 2412</Left_Side_FoilName><Right_Side_FoilName>NACA 2412</Right_Side_FoilName></Section></Sections></wing></Plane></explane>

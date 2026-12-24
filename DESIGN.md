@@ -12,8 +12,8 @@ UI language: Turkish on Turkish systems, English elsewhere, switchable. Code and
 
 | crate | path | role | may depend on |
 |---|---|---|---|
-| `k3d-geom` | crates/geom | sections, lofts, mesh import, SDF baking, scene model, file formats | - |
-| `k3d-aero` | crates/aero | fast classical analysis: section solver, lifting line, vortex lattice, stability | - |
+| `k3d-geom` | crates/geom | sections, lofts, mesh import, SDF baking, scene model, file formats | aero (only the shape of a blade) |
+| `k3d-aero` | crates/aero | fast classical analysis: section solver, lifting line, vortex lattice, stability, rotors | - |
 | `k3d-sim` | crates/sim | GPU lattice-Boltzmann solver, loads, `validate` example | geom |
 | `k3d-render` | crates/render | offscreen 3D renderer | geom (sim only as a dev-dependency for the `shots` example) |
 | `kutta3d` | crates/app | window, UI, editor, timeline | all |
@@ -31,7 +31,7 @@ rotates the model. One world unit is normally the root chord.
 
 Existing: `profile.rs` (NACA 4/5, Bezier nodes, cut, .dat), `mesh.rs` (TriMesh, loft, prism,
 primitives, STL/OBJ/GLB loader), `types.rs`. To write: `wing.rs`, `sdf.rs`, `scene.rs`,
-`afoil.rs`, `svg.rs`, `presets.rs`.
+`afoil.rs`, `svg.rs`, `presets.rs`, `exchange.rs`.
 
 ### scene.rs (serde, JSON, extension `.k3d`)
 
@@ -47,7 +47,7 @@ pub enum Shape {
     Prism { profile: Profile, chord: f32, width: f32, round: f32 },
     Ellipsoid { size: Vec3 }, Cylinder { d: f32, len: f32 }, Box { size: Vec3 },
     Fuselage { length: f32, diameter: f32, nose: f32, tail: f32 },
-    Propeller { diameter: f32, blades: u32, chord: f32, pitch_deg: f32, hub: f32 },
+    Rotor(RotorParams) /*alias "Propeller": files of 0.1 to 0.3*/,
     Model { path: String, mesh: EmbeddedMesh /*compact, so scenes are self-contained*/, size: f32, up_z: bool, shell: bool },
 }
 ```
@@ -79,7 +79,9 @@ pub enum Shape {
 ```rust
 pub struct WingParams { root: Profile, tip: Option<Profile>, span, chord, taper, sweep_deg /*quarter chord*/,
   twist_deg /*tip relative to root, negative = washout*/, dihedral_deg, winglet: f32 /*height, 0=off*/,
-  winglet_cant_deg, controls: Vec<Control>, both_sides: bool }
+  winglet_cant_deg, controls: Vec<Control>, both_sides: bool, breaks: Vec<Break> /*0..6, root outward; not written when empty*/ }
+pub struct Break { at: f32 /*share of the semi-span*/, chord: f32 /*over the root chord*/, sweep_deg, dihedral_deg /*of the panel from here outward*/,
+  twist_deg /*relative to the root*/, section: Option<Profile> /*None: the blend of its neighbours*/ }
 pub struct Control { name, hinge: f32 /*x/c*/, s0: f32, s1: f32 /*semi-span fractions*/, anti: bool /*aileron*/ }
 ```
 Local origin: root quarter chord. Watertight loft, one ring list from the left tip to the right tip.
@@ -89,6 +91,21 @@ to the hinge line (same point count, so the loft stays watertight; duplicate sta
 form the step faces). The control surface itself is a separate loft of the section aft of the
 hinge with a semicircular nose centred on the hinge axis, radius = half the local thickness, so
 wing and flap always overlap and stay sealed at any deflection. Left and right are separate pieces.
+
+Breaks: sweep and dihedral of the wing are those of the first panel, taper, twist and `tip` those of the tip. `sane` leaves out every break that changes
+nothing, so mesh, lattice, polars and flow of a wing with idle breaks are those of the wing without them, to the last bit (tests on CPU and GPU);
+a wing without any takes the very formulas of 0.3. Everything else asks `Builder` (`place`, `section`, `stations`, `sections`, `Skin`) and never the parameters.
+Section planes stay upright through all panels, so each ring lies in a plane of its own z and neighbouring skins cannot meet, whatever the dihedral (+-45 degrees);
+the price is a wing that is thinner across a steep panel, by the cosine. Every loft has a ring at every break. A control whose hinge line bends by more than
+half a degree at a break is parted there into pieces with one index ("flap R", "flap R 2"), which count for `MAX_PARTS`.
+`check` refuses panels shorter than 1 % of the semi-span; `Scene::from_json` calls it. `Station::kink` tells the lattice that a strip has to end there.
+
+### exchange.rs
+
+A wing as rows (y along the wing, chord, leading edge offset, dihedral, twist, section): CSV, and the plane XML of XFLR5 in both directions. Field names come from
+files that we wrote and XFLR5 read, their meaning from its published guidelines: lengths along the flat wing, twist about the quarter chord. A winglet is one steep
+panel there; on the way back a last panel of more than 45 degrees becomes the winglet. Root twist and tilt become the attitude of the object. More than six breaks
+are thinned out, least shape first, and the user is told. Scene units: root chord of the main wing = 1, the real size goes into `Setup::real_chord`.
 
 ### sdf.rs
 
@@ -106,8 +123,15 @@ open meshes. Must bake a wing at ~100x40x500 voxels in under ~150 ms in release.
   naca/dat/svg, 1 chord = 144 cells there; becomes Prism objects with keys converted.
 * SVG import: every filled subpath a Prism (usvg), scaled to unit length, y flipped.
 * Presets: `wing` (default: NACA 2412, AR 6, taper 0.6, sweep 10, flap + aileron), `delta`, `winglet`,
-  `airliner` (fuselage, wing, tail), `car` (Prism from a side silhouette, ground on),
+  `airliner` (fuselage, wing with a kink, tail), `sailplane` (three panels), `car` (Prism from a side silhouette, ground on),
   `sphere`, `cylinder`, `propeller`, `neko` (the cat), `flap_demo` (animated).
+
+* `rotor.rs`: `RotorParams` (kind, diameter, blades, chord at 75 %, pitch or twist, rpm; taper, section, root cut-out; mass and the assumptions about
+  a helicopter). `blade(metres)` makes the `k3d_aero::rotor::Rotor`, and `mesh()` lofts the very same `Rotor::at`, so what is seen is what is
+  calculated. The rotor pulls along -x (propeller) or +y (helicopter) of its object and turns right-handed about that axis. `Shape::is_solid` is
+  false for it alone: its part has a distance field without extent, which the solver leaves out. `Scene::is_led_by_rotor`: without a wing the
+  diameter is the reference length, and the reference area is the frontal area of the solid bodies. A rotor always needs the whole tunnel, because swirl
+  has no mirror image. Fields of the old wind-driven propeller become pitch, chord and root; its `rpm` stays 0 until `app/rotor.rs::adopt` knows the real speed.
 
 ## k3d-sim
 
@@ -138,6 +162,16 @@ D3Q19 on the GPU, all WGSL (generate the per-direction code from Rust so it is u
   Beyond 2..6 cells from a body Cs^2 becomes max(0.17 Cs^2, |F|^1.5 (1 - F) / 22), F = Q / E (coherent structure model), read from
   the derived texture of the last batch, so plain shear is not damped.
   Clamp |u| <= 0.35 and rho in [0.5, 2] as a safety net.
+  `Options::isotropic` (on): D3Q19 has no fourth-order isotropy left for its ghost moments, which pulls a round jet into a star of four points within two
+  diameters. A small term in the equilibrium (`lattice::ghost`) takes the preference for the axes out. It must not touch the non-equilibrium part, or the
+  flow blows up. It costs nothing and moves most checks by less than 1.5 %. The laminar sphere at Re 1e5, mean of six places within a cell (`validate
+  position`): 24 cells 0.455 -> 0.443, 32 cells 0.490 -> 0.483, expected 0.47; at the one place of `validate bluff` 0.457 -> 0.429 and 0.504 -> 0.496.
+* **Actuator discs** (`disc.rs`, `disc.wgsl`, `Solver::set_discs`, at most 4): thrust and swirl as a body force after Guo, spread over 3 cells, from a table of
+  32 rings and 36 sectors in units of the dynamic pressure of the wind. The shaders are compiled at `prepare_discs`, seconds with DirectX, so the
+  worker calls it; without a disc the step shader is the old text. The slipstream must stay below `WAKE_MAX` = 0.16 cells per step: C = 3 at an inlet
+  speed of 0.08, else the wind has to be slower. Down to 0.02 of the induced speed the solver is steady.
+* **Measuring speed** (`SimParams::unit`): textures, shear and `Loads` are over this speed instead of that of the wind. Near hover the wind goes to nothing and
+  everything over it would be enormous. The loads of discs, `DiscLoad` and `re` stay with the wind. It scales the outputs only (a test compares the states bit for bit).
 * **Oncoming turbulence** (`SimParams::turbulence`, app default 1 %): 32 frozen divergence-free plane waves, 0.15..1.2 reference lengths,
   at least 7 cells, imposed on all fixed boundary cells and in the initial state; phases advance every step through a dynamic uniform.
 * **Boundaries**: inlet, top and sides pinned to equilibrium (rho 1, U); outlet zero-gradient
@@ -166,8 +200,8 @@ D3Q19 on the GPU, all WGSL (generate the per-direction code from Rust so it is u
   separation the turbulent law stands in. Never take friction from `force - pressure`: on thin noses that is mostly numerical viscosity.
 * **Drag the second way**, `pressure + friction`, was compared with the momentum exchange and not adopted (expected | exchange | second):
   wing AR 6 without induced drag, 24 / 32 / 44 cells .013-.019 | .043 .038 .035 | .018 .015 .022, but -.045 to +.065 at single angles;
-  sphere Re 100 1.09 | 1.13 | 1.06; Re 300 .66 | .67-.69 | .61-.64; laminar Re 1e5 .47 | .46 .50 | .26 .34; turbulent Re 1e6 .15 |
-  .10 .08 | -.02 -.02; cube 1.05 | .90 | .84; cylinder 1.34 | 1.37 | 1.31. Better for the mean of wings, worse for every blunt body at high Re.
+  sphere Re 100 1.09 | 1.13 | 1.06; Re 300 .66 | .67-.68 | .61-.64; laminar Re 1e5 .47 | .43 .50 | .24 .34; turbulent Re 1e6 .15 |
+  .10 .08 | -.02 -.02; cube 1.05 | .89 | .83; cylinder 1.34 | 1.37 | 1.31. Better for the mean of wings, worse for every blunt body at high Re.
 * **Outputs** (written only in the last substep): `macro_tex` rgba16float (nx, ny, nz):
   xyz = u/U, w = Cp = (rho-1)/3 / (0.5 U^2), zero velocity inside solids; `derived_tex` rgba16float:
   xyz = vorticity * ref_len / U, w = Q-criterion * (ref_len/U)^2, zeroed within ~1 cell of walls.
@@ -220,7 +254,7 @@ impl Renderer {
 pub struct Fields<'a> { pub domain: Domain, pub macro_view: &'a wgpu::TextureView, pub derived_view: &'a wgpu::TextureView,
    pub geo: &'a wgpu::Buffer /*array<u32>, x + nx*(y + ny*z): pack2x16float(phi_cells, _) low half; part id in the high 16 bits*/ }
 pub struct Frame<'a> { pub camera: Camera, pub view: &'a ViewSettings, pub world: &'a [Mat4], pub visible: &'a [bool],
-   pub selected: Option<usize> /*object*/, pub flow_cells: f32 /*steps*U this frame*/, pub time: f32, pub arrows: &'a [Arrow] }
+   pub drops: DropMotion, pub selected: Option<usize> /*object*/, pub flow_cells: f32 /*steps*U this frame*/, pub time: f32, pub arrows: &'a [Arrow] }
 pub struct Camera { pub target: Vec3, pub yaw: f32, pub pitch: f32, pub dist: f32, pub fov_deg: f32 }  // + eye(), view_proj(aspect), ray(ndc, aspect), project()
 pub struct Arrow { pub from: Vec3, pub to: Vec3, pub color: [f32;3] }
 ```
@@ -267,6 +301,27 @@ keep them in step. They follow the running mean of `mean.wgsl` (1.5 reference le
 a line remembers every gust, and at 1 % turbulence the instantaneous field crumples the mesh upstream of the body already. Without turbulence both agree. About two points per cell of flow grid (160 000 at most), one in `sub` rows and columns is drawn, the rest shape the curves.
 Links through a body are cut (`phi_at` along the link); a mesh stretched 2.2 to 5.5 times or crumpled fades out. A new layout is filled in through the frozen
 current field. Colour `stream_map`, drawn out 1.5 times. Ignored GPU tests: `air_grid_stays_square_in_a_uniform_stream`, `upper_air_arrives_first`.
+Slice fields (`Field`): `Helicity` = u.w / (|u| |w|) with the velocity in the tunnel frame, faded in between `HELICITY_FLOOR` = 1 and 2 U / ref_len of
+vorticity (1 % turbulence has 0.2 to 0.3, whose direction is noise) and out where the air is slower than 0.02 to 0.08 U; `Q` with the scale ending at the Q of a solid rotation of
+`vorticity_range`. Helicity as a colour of the vortex layer was tried and left out: its sign differs from the rotation about the wind in 1 to 6 % of the
+vorticity (wing 8 and 18 degrees, sphere, car; `catch helicity`).
+Particles with weight (`drops.rs`, `drops.wgsl`, `drops_draw.wgsl`, `ViewSettings::drops`): one-way coupled points with Schiller-Naumann drag and gravity.
+`Frame::drops` (`DropMotion`) holds the whole physics in units of wind and world: way to take on the speed of the air, Reynolds number at slip U, gravity, fall.
+The app makes it from kind, size and the real chord and speed (`Engine::real`). Every step solves the equation exactly for constant air (exponential), so any
+Stokes number is stable; steps are at most 1.6 cells, 0.35 near walls. Outside the box the air is the free stream, so rain may start above it.
+480 000 slots (96 000 in economy) are released one after the other from a window across the undisturbed flight, at scrambled Sobol points: constant flux per
+area without bias, and far less noise than random points. One in 16 starts from a wider window and is drawn; only the others are counted. A hit is where the
+trilinear wall distance crosses zero, or where its gradient turns round in something thinner than a cell.
+Total catch = hits / particles whose undisturbed line meets the same geometry, counted when they are due. Local catch (`BodyColor::Catch`, 8 bytes per cell,
+only while shown): hits and, from up to a million surface samples, area, both binned one cell off the wall along the normal and read with a quadratic B-spline;
+their ratio needs no correction for curvature or grid. Counts halve after 40 reference lengths of wind and start anew when bodies, flow or particles change;
+after a move the particles are released again once the body rests. `Renderer::follow` flies one particle and one weightless grain, a point per cell of flow; the
+path is drawn as strokes. Counts and path are read back without waiting, like the loads. Off, the layer holds nothing.
+Checks: `cargo run --release -p k3d-render --example catch`, ignored GPU tests in `drops.rs` (straight flight, cosine on a sphere).
+Rotors (`Frame::spinners`, `Frame::wind`): blades are no walls, so nothing is painted on them, and their turning restarts neither the averages of the flow nor
+the counts of the rain. Smoke leaves the tips over the arc that they swept since the last carry (`blade_smoke` in `common.wgsl`), dye the blades themselves.
+`wind` is the speed of the undisturbed air in the unit of the fields; colours that mean "faster or slower than the wind" compare with it. Rain needs a
+wind and is off near hover.
 In film mode `Engine::lead` hands the fraction of a solver step to what the flow carries, so lines pass evenly at any pace.
 Film mode (`crates/app/src/film.rs`): a JSON plan of shots (camera keys, tracks over time, cuts of layer settings), rendered with a fixed
 flow step per frame and piped to ffmpeg. The camera panel writes such a plan and starts a second process.
@@ -287,6 +342,9 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   by Newton. `solve`, `inviscid`, `polar`, `polars`, `at_cl`, text polar read and write, section edits (flap, scale, gap, blend).
 * `wing`: `Airplane` made of `Surface`s with `Station`s; nonlinear `lifting_line`, `vortex_lattice` (drag in the Trefftz
   plane, profile drag from section polars), `neutral_point`, `trim`, `stability`.
+* `rotor`: sections at all angles from polars of `foil`, blade elements with momentum theory in axial flow (`axial`, after Ning), a rotor in edgewise flow
+  with flapping blades and its trim (`forward`, Glauert and Drees), power over speed of a helicopter (`helicopter`). Checked against NACA and NASA reports in the
+  example `rotor_compare`; its numbers from the propeller database of the University of Illinois have no licence and are not in the repository, the example skips them.
 * App side: `analysis.rs` runs on a worker thread, converts the scene to an `Airplane` and caches section polars;
   `panels/analysis.rs` is the window (key A).
 * On the wing: `app/overlay.rs` turns a report into `k3d_render::Overlay` (sheet of panels, fills, strokes; world units),
@@ -295,6 +353,8 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   report cannot leave the wing; totals and balance points are hidden until the report fits the scene. Panels are matched by
   `Lattice::rows` and `strip_edges`. Colours: Cp above minus Cp below on the scale of the pressure legend, doubled as needed.
   Span lift and induced drag use the circulation of a strip, not its `cl`: the outermost strip also holds the pull on the tip edge.
+* Section polars exist for every section that is given (`geom::wing::sections`), each at five Reynolds numbers; between two of them the polars are blended
+  like the outline. Those that are missing are calculated at the same time.
 * Skin friction on the wing (`Lattice::friction`, `Settings::friction`): `analysis.rs` solves the sections of up to nine strips per half at their
   own Re and lift with `foil::at_cl` and interpolates between them; `overlay.rs` lays the result over both sides with the transition line.
 * The bar under the coefficients (`measure.rs`, `drag_shares`) divides the drag that stands large above it: friction, form and induced drag for
@@ -324,6 +384,9 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   polar, CL-CD, spanwise load against the ellipse, force history. View controls grouped by layer.
 * Bottom: timeline (scrub, keys, drag keys, copy/paste pose, loop length, play), and the section editor
   as a mode: pen, drag nodes and handles, insert/delete, auto-smooth, cut into two parts, NACA/.dat/SVG load.
+* Wings with breaks (`panels/stations.rs`): a table with a row per station takes the place of the sliders for taper, sweep, twist and dihedral; span and chord
+  then scale the whole wing. An edit in the table keeps all other stations at their lengths (that of the root chord or the tip changes the shares of the
+  others). `Studio::station` is the chosen row; the picture marks its section line, an open section editor follows it, handles at the leading edge move breaks along the span.
 * Undo/redo by snapshots of scene and `Setup`. File: new, open, save, save as, import model, export CSV, screenshot.
 * `app/setup.rs`: `Setup` holds what belongs to a scene besides its objects (alpha, beta, tunnel Re, inlet speed, turbulence, margin,
   clearance, real chord and speed, Ncrit, trip, mass, CG, camera path). The controls change engine and analysis directly;
@@ -339,9 +402,36 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   were set on recorded loads (`tests/data/flow`: wing at 6, 16 and 40 degrees, after a sweep, sphere, car; made by `record_histories`).
   In a sweep the average over whole periods of the wander decides, as before. `FlowState` has hysteresis (0.28/0.20 and 0.08/0.05).
 * Below 32 cells per chord (24 along other bodies) the simulated CD and L/D are not shown.
-* `Tunnel::margin` is None until the user chooses: 1 with a wing, 2 without.
+* `Tunnel::margin` is None until the user chooses: 1 with a wing, 1.3 for a rotor without one, 2 for the rest.
 * `app/import.rs`: files are read on a thread of their own, vertices for the picture are made by the builder's worker. A model replaces an
   untouched preset, else it lands beside the others; a `.dat` for the selected wing becomes its section.
+* Two designs side by side (`app/compare.rs`, key C). A is the scene that is edited, B a frozen `Scene` in `History::beside`; the undo history decides
+  whether there is a comparison, so freezing, replacing, swapping and ending are steps of undo. B is not part of the file and never makes it dirty.
+  `Pair` holds the second `Engine` (`Engine::twin`, sharing the compiled shaders of the renderer) and knows nothing of the window; films use it too
+  (`Shot::beside`, a file or a preset). `Pair::follow` runs once per frame: `Engine::mirror` copies camera, layers and the state of the air; ground
+  and surface flow of the scene count as air. Both have the same Reynolds number, each on its own mean chord.
+  One box for both: A chooses it from the union of both extents (`Scene::auto_domain_beside`) and B takes it over, so cells, placement and time
+  step are the same. Neither flow steps until both have it, and when their step counts differ the one ahead starts anew. The walls are baked at
+  exactly the same distance (`BakeCache::exact`), and `Engine::shift` moves B by less than a cell so that the noses (`Scene::nose`) lie alike
+  between the cells; on the ground both touch the belt. Equal designs give equal flows, forces and pictures to the last bit (ignored GPU test).
+  `tuning::common` picks the cells: the same for both, no more than now, at most 1.5 times as many in all, half of the memory budget each; a card
+  that would need over 20 ms for two steps of both is refused with the reason. The old tunnel returns at the end. Each picture draws half of the dye and smoke points.
+  The panel compares only within one source: the fast analysis if it knows both, else the simulation. Differences below the
+  fluctuation of the two are "unclear", the simulated drag of wings is left out, and a wing against another body gets no difference, because their
+  reference areas are of different kinds. A full memory or a refused tunnel ends the comparison; a lost device still ends the program, because the window hangs on it.
+* Rotors (`app/rotor.rs`, `panels/rotor.rs`). `Engine::rotors` holds the reports, so that films and pictures without a window have them too; its thread starts with the
+  first rotor. A `Job` is one rotor with its real size, speed and angle to the wind; polars are cached per section and Reynolds number (1.8^k), so sliders are
+  followed live (about 6 ms for a propeller with its curve, 35 ms for a helicopter). A propeller is calculated in axial flow; a helicopter in hover likewise,
+  else trimmed to its weight with the disc as it stands in the scene. The blades' angles are never entered.
+  The coupling goes one way: thrust and torque become a `DiscTable`; what the flow does to the inflow is not given back. A wing half a chord behind the disc changes
+  the inflow little, and everything about the rotor on screen comes from the analysis anyway. The solver's own `DiscLoad` is used by checks only.
+  `Pace`: the inlet speed that the slipstream allows (in steps of 5 %, so that a small change leaves the flow alone) and the measuring speed, the wind up to a slipstream
+  of twice the wind, else half the slipstream. In hover the tunnel keeps `CALM` = 0.1 of the induced speed as wind, along the axis of a propeller, across a
+  level rotor. Passages, averages, Reynolds number and colours all use the measuring speed; the picture then says V₀ instead of U. A braking disc acts with at most C = -0.8.
+  The first loads are waited for before the flow starts; later ones come while it runs. `turn_blades` turns the blades with the slow motion of the
+  flow, limited to a ninth of the way to the next blade per picture. Two compared flows wait until both have their loads and share wind and pace (`Pair::follow`).
+  A moving object moves its disc, but its own speed is not added to the wind.
+  Lengths in the inspector are metres. Where a rotor leads the scene its real diameter is `Setup::real_chord`, so a new diameter changes both in one step of undo.
 * Numbers on screen follow the language (`Lang::digits`, `Lang::percent`, `theme::digits`; fields through egui's number formatter): decimal
   comma and %12 in Turkish, point and 12% in English. Fields accept both. Files always get a point.
 * Flow: Re (log slider), inlet speed, quality (cell budget 1/3/6/12 M), margin, ground, symmetry auto/off,

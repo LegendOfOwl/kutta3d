@@ -53,6 +53,7 @@ pub fn shot(setup: &WgpuSetupExisting, scene: Arc<Scene>, extras: &Extras, optio
 
 /// One frame, finished before this returns.
 pub fn advance(engine: &mut Engine, steps: u32) -> Result<(), String> {
+    engine.finish_rotors();
     engine.tick(steps, 16.0, None);
     engine.dev.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
     engine.update();
@@ -68,6 +69,7 @@ pub fn wait_for_build(engine: &mut Engine) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    engine.finish_rotors();
     take_error(engine)
 }
 

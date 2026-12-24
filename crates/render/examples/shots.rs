@@ -74,6 +74,14 @@ fn main() {
         Arrow { from: c, to: c + vec3(force.x / area * 6.0 * l, 0.0, 0.0), color: [1.0, 0.42, 0.36] },
     ];
     let aspect = w as f32 / h as f32;
+    // The real thing: `chord` in metres and `wind` in m/s.
+    let kind = match args.get("kind").map(String::as_str) {
+        Some("cloud") => DropKind::Cloud,
+        Some("sand") => DropKind::Sand,
+        Some("snow") => DropKind::Snow,
+        _ => DropKind::Rain,
+    };
+    let drops = DropMotion::of(kind, num("size", 1.0), num("chord", 0.15) / l, num("wind", 10.0));
     let cam = |yaw: f32, pitch: f32, k: f32| {
         let mut c = Camera { yaw, pitch, ..Default::default() };
         c.frame(vec3(lo.x - 0.6 * l, lo.y - 0.2 * l, lo.z), vec3(hi.x + 2.0 * l, hi.y + 0.2 * l, hi.z), aspect);
@@ -86,7 +94,7 @@ fn main() {
             (v.smoke.on, v.dye.on, v.vortices.on, v.arrows.show, v.post.bloom) = (false, false, false, false, 0.0);
         };
         type Set<'a> = (&'a str, &'a dyn Fn(&mut ViewSettings));
-        let layers: [Set; 21] = [
+        let layers: [Set; 23] = [
             ("base (background, final)", &|_| {}),
             ("studio", &|v| v.studio = Studio::default()),
             ("body", &|v| v.body.show = true),
@@ -103,6 +111,8 @@ fn main() {
             ("air grid", &|v| v.air_grid.on = true),
             ("air grid, both", &|v| (v.air_grid.on, v.air_grid.sheets) = (true, Sheets::Both)),
             ("air grid, both, fine", &|v| (v.air_grid.on, v.air_grid.sheets, v.air_grid.spacing) = (true, Sheets::Both, 0.08)),
+            ("drops", &|v| v.drops.on = true),
+            ("drops, catch on the body", &|v| (v.drops.on, v.body.show, v.body.color) = (true, true, BodyColor::Catch)),
             ("vortex surface", &|v| v.vortices.on = true),
             ("vortex fog", &|v| (v.vortices.on, v.vortices.mode) = (true, VortexMode::Vapour)),
             ("arrows", &|v| v.arrows.show = true),
@@ -118,7 +128,7 @@ fn main() {
                 let mut v = base.clone();
                 all_off(&mut v);
                 set(&mut v);
-                let f = Frame { camera, view: &v, world: &world, visible: &visible, selected: None, flow_cells: 1.6, time: 0.0, arrows: &arrows, friction_range: friction_range(sim.effective_re()) };
+                let f = Frame { camera, view: &v, world: &world, visible: &visible, selected: None, flow_cells: 1.6, time: 0.0, arrows: &arrows, friction_range: friction_range(sim.effective_re()), drops, wind: 1.0, spinners: &[] };
                 median_ms(&gpu, &mut r, &f);
                 println!("  {label:26} {:.2}", median_ms(&gpu, &mut r, &f));
             }
@@ -134,16 +144,16 @@ fn main() {
         let mut ms = vec![];
         for _ in 0..num("frames", 40.0) as u32 {
             sim.run(20);
-            let f = Frame { camera, view: &v, world: &world, visible: &visible, selected, flow_cells: 20.0 * p.u, time: 0.0, arrows: &arrows, friction_range: friction_range(sim.effective_re()) };
+            let f = Frame { camera, view: &v, world: &world, visible: &visible, selected, flow_cells: 20.0 * p.u, time: 0.0, arrows: &arrows, friction_range: friction_range(sim.effective_re()), drops, wind: 1.0, spinners: &[] };
             ms.push(gpu.frame(&mut r, &f));
         }
         ms.sort_by(f32::total_cmp);
-        println!("{name:10} {:5.2} ms", ms[ms.len() / 2]);
+        println!("{name:10} {:5.2} ms, worst {:.1}", ms[ms.len() / 2], ms[ms.len() - 1]);
         gpu.save(&r, &format!("{preset}_{name}"));
         // `seq=N`: that many frames in a row as the window shows them, to look for flicker.
         for k in 0..num("seq", 0.0) as u32 {
             sim.run(5);
-            let f = Frame { camera, view: &v, world: &world, visible: &visible, selected, flow_cells: 5.0 * p.u, time: 0.0, arrows: &[], friction_range: friction_range(sim.effective_re()) };
+            let f = Frame { camera, view: &v, world: &world, visible: &visible, selected, flow_cells: 5.0 * p.u, time: 0.0, arrows: &[], friction_range: friction_range(sim.effective_re()), drops, wind: 1.0, spinners: &[] };
             gpu.frame(&mut r, &f);
             gpu.save(&r, &format!("{preset}_{name}_seq{k}"));
         }
@@ -210,6 +220,24 @@ fn main() {
         v.smoke.on = false;
         v.vortices.mode = VortexMode::Vapour;
     });
+    // Helicity and Q across the wake, just behind the wing.
+    for (name, field) in [("helicity", Field::Helicity), ("qslice", Field::Q), ("spin", Field::StreamVorticity)] {
+        run(name, cam(2.35, 0.30, 0.7), None, &|v| {
+            off(v);
+            v.slices.x = Slice { on: true, pos: hi.x + num("behind", 0.5) * l, field, opacity: 0.95 };
+        });
+    }
+    let (yaw, pitch) = (num("yaw", -0.62), num("pitch", 0.5));
+    let falling = |v: &mut ViewSettings, color: BodyColor| {
+        off(v);
+        v.vortices.on = num("faint", 0.0) > 0.0;
+        v.vortices.opacity = num("faint", 0.0);
+        v.body.color = color;
+        (v.drops.on, v.drops.kind) = (true, kind);
+    };
+    run("drops", cam(yaw, pitch, 0.75), None, &|v| falling(v, BodyColor::Neutral));
+    run("dropsnear", cam(yaw, pitch, 0.4), None, &|v| falling(v, BodyColor::Neutral));
+    run("catch", cam(yaw, pitch, 0.6), None, &|v| falling(v, BodyColor::Catch));
     run("body", cam(-0.62, 0.36, 0.6), Some(0), &off);
     run("cp", cam(-0.62, 0.5, 0.6), None, &|v| {
         off(v);
@@ -225,7 +253,6 @@ fn main() {
         v.body = Body { show: true, color, friction_lines };
         v.palette = [Palette::Classic, Palette::RedBlue, Palette::Uniform][num("pal", 0.0) as usize % 3];
     };
-    let (yaw, pitch) = (num("yaw", -0.62), num("pitch", 0.5));
     run("rub", cam(yaw, pitch, 0.6), None, &|v| rub(v, BodyColor::Friction, true));
     run("rubbare", cam(yaw, pitch, 0.6), None, &|v| rub(v, BodyColor::Friction, false));
     run("rubback", cam(num("back", 2.2), 0.4, 0.6), None, &|v| rub(v, BodyColor::Friction, true));

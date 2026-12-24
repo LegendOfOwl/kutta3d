@@ -5,4 +5,5 @@
 //! Written from the published theory; nothing is taken from XFOIL's or XFLR5's sources.
 
 pub mod foil;
+pub mod rotor;
 pub mod wing;

@@ -20,12 +20,16 @@ pub const KEPT: [Color32; 4] = [
     Color32::from_rgb(172, 164, 118),
     Color32::from_rgb(120, 164, 160),
 ];
+/// The design B of a comparison: its name, its numbers and its lines.
+pub const DESIGN_B: Color32 = Color32::from_rgb(214, 178, 138);
 /// The fast analysis on the wing; the first three as in its plots.
 pub const LATTICE_LIFT: Color32 = Color32::from_rgb(92, 188, 236);
 pub const LATTICE_INDUCED: Color32 = Color32::from_rgb(226, 160, 84);
 pub const LATTICE_PROFILE: Color32 = Color32::from_rgb(136, 204, 136);
 pub const LATTICE_DOWNWASH: Color32 = Color32::from_rgb(206, 216, 228);
 pub const LATTICE_TRANSITION: Color32 = Color32::from_rgb(198, 156, 240);
+/// Blade sections beyond their stall.
+pub const STALLED: Color32 = Color32::from_rgb(232, 96, 84);
 /// x, y, z.
 pub const AXES: [Color32; 3] =
     [Color32::from_rgb(240, 104, 101), Color32::from_rgb(102, 206, 135), Color32::from_rgb(103, 156, 250)];

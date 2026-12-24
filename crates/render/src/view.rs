@@ -1,7 +1,7 @@
 //! What to show and how. Everything here is a uniform: changing it never
 //! rebuilds a pipeline, so sliders are free.
 
-use crate::palette::Palette;
+use crate::{drops::DropKind, palette::Palette};
 use glam::{Vec3, vec3};
 use k3d_geom::types::Domain;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ pub struct ViewSettings {
     pub dye: Dye,
     pub streamlines: Streamlines,
     pub air_grid: AirGrid,
+    pub drops: Drops,
     pub vortices: Vortices,
     /// Force arrows given in `Frame::arrows`.
     pub arrows: Arrows,
@@ -70,6 +71,8 @@ pub enum BodyColor {
     Speed,
     /// Skin friction by the wall law, see `Fields::shear`.
     Friction,
+    /// Local catch efficiency of the particles with weight; only while `Drops` are on.
+    Catch,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -98,7 +101,17 @@ pub enum Field {
     StreamVorticity,
     /// Vorticity about the span axis: shows shear layers on a z plane.
     SpanVorticity,
+    /// How much the air turns about its own way, u.w / (|u| |w|), with the velocity in the tunnel:
+    /// 1 a right-handed screw, -1 a left-handed one. It fades to zero below `HELICITY_FLOOR`.
+    Helicity,
+    /// Q-criterion times (ref_len / U)^2: above zero rotation outweighs strain. The scale ends at
+    /// the Q of a solid rotation with the vorticity `vorticity_range`.
+    Q,
 }
+
+/// Helicity is an angle and says nothing where there is next to no vorticity: the turbulence of
+/// the oncoming air (1 %) has 0.2 to 0.3 U / ref_len of it. Shown from here on, in full at twice this.
+pub const HELICITY_FLOOR: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -224,6 +237,17 @@ pub struct AirGrid {
     pub strength: f32,
 }
 
+/// Particles with weight, which do not follow the air exactly. How they move follows from the size
+/// and speed of the real thing, see `DropMotion`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Drops {
+    pub on: bool,
+    pub kind: DropKind,
+    /// Diameter over the typical one of the kind, 0.25..4.
+    pub size: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VortexMode {
     /// Smoke that seeps from the surfaces and is carried by the flow, lit and shadowed.
@@ -323,6 +347,11 @@ impl Default for Streamlines {
 impl Default for AirGrid {
     fn default() -> Self {
         AirGrid { on: false, sheets: Sheets::Upright, spacing: 0.2, z: 0.0, y: 0.0, strength: 0.8 }
+    }
+}
+impl Default for Drops {
+    fn default() -> Self {
+        Drops { on: false, kind: DropKind::Rain, size: 1.0 }
     }
 }
 impl Default for Vortices {

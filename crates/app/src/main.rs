@@ -7,6 +7,7 @@ mod app;
 mod builder;
 mod camera_path;
 mod cli;
+mod compare;
 mod diagnostics;
 mod engine;
 #[cfg(test)]
@@ -28,6 +29,7 @@ mod plots;
 mod readout;
 mod remote;
 mod reshape;
+mod rotor;
 mod script;
 mod section_editor;
 mod settings;
@@ -55,7 +57,7 @@ fn run() -> Result<(), String> {
     let loaded = match &options.scene {
         Some(path) => files::open(path),
         None => presets::get(&options.preset)
-            .map(|scene| (scene, Default::default()))
+            .map(|scene| (scene, setup::of_preset(&options.preset)))
             .ok_or_else(|| i18n::Message::with_detail("Bilinmeyen hazır sahne", "unknown preset", &options.preset)),
     };
     // The window opens with the default wing and shows the error; a capture fails.

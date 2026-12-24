@@ -5,6 +5,7 @@ use crate::{
     app::Studio,
     files,
     i18n::Message,
+    panels::stations,
     reshape::{Base, Change},
     theme::{self, PLAIN, Unit},
 };
@@ -14,6 +15,7 @@ use k3d_geom::{
     profile::{self, Node, Profile},
     scene::Shape as Body,
 };
+use std::borrow::Cow;
 
 const MIN_NODES: usize = 3;
 const MAX_UNZOOM: f32 = 0.2;
@@ -27,15 +29,23 @@ const CORNER_DEGREES: f32 = 65.0;
 pub enum Section {
     #[default]
     Root,
+    /// Between them, counted from the root.
+    Break(usize),
     Tip,
 }
 
-/// The outline of a wing section or prism. A wing without a tip section uses the root.
-pub fn profile_of(shape: &Body, section: Section) -> Option<&Profile> {
+/// The outline of a wing section or prism. A wing without a tip section uses the root, a break
+/// without one the blend of its neighbours.
+pub fn profile_of(shape: &Body, section: Section) -> Option<Cow<'_, Profile>> {
     match (shape, section) {
-        (Body::Wing(w), Section::Tip) => Some(w.tip.as_ref().unwrap_or(&w.root)),
-        (Body::Wing(w), Section::Root) => Some(&w.root),
-        (Body::Prism { profile, .. }, _) => Some(profile),
+        (Body::Wing(w), Section::Tip) => Some(Cow::Borrowed(w.tip.as_ref().unwrap_or(&w.root))),
+        (Body::Wing(w), Section::Root) => Some(Cow::Borrowed(&w.root)),
+        (Body::Wing(w), Section::Break(i)) => match &w.breaks.get(i)?.section {
+            Some(own) => Some(Cow::Borrowed(own)),
+            None => Some(Cow::Owned(w.section_of_break(i))),
+        },
+        (Body::Prism { profile, .. }, _) => Some(Cow::Borrowed(profile)),
+        (Body::Rotor(p), _) => Some(Cow::Borrowed(&p.section)),
         _ => None,
     }
 }
@@ -44,7 +54,13 @@ pub fn set_profile(shape: &mut Body, section: Section, new: Profile) {
     match (shape, section) {
         (Body::Wing(w), Section::Tip) => w.tip = Some(new),
         (Body::Wing(w), Section::Root) => w.root = new,
+        (Body::Wing(w), Section::Break(i)) => {
+            if let Some(b) = w.breaks.get_mut(i) {
+                b.section = Some(new);
+            }
+        }
         (Body::Prism { profile, .. }, _) => *profile = new,
+        (Body::Rotor(p), _) => p.section = new,
         _ => {}
     }
 }
@@ -312,7 +328,7 @@ fn reshape_controls(app: &mut Studio, ui: &mut Ui) {
     r.failed = result.is_err();
     let Ok(profile) = result else { return };
     let (object, section) = (editor.object, editor.section);
-    let same = app.history.scene.objects.get(object).and_then(|o| profile_of(&o.shape, section)) == Some(&profile);
+    let same = app.history.scene.objects.get(object).and_then(|o| profile_of(&o.shape, section)).as_deref() == Some(&profile);
     if same {
         return;
     }
@@ -356,7 +372,7 @@ fn reshape_toggle(app: &mut Studio, ui: &mut Ui) {
     let open = editor.reshape.is_some();
     if theme::toggle(ui, open, l.t("Kesiti değiştir", "Change section")).on_hover_text(help).clicked() {
         let now = app.history.scene.objects.get(editor.object).and_then(|o| profile_of(&o.shape, editor.section));
-        editor.reshape = now.filter(|_| !open).map(Reshape::new);
+        editor.reshape = now.filter(|_| !open).map(|p| Reshape::new(&p));
         editor.mode = Mode::Adjust;
         editor.drawing.clear();
     }
@@ -365,9 +381,10 @@ fn reshape_toggle(app: &mut Studio, ui: &mut Ui) {
 fn section_choice(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
     let Some(section) = app.section_editor.as_ref().map(|e| e.section) else { return };
-    if matches!(app.selected_object().map(|o| &o.shape), Some(Body::Wing(_))) {
-        for (choice, name) in [(Section::Root, l.t("Kök", "Root")), (Section::Tip, l.t("Uç", "Tip"))] {
-            if theme::toggle(ui, section == choice, name).clicked() {
+    if let Some(Body::Wing(wing)) = app.selected_object().map(|o| &o.shape) {
+        let choices: Vec<_> = (0..wing.breaks.len() + 2).map(|k| (stations::section_of(wing, k), stations::name(wing, k, l))).collect();
+        for (choice, name) in choices {
+            if theme::toggle(ui, section == choice, &name).clicked() {
                 app.open_section_editor(choice);
             }
         }
@@ -426,7 +443,7 @@ fn edit_buttons(app: &mut Studio, ui: &mut Ui) {
 /// The section as it is in the scene, in the order of Selig.
 fn save_outline(app: &mut Studio) {
     let Some(editor) = &app.section_editor else { return };
-    let Some(profile) = app.scene().objects.get(editor.object).and_then(|o| profile_of(&o.shape, editor.section)).cloned() else { return };
+    let Some(profile) = app.scene().objects.get(editor.object).and_then(|o| profile_of(&o.shape, editor.section)).map(Cow::into_owned) else { return };
     let name = match &profile {
         Profile::Naca(code) => format!("NACA {code}"),
         Profile::Custom(_) => app.lang.t("kesit", "section").to_string(),

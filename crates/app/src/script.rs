@@ -7,7 +7,9 @@
 //! `drag DX DY T`, `rdrag DX DY T`, `press T`, `release T`, `leave` (the pointer leaves the window),
 //! `wheel AMOUNT T`, `key [ctrl+][shift+]NAME`, `text ...`, `import FILE`, `save FILE`, `load PRESET` (without asking),
 //! `cells MILLIONS`, `view JSON` (merged into the view settings), `camera YAW PITCH DIST`, `alpha DEG`,
-//! `state`, `perf S`, `idle S` (stop asking for frames, then print how many came anyway), `log S EVERY` (memory, speed and lift for S seconds), `lose` (destroy the GPU device),
+//! `speed METRES_PER_SECOND` (of the real thing), `probe X Y Z` (velocity of the air there, m/s),
+//! `beside NAME` (compare with a preset, a file or, for `present`, a copy), `swap`, `sweep`, `aim` (the next click
+//! releases a particle), `state`, `perf S`, `idle S` (stop asking for frames, then print how many came anyway), `log S EVERY` (memory, speed and lift for S seconds), `lose` (destroy the GPU device), `full` (act as if the graphics memory were full),
 //! `minimize`, `restore`, `shot FILE`, `quit`.
 
 use crate::{
@@ -49,11 +51,18 @@ enum Command {
     View(String),
     Camera([f32; 3]),
     Alpha(f32),
+    Speed(f32),
+    Probe([f32; 3]),
+    Beside(String),
+    Swap,
+    Sweep,
+    Aim,
     State,
     Perf(f32),
     Idle(f32),
     Log { seconds: f32, every: f32 },
     Lose,
+    Full,
     Minimize(bool),
     Shot(PathBuf),
     Quit,
@@ -165,6 +174,15 @@ fn parse_line(line: &str) -> Option<Command> {
             Command::Camera(v.try_into().ok()?)
         }
         "alpha" => Command::Alpha(number()?),
+        "speed" => Command::Speed(number()?),
+        "probe" => {
+            let v: Vec<f32> = rest.split(' ').filter_map(|v| v.parse().ok()).collect();
+            Command::Probe(v.try_into().ok()?)
+        }
+        "beside" => Command::Beside(rest.into()),
+        "swap" => Command::Swap,
+        "sweep" => Command::Sweep,
+        "aim" => Command::Aim,
         "state" => Command::State,
         "perf" => Command::Perf(number()?),
         "idle" => Command::Idle(number()?),
@@ -173,6 +191,7 @@ fn parse_line(line: &str) -> Option<Command> {
             Command::Log { seconds: seconds.parse().ok()?, every: every.parse().ok()? }
         }
         "lose" => Command::Lose,
+        "full" => Command::Full,
         "minimize" => Command::Minimize(true),
         "restore" => Command::Minimize(false),
         "shot" => Command::Shot(rest.into()),
@@ -231,7 +250,10 @@ fn is_waiting(script: &mut Script, app: &Studio, command: &Command, elapsed: f32
             let first = app.first_flow.map_or(f32::MAX, |first| first + seconds);
             app.started.elapsed().as_secs_f32() < first
         }
-        Command::Settle => app.engine.is_building() || !app.engine.metrics.settled(),
+        Command::Settle => {
+            let engines = [Some(&app.engine), app.compare.as_ref().map(|c| &c.pair.engine)];
+            engines.into_iter().flatten().any(|e| e.is_building() || !e.metrics.settled())
+        }
         Command::Perf(seconds) | Command::Idle(seconds) => {
             script.perf.get_or_insert((0.0, 0));
             elapsed < *seconds
@@ -324,6 +346,20 @@ fn start(script: &mut Script, app: &mut Studio, ctx: &Context, command: Command)
             (camera.yaw, camera.pitch, camera.dist) = (yaw, pitch, dist);
         }
         Command::Alpha(degrees) => app.choose_alpha(degrees),
+        Command::Speed(speed) => app.analysis.settings.speed = speed,
+        Command::Probe(at) => println!("{}", probe(app, at.into())),
+        Command::Beside(name) => {
+            if name == "present" {
+                app.toggle_comparison();
+            } else if let Some(scene) = k3d_geom::presets::get(&name) {
+                app.compare_with(Some(std::sync::Arc::new(scene)));
+            } else {
+                app.import_as(name.into(), crate::import::How::Beside);
+            }
+        }
+        Command::Swap => app.swap_designs(),
+        Command::Sweep => app.toggle_sweep(),
+        Command::Aim => app.aiming = true,
         Command::State => println!("{}", state(app)),
         Command::Perf(seconds) => {
             let (worst, frames) = script.perf.take().unwrap_or_default();
@@ -347,6 +383,7 @@ fn start(script: &mut Script, app: &mut Studio, ctx: &Context, command: Command)
             app.engine.dev.destroy();
             let _ = app.engine.dev.poll(wgpu::PollType::wait_indefinitely());
         }
+        Command::Full => app.engine.handle_gpu_event(crate::engine::GpuEvent::OutOfMemory),
         Command::Minimize(on) => ctx.send_viewport_cmd(ViewportCommand::Minimized(on)),
         Command::Shot(path) => app.capture.request(path),
         Command::Quit => std::process::exit(0),
@@ -383,6 +420,52 @@ fn log_line(app: &Studio) -> Value {
     })
 }
 
+/// The second flow of a comparison.
+fn beside(app: &Studio) -> Option<Value> {
+    let c = app.compare.as_ref()?;
+    let b = &c.pair.engine;
+    Some(json!({
+        "scene": b.scene.name, "running": c.running, "alpha": b.alpha, "beta": b.beta, "re": b.effective_re(),
+        "grid": b.sim.as_ref().map(|s| s.domain().n), "cells_per_chord": b.cells_per_chord(),
+        "steps_done": b.sim.as_ref().map(|s| s.steps_done()), "playhead": b.playhead, "shift": b.shift.to_array(),
+        "cl": b.metrics.mean.x, "cd": b.metrics.mean.y, "settled": b.metrics.settled(), "polar": b.metrics.polar.len(),
+        "analysis": c.analysis.report.as_ref().and_then(|r| r.now.as_ref()).map(|n| [n.coef.cl, n.coef.cd]),
+        "followed": b.render.track().map(|t| t.heavy.len()), "tables": format!("{:?}", crate::compare::tables(app)),
+    }))
+}
+
+/// The air at a point of the scene, in metres per second of the real thing: at once and averaged over a cube of three cells.
+fn probe(app: &Studio, at: glam::Vec3) -> Value {
+    let Some(sim) = &app.engine.sim else { return Value::Null };
+    let (d, field) = (*sim.domain(), sim.read_macro());
+    let c = d.to_cell(at).round().as_ivec3();
+    let last = glam::IVec3::from(d.n.map(|n| n as i32 - 1));
+    let mut sum = glam::Vec3::ZERO;
+    for k in 0..27 {
+        let q = (c + glam::ivec3(k % 3, k / 3 % 3, k / 9) - 1).clamp(glam::IVec3::ZERO, last).as_uvec3();
+        let v = field[(q.x + d.n[0] * (q.y + d.n[1] * q.z)) as usize];
+        sum += glam::vec3(v[0], v[1], v[2]) / 27.0;
+    }
+    json!({ "at": at.to_array(), "m_s": (sum * app.engine.unit_speed()).to_array(), "over_unit": sum.to_array() })
+}
+
+fn rotors(app: &Studio) -> Value {
+    let e = &app.engine;
+    let one = |r: &(usize, Result<std::sync::Arc<crate::rotor::RotorReport>, crate::rotor::Problem>)| match &r.1 {
+        Ok(r) => json!({
+            "object": r.job.object, "thrust": r.thrust(), "power": r.power(), "induced_in_hover": r.hover_speed(), "j": r.advance_ratio(),
+            "diameter_m": 2.0 * r.rotor.radius, "rpm": r.job.params.rpm, "lean": r.job.lean, "ms": r.milliseconds, "warnings": crate::panels::rotor::warnings(r, app.lang),
+        }),
+        Err(e) => json!(format!("{e:?}")),
+    };
+    json!({
+        "reports": e.rotors.reports.iter().map(one).collect::<Vec<_>>(), "ready": e.rotors_ready(), "wind_m_s": e.wind, "unit_m_s": e.unit_speed(),
+        "inlet": e.pace.inlet, "unit": e.pace.unit, "hovering": e.is_hovering(), "discs": e.sim.as_ref().map(|s| s.discs().len()),
+        "problem": e.rotor_problem.as_ref().map(|m| m.text(app.lang)), "kept": e.rotors.kept.len(),
+        "warnings_of_rain": e.is_rain_off(),
+    })
+}
+
 /// What a test wants to know, as one line of JSON.
 fn state(app: &Studio) -> Value {
     let engine = &app.engine;
@@ -410,12 +493,23 @@ fn state(app: &Studio) -> Value {
         "drag_from_analysis": app.readout.fast,
         "analysis": app.analysis.report.as_ref().and_then(|r| r.now.as_ref()).map(|n| [n.coef.cl, n.coef.cd]),
         "values": json!({
+            "beside": beside(app),
+            "rotors": rotors(app),
+            "tunnel": [engine.tunnel.million_cells as u64, engine.tunnel.memory_budget >> 20],
             "camera": [engine.camera.yaw, engine.camera.pitch, engine.camera.dist],
             "margin": engine.tunnel.margin_for(app.scene()),
             "sections": app.selected_object().and_then(|o| match &o.shape {
                 k3d_geom::scene::Shape::Wing(w) => Some(format!("{} | {:?}", w.root.label(), w.tip.as_ref().map(|t| t.label()))),
                 _ => None,
             }),
+            "wing": app.selected_object().and_then(|o| match &o.shape {
+                k3d_geom::scene::Shape::Wing(w) => Some(json!({
+                    "span": w.span, "chord": w.chord, "taper": w.taper, "sweep": w.sweep_deg, "dihedral": w.dihedral_deg, "twist": w.twist_deg,
+                    "breaks": w.breaks.iter().map(|b| json!([b.at, b.chord, b.sweep_deg, b.dihedral_deg, b.twist_deg, b.section.as_ref().map(|s| s.label())])).collect::<Vec<_>>(),
+                })),
+                _ => None,
+            }),
+            "station": app.station,
             "analysis_ms": app.analysis.report.as_ref().map(|r| r.milliseconds),
             "real_re": app.analysis.settings.re(),
             "tunnel_re": engine.effective_re(),
@@ -425,6 +519,9 @@ fn state(app: &Studio) -> Value {
             "mass": app.analysis.settings.mass,
             "kept": app.analysis.kept.len(),
             "undo": app.history.can_undo(),
+            "stokes": engine.stokes_number(),
+            "caught": engine.render.caught().map(|c| json!([c.efficiency(), c.hits, c.straight, c.wind])),
+            "followed": engine.render.track().map(|t| [t.heavy.len(), t.air.len()]),
         }),
         "standing": format!("{:?}", app.readout.standing),
         "analysis_late": app.readout.late,

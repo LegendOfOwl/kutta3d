@@ -70,10 +70,10 @@ fn presence(p: vec3f, stretch: f32) -> f32 {
 }
 // The colours of the streamlines, drawn out a little: most of the bending happens within a third
 // of the wind speed.
-fn hue(speed: f32) -> vec3f { return stream_map(1.0 + 1.5 * (speed - 1.0)); }
+fn hue(speed: f32) -> vec3f { return stream_map(g.wind.x + 1.5 * (speed - g.wind.x)); }
 // Quiet where nothing happens, brighter where the air is faster.
 fn glow(speed: f32) -> vec3f {
-  return hue(speed) * (0.50 + 1.7 * smoothstep(1.03, 1.55, speed) + 0.25 * smoothstep(0.03, 0.35, 1.0 - speed));
+  return hue(speed) * (0.50 + 1.7 * smoothstep(0.03, 0.55, speed - g.wind.x) + 0.25 * smoothstep(0.03, 0.35, g.wind.x - speed));
 }
 
 @vertex fn vs_air(@builtin(vertex_index) vi: u32, @builtin(instance_index) i: u32) -> V {
@@ -164,7 +164,7 @@ fn line_light(in: V) -> vec4f {
   if stretch > 8.0 || through_body(q[0].xyz, q[3].xyz) || through_body(q[0].xyz, q[2].xyz) { return NONE; }
   let p = q[vi].xyz;
   let speed = length(flow_near(p).xyz);
-  let a = g.air4.y * presence(p, stretch) * smoothstep(0.02, 0.45, abs(speed - 1.0));
+  let a = g.air4.y * presence(p, stretch) * smoothstep(0.02, 0.45, abs(speed - g.wind.x));
   return V(g.vp * vec4f(p, 1.0), hue(speed), a, 0.0, distance(p, g.eye.xyz));
 }
 @fragment fn fs_air_fill(in: V) -> @location(0) vec4f {

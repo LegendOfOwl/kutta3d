@@ -118,9 +118,71 @@ impl Tuner {
     }
 }
 
+/// Why two flows at once are not offered.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TooWeak {
+    Memory,
+    Speed,
+}
+
+/// Two flows may take this much GPU time per frame together, at this many steps.
+const TWO_FLOWS_MS: f32 = 12.5;
+const TWO_FLOWS_STEPS: f32 = 3.0;
+/// And have this many times the present cells in all, or `FEW` million if that is more: then the picture
+/// moves about as fast as before.
+const TWO_FLOWS_CELLS: f32 = 1.5;
+const FEW: f32 = 10.0;
+/// At the fewest steps per frame they have to leave time for the pictures as well.
+const TWO_FLOWS_MOST_MS: f32 = 20.0;
+
+/// Million cells for each of two flows: the same for both, because the resolution alone changes the
+/// drag. Never more than the one flow has now. `step_ms` is the time of a step per million cells,
+/// None while it is unknown.
+pub fn common(tunnel: &Tunnel, step_ms: Option<f32>) -> Result<u32, TooWeak> {
+    let half = tunnel.halved();
+    let in_all = (TWO_FLOWS_CELLS * tunnel.million_cells as f32).max(FEW);
+    let fits = |n: &u32| *n <= tunnel.million_cells && 2.0 * *n as f32 <= in_all && half.affords(*n);
+    let mut held = CELL_CHOICES.into_iter().rev().filter(fits).peekable();
+    if held.peek().is_none() {
+        return Err(TooWeak::Memory);
+    }
+    // Unmeasured: no more cells in all than about now.
+    let Some(step_ms) = step_ms else {
+        return held.find(|n| *n == 1 || 4 * *n <= 3 * tunnel.million_cells).ok_or(TooWeak::Speed);
+    };
+    let cost = |n: u32, steps: f32| 2.0 * n as f32 * step_ms * steps;
+    held.clone()
+        .find(|n| cost(*n, TWO_FLOWS_STEPS) <= TWO_FLOWS_MS)
+        .or_else(|| held.last().filter(|n| cost(*n, MIN_STEPS as f32) <= TWO_FLOWS_MOST_MS))
+        .ok_or(TooWeak::Speed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both flows get the same, no more than the card holds twice and no more than it is quick enough for.
+    #[test]
+    fn two_flows_share_the_card() {
+        let laptop = Tunnel { million_cells: 8, memory_budget: 4 << 30, ..TUNNEL };
+        for step_ms in [0.1, 0.25, 0.4] {
+            assert_eq!(common(&laptop, Some(step_ms)), Ok(5));
+        }
+        assert_eq!(common(&Tunnel { million_cells: 20, ..laptop }, Some(0.1)), Ok(12));
+        assert_eq!(common(&laptop, Some(0.6)), Ok(3));
+        assert_eq!(common(&laptop, None), Ok(5));
+        // Never finer than the present flow, whatever the card can do.
+        assert_eq!(common(&Tunnel { million_cells: 3, ..laptop }, Some(0.01)), Ok(3));
+        assert_eq!(common(&Tunnel { million_cells: 1, ..laptop }, None), Ok(1));
+        // Memory for one and a half flows of 8 million.
+        let small = Tunnel { memory_budget: 1200 << 20, ..laptop };
+        assert!(small.affords(8) && common(&small, Some(0.01)) == Ok(5));
+        assert_eq!(common(&Tunnel { memory_budget: 100 << 20, ..laptop }, Some(0.1)), Err(TooWeak::Memory));
+        // A slow card just manages one million, a slower one does not.
+        assert_eq!(common(&TUNNEL, Some(4.0)), Ok(1));
+        // The Intel UHD Graphics that one flow of a million cells runs on at 12 to 20 pictures per second.
+        assert_eq!(common(&TUNNEL, Some(8.0)), Err(TooWeak::Speed));
+    }
 
     const TUNNEL: Tunnel = Tunnel {
         million_cells: 1,

@@ -98,6 +98,91 @@ fn rectangular_wing() {
     close(r.root_bending, l.root_bending * r.coef.cl / l.cl, 0.05, "root bending");
 }
 
+/// Straight quarter line of a wing given by (share of the half span, chord), swept from panel to panel.
+fn paneled(half: f64, stations: &[(f64, f64)], sweep: &[f64]) -> Airplane {
+    let mut x = 0.0;
+    let mut list = vec![];
+    let (mut area, mut square) = (0.0, 0.0);
+    for (i, &(e, c)) in stations.iter().enumerate() {
+        if i > 0 {
+            let (d, b) = ((e - stations[i - 1].0) * half, stations[i - 1].1);
+            x += d * sweep[i - 1].to_radians().tan();
+            area += d * (b + c);
+            square += d * (b * b + b * c + c * c) / 1.5;
+        }
+        let mut s = Station::new([x - 0.25 * c, 0.0, e * half], c, 0.0, e);
+        s.kink = i > 0 && i + 1 < stations.len();
+        list.push(s);
+    }
+    plane(vec![surface(Kind::Main, list, true)], area, square / area, 2.0 * half, 0.0)
+}
+
+/// Three panels whose chords lie on an ellipse of the same area come close to its span efficiency of 1.
+#[test]
+fn three_panels_near_an_ellipse() {
+    let half = 5.0;
+    // Tip chord above zero, or the ellipse ends in a point.
+    let p = paneled(half, &[(0.0, 1.0), (0.5, 0.89), (0.82, 0.62), (1.0, 0.3)], &[0.0; 3]);
+    let ar = 4.0 * half * half / p.reference.area;
+    let l = lifting_line(&p, &THIN, &Flight::at(4.0)).unwrap();
+    let c = inviscid(&p, 4.0, &Options::default());
+    let e = [efficiency(&p, c.cl, c.cdi), l.cl * l.cl / (PI * ar * l.cdi)];
+    println!("AR {ar:.2}: e = {:.4} lattice, {:.4} lifting line", e[0], e[1]);
+    assert!(l.converged && e.iter().all(|e| (0.985..1.01).contains(e)));
+    close(l.cl / 4f64.to_radians(), 2.0 * PI * ar / (ar + 2.0), 0.01, "LLT slope against the ellipse");
+    close(slope(&p), 2.0 * PI * ar / (2.0 + (ar * ar + 4.0).sqrt()), 0.04, "VLM slope against Helmbold");
+    // Better than the plain rectangle and the trapezoid between the same ends.
+    let plain = paneled(half, &[(0.0, 1.0), (1.0, 1.0)], &[0.0]);
+    let c = inviscid(&plain, 4.0, &Options::default());
+    let worse = efficiency(&plain, c.cl, c.cdi);
+    assert!(worse < e[0] - 0.02, "{worse}");
+}
+
+/// Inner panel swept, outer straight: between the straight wing and the swept one.
+#[test]
+fn a_cranked_wing_lies_between_the_two_simple_ones() {
+    let chords = [(0.0, 1.0), (0.5, 0.8), (1.0, 0.6)];
+    let wing = |a: f64, b: f64| paneled(4.0, &chords, &[a, b]);
+    let (straight, crank, swept) = (wing(0.0, 0.0), wing(40.0, 0.0), wing(40.0, 40.0));
+    let s = [&straight, &crank, &swept].map(slope);
+    println!("slopes: straight {:.4}, cranked {:.4}, swept {:.4}", s[0], s[1], s[2]);
+    assert!(s[0] > s[1] && s[1] > s[2]);
+    // Aerodynamic centre behind the root quarter chord, as well.
+    let x = [&straight, &crank, &swept].map(|p| neutral_point(p, &Flight::at(2.0), &Options::default()).unwrap().0);
+    println!("neutral points: {x:.4?}");
+    assert!(x[0] < x[1] && x[1] < x[2]);
+    // For high aspect ratios it lies near the quarter points averaged over the area.
+    let mean = |p: &Airplane| {
+        let t = &p.surfaces[0].stations;
+        let parts = t.windows(2).map(|w| {
+            let (d, a, b) = (w[1].le[2] - w[0].le[2], w[0].chord, w[1].chord);
+            let q = |s: &Station| s.le[0] + 0.25 * s.chord;
+            d * (q(&w[0]) * (2.0 * a + b) + q(&w[1]) * (a + 2.0 * b)) / 6.0
+        });
+        2.0 * parts.sum::<f64>() / p.reference.area
+    };
+    for (p, x) in [(&crank, x[1]), (&swept, x[2])] {
+        assert!((x - mean(p)).abs() < 0.12 * p.reference.chord, "{x} {}", mean(p));
+    }
+}
+
+/// With an edge at every break the lattice settles quickly. Without them it would cut the corners.
+#[test]
+fn strips_at_the_breaks_converge() {
+    let p = paneled(5.0, &[(0.0, 1.4), (0.36, 0.8), (1.0, 0.3)], &[22.0, 26.0]);
+    let at = |spanwise| inviscid(&p, 4.0, &Options { spanwise, ..Default::default() });
+    let fine = at(96);
+    for n in [12, 24, 48] {
+        let c = at(n);
+        println!("{n} strips: CL {:.5} ({:+.2} %), CDi {:.6} ({:+.2} %), Cm {:.5}", c.cl, 100.0 * (c.cl / fine.cl - 1.0), c.cdi, 100.0 * (c.cdi / fine.cdi - 1.0), c.cm);
+        let limit = 0.12 / n as f64;
+        assert!((c.cl / fine.cl - 1.0).abs() < limit && (c.cdi / fine.cdi - 1.0).abs() < 2.0 * limit);
+    }
+    println!("96 strips: CL {:.5}, CDi {:.6}, Cm {:.5}", fine.cl, fine.cdi, fine.cm);
+    let lattice = Lattice::new(&p, &Options::default()).unwrap();
+    assert!(lattice.strip_edges().iter().any(|e| (e[0] - 0.36).abs() < 0.02 || (e[1] - 0.36).abs() < 0.02));
+}
+
 #[test]
 fn stall_is_reported() {
     let l = lifting_line(&rect(6.0), &THIN, &Flight::at(25.0)).unwrap();

@@ -15,6 +15,10 @@ struct Params {
     wall_model: f32, // 0 off, 1 turbulent layer, 2 laminar layer
     gusts: f32,    // waves of oncoming turbulence, 0 for smooth air
     csm: f32,      // 18 sqrt(2) C of the coherent structure model, 0 for plain Smagorinsky
+    unit: f32,     // speed that the outputs are measured in
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
     walls: array<vec4f, 96>, // three rows per part: wall velocity = row.xyz . cell + row.w
     gust: array<vec4f, 64>, // per wave: wave vector and phase, amplitude
 }
@@ -363,7 +367,7 @@ fn free_stream(p: vec3i) -> vec3f {
 
 fn put_macro(p: vec3i, u: vec3f, drho: f32) {
     // Within the range of f16 even while a blow-up is being reported.
-    textureStore(macro_out, p, clamp(vec4f(u / P.u, drho / (1.5 * P.u * P.u)), vec4f(-6e4), vec4f(6e4)));
+    textureStore(macro_out, p, clamp(vec4f(u / P.unit, drho / (1.5 * P.unit * P.unit)), vec4f(-6e4), vec4f(6e4)));
 }
 
 fn pinned(p: vec3i) -> bool {
@@ -371,6 +375,7 @@ fn pinned(p: vec3i) -> bool {
         || (!PER.z && (p.z == NZ - 1 || (!SYM && p.z == 0)));
 }
 
+//{disc_lib}
 @compute @workgroup_size(WGX, WGY, WGZ)
 fn init(@builtin(global_invocation_id) id: vec3u) {
     let p = vec3i(id);
@@ -423,6 +428,7 @@ fn step(@builtin(global_invocation_id) id: vec3u) {
 //{moments}
     let bad = (bitcast<u32>(drho + j.x + j.y + j.z) & 0x7f800000u) == 0x7f800000u;
     var rho = clamp(1.0 + drho, 0.5, 2.0);
+//{disc_before}
     var u = j / rho;
     let speed = length(u);
     if MEASURE {
@@ -436,6 +442,7 @@ fn step(@builtin(global_invocation_id) id: vec3u) {
             atomicAdd(&bins[k + 7u], 1);
         }
     }
+//{disc_measure}
     if !WRITE { return; }
     // Safety net. Untouched by any healthy flow; keeps a blow-up local.
     if speed > U_MAX { u *= U_MAX / speed; }
@@ -447,5 +454,6 @@ fn step(@builtin(global_invocation_id) id: vec3u) {
     if links > 0 || (GROUND && p.y == 0) { tau = tau_wall; }
     let keep = 1.0 - 1.0 / tau;
     for (var k = 0; k < 6; k++) { pn[k] *= keep; }
+//{disc_after}
 //{store}
 }

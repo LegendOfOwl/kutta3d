@@ -115,6 +115,23 @@ pub fn reconstruct(drho: f64, j: [f64; 3], p: [f64; 6]) -> [f64; 19] {
     std::array::from_fn(|i| reconstruction(i).iter().zip(&m).map(|(a, b)| a * b).sum())
 }
 
+/// What the equilibrium of population i needs besides `reconstruction` per rho u_k^2 / 6 for
+/// the fourth-order moment of the plane across axis k to be that of a gas. On D3Q19 the
+/// polynomial H2_zz is not orthogonal to cx^2 cy^2, so without this the moment carries
+/// -rho uz^2 / 6, which singles out the axes of the grid: a round jet turns into a star of four
+/// points within a few diameters (compare Bauer, Silva and Ruede 2020 on the truncation errors
+/// of D3Q19). Lower moments do not notice. The non-equilibrium part must stay out: with it the
+/// scheme is unstable.
+pub fn ghost(i: usize, k: usize) -> f64 {
+    let on = |a: usize| C[i][a % 3] != 0;
+    match (on(k), on(k + 1), on(k + 2)) {
+        (false, false, false) => 1.0,
+        (false, true, true) => 0.25,
+        (false, true, false) | (false, false, true) => -0.5,
+        _ => 0.0,
+    }
+}
+
 pub fn equilibrium(rho: f64, u: [f64; 3]) -> [f64; 19] {
     reconstruct(rho - 1.0, u.map(|v| v * rho), [0.0; 6])
 }
@@ -172,6 +189,23 @@ mod tests {
                 let want = eq + (1.0 - 1.0 / tau) * (s0[k] - eq);
                 assert!((s1[k] - want).abs() < 1e-13, "second moment {k}: {} {want}", s1[k]);
             }
+        }
+    }
+
+    #[test]
+    fn the_ghost_term_makes_the_planes_isotropic_and_hides_from_lower_moments() {
+        let (rho, u) = (1.02, [0.09, -0.04, 0.06]);
+        let mut f = equilibrium(rho, u);
+        let before = moments(&f);
+        (0..19).for_each(|i| f[i] += (0..3).map(|k| ghost(i, k) * rho * u[k] * u[k] / 6.0).sum::<f64>());
+        let after = moments(&f);
+        assert!((before.0 - after.0).abs() < 1e-15);
+        (0..3).for_each(|a| assert!((before.1[a] - after.1[a]).abs() < 1e-15));
+        (0..6).for_each(|k| assert!((before.2[k] - after.2[k]).abs() < 1e-15));
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            let m: f64 = (0..19).map(|i| f[i] * (C[i][a] * C[i][a] * C[i][b] * C[i][b]) as f64).sum();
+            let want = (rho - 1.0) / 9.0 + rho * (u[a] * u[a] + u[b] * u[b]) / 3.0;
+            assert!((m - want).abs() < 1e-14, "{a}{b}: {m} {want}");
         }
     }
 

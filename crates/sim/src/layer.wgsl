@@ -8,6 +8,10 @@
 struct Params {
     n: vec3u,
     u: f32, // speed of the wind
+    unit: f32, // of the speeds in the texture
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -31,7 +35,8 @@ fn phi(q: vec3i) -> f32 { return unpack2x16float(geo[at(q)]).x; }
 // Speed at the edge of the layer by Bernoulli.
 fn edge_speed(q: vec3i) -> f32 {
     let cp = textureLoad(macro_in, clamp(q, vec3i(0), vec3i(P.n) - 1), 0).w;
-    return P.u * sqrt(clamp(1.0 - cp, 1e-4, 9.0));
+    let wind = P.u / P.unit;
+    return P.unit * sqrt(clamp(wind * wind - cp, 1e-4, 9.0));
 }
 
 @compute @workgroup_size(8, 8, 4)

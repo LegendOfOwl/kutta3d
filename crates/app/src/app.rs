@@ -20,10 +20,11 @@ use crate::{
 use crate::{
     analysis::Analysis,
     camera_path::CameraKey,
+    compare::{self, Comparison},
     import::Import,
     setup::{Extras, Setup},
     panels::camera::CameraPath,
-    readout::{Present, Readout},
+    readout::Readout,
 };
 use eframe::{egui::*, egui_wgpu::RenderState};
 use k3d_geom::scene::Scene;
@@ -53,6 +54,8 @@ pub enum Plot {
     Polar,
     DragPolar,
     Span,
+    /// Along the way of a followed particle.
+    Way,
 }
 
 /// Which parts of the interface are visible.
@@ -93,6 +96,8 @@ pub struct Opened {
 
 pub struct Studio {
     pub engine: Engine,
+    /// A second flow with the design `History::beside`.
+    pub compare: Option<Comparison>,
     pub history: History,
     pub lang: Lang,
     pub selected: Option<usize>,
@@ -102,7 +107,12 @@ pub struct Studio {
     pub panels: Panels,
     pub left_tab: LeftTab,
     pub plot: Plot,
+    /// The next click in the picture releases a particle to follow.
+    pub aiming: bool,
     pub section_editor: Option<SectionEditor>,
+    /// Chosen station of the selected wing, counted from the root. Only wings with breaks have a choice.
+    pub station: Option<usize>,
+    pub station_drag: Option<panels::stations::StationDrag>,
     pub timeline: TimelineState,
     pub naca_input: String,
     pub name_input: String,
@@ -216,6 +226,7 @@ impl Studio {
         let file = options.scene.filter(|p| load_error.is_none() && files::extension(p) == files::OPEN_EXTENSIONS[0]);
         let mut studio = Studio {
             engine,
+            compare: None,
             history: History::new(scene, setup),
             lang: if english { Lang::English } else { Lang::Turkish },
             selected: None,
@@ -237,7 +248,10 @@ impl Studio {
                 _ => LeftTab::Model,
             },
             plot: Plot::History,
+            aiming: false,
             section_editor: None,
+            station: None,
+            station_drag: None,
             timeline: TimelineState::default(),
             naca_input: String::new(),
             name_input: String::new(),
@@ -302,6 +316,15 @@ impl Studio {
 
     pub fn selected_object(&self) -> Option<&k3d_geom::scene::Object> {
         self.selected.and_then(|i| self.scene().objects.get(i))
+    }
+
+    pub fn render_state(&self) -> &RenderState {
+        &self.render_state
+    }
+
+    /// Frame the model again when the picture has its new size.
+    pub fn frame_soon(&mut self) {
+        self.frame_when_sized = true;
     }
 
     pub fn show_message(&mut self, message: Message) {
@@ -373,6 +396,22 @@ impl Studio {
     /// Where to look from when the scene on its way is there; None frames the model.
     pub fn look_when_loaded(&mut self, from: Option<CameraKey>) {
         self.look_from = from;
+    }
+
+    /// Size and speed of the real thing and the surface of its sections, for what the flow needs of them.
+    fn hand_over_real_size(&mut self) {
+        let s = &mut self.analysis.settings;
+        if !self.history.scene.is_led_by_rotor() {
+            // Only a rotor can stand still in the air.
+            s.speed = s.speed.max(2.0);
+        }
+        let mut length = s.chord_m;
+        if let Some(edited) = self.history.scene.rotor_diameter().filter(|_| self.history.scene.is_led_by_rotor()) {
+            // The flow may still show the rotor before the last change, and that one keeps its size.
+            length *= self.engine.scene.rotor_diameter().unwrap_or(edited) / edited;
+        }
+        self.engine.real = [length, s.speed];
+        self.engine.surface = [s.ncrit, s.trip];
     }
 
     fn track_input(&mut self, ctx: &Context) {
@@ -447,6 +486,10 @@ impl Studio {
     /// On the first start: find the resolution that suits the graphics card. Stops as soon as the
     /// user chooses one.
     fn tune(&mut self, ctx: &Context, frame_ms: f32, steps: u32) {
+        if self.compare.is_some() {
+            // Both flows have fewer cells for now.
+            self.tuner = None;
+        }
         let Some(tuner) = &mut self.tuner else { return };
         let engine = &mut self.engine;
         if self.chosen_cells.is_some() || engine.tunnel.million_cells != tuner.choice.million_cells {
@@ -484,6 +527,16 @@ impl Studio {
         let sharpness = self.measured.as_ref().map_or(1.0, |m| m.sharpness);
         self.engine.render.economy = sharpness < 1.0;
         let [w, h] = self.viewport_pixels.map(|n| (n as f32 * sharpness).round() as u32);
+        if let Some(c) = &mut self.compare
+            && c.pair.engine.render.resize(w, h)
+        {
+            self.render_state.renderer.write().update_egui_texture_from_wgpu_texture(
+                &self.render_state.device,
+                c.pair.engine.render.output(),
+                wgpu::FilterMode::Linear,
+                c.texture,
+            );
+        }
         if self.engine.render.resize(w, h) {
             self.render_state.renderer.write().update_egui_texture_from_wgpu_texture(
                 &self.render_state.device,
@@ -492,7 +545,7 @@ impl Studio {
                 self.viewport_texture,
             );
             if self.frame_when_sized && self.engine.sim.is_some() {
-                self.engine.frame_model();
+                self.frame_models();
                 self.frame_when_sized = false;
             }
         }
@@ -513,14 +566,15 @@ impl Studio {
     /// Paused and untouched, the picture does not change: save power. Input wakes the window anyway.
     fn schedule_repaint(&self, ctx: &Context, steps: u32) {
         let sleep = self.script.as_ref().map(|s| s.sleep_time());
-        if steps > 0 || self.engine.is_building() || sleep == Some(None) {
+        let building = self.engine.is_building() || self.compare.as_ref().is_some_and(|c| !c.running);
+        if steps > 0 || building || sleep == Some(None) {
             ctx.request_repaint();
             return;
         }
         if let Some(Some(time)) = sleep {
             ctx.request_repaint_after(time);
         }
-        if self.is_importing() || self.engine.has_plans() || self.capture.is_busy() || self.recording.is_some() || self.analysis.is_busy() || self.readout.is_waiting() || self.remote.is_active() {
+        if self.is_importing() || self.engine.has_plans() || self.capture.is_busy() || self.recording.is_some() || self.analysis.is_busy() || self.engine.rotors.is_busy() || self.compare.as_ref().is_some_and(|c| c.analysis.is_busy() || c.pair.engine.has_plans()) || self.readout.is_waiting() || self.remote.is_active() {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
         if let Some((_, since)) = &self.toast {
@@ -563,33 +617,28 @@ impl eframe::App for Studio {
         if self.engine.lost {
             self.quit_after_device_loss();
         }
+        self.follow_comparison();
         self.advance_sweep();
         self.engine.wander = if self.sweep.is_some() { SWEEP_WANDER } else { 0.0 };
         // Only what the measurement panel shows.
         self.engine.split_drag = !self.panels.hidden && self.panels.right && !self.readout.fast;
         self.analysis.settings.friction = self.engine.view.lattice.friction;
+        self.hand_over_real_size();
+        self.aiming &= self.engine.view.drops.on;
         if !self.panels.hidden || self.engine.view.lattice.any() {
-            let e = &mut self.engine;
-            e.lattice.re = self.analysis.settings.re();
-            if self.analysis.follow(&e.scene, if e.playing { 0.0 } else { e.playhead }, [e.alpha, e.beta]) {
-                e.lattice.report = self.analysis.report.clone();
-            }
-            let present = Present {
-                scene: &e.scene,
-                alpha: e.alpha,
-                beta: e.beta,
-                re: self.analysis.settings.re(),
-                playhead: e.playhead,
-                playing: e.playing,
-                moving: e.metrics.is_moving() || e.control_override.is_some(),
-            };
-            self.readout.follow(self.analysis.report.as_ref(), &present, Instant::now());
+            compare::follow_analysis(&mut self.engine, &mut self.analysis, &mut self.readout);
+            self.analyse_beside();
         }
         let filming = panels::camera::follow_path(self);
         self.check_recording();
-        let steps = self.steps_this_frame();
+        // Until B is there for the first time A goes on; then both start anew together.
+        let ready = self.compare.as_ref().is_none_or(|c| c.running || c.pair.engine.sim.is_none());
+        let steps = if ready { self.steps_this_frame() } else { 0 };
         let outlined = if self.tool == Tool::Select { None } else { self.selected };
         self.engine.tick(steps, seconds * 1000.0, outlined);
+        if let Some(c) = &mut self.compare {
+            c.pair.tick(&self.engine, if c.running { steps } else { 0 }, seconds * 1000.0);
+        }
         self.tune(ctx, seconds * 1000.0, steps);
         if self.first_flow.is_none() && self.engine.sim.as_ref().is_some_and(|s| s.steps_done() > 0) {
             self.first_flow = Some(self.started.elapsed().as_secs_f32());

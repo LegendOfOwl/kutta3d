@@ -83,9 +83,11 @@ impl Studio {
             Key::V => cycle_slice(&mut view.slices.z),
             Key::S => view.streamlines.on ^= true,
             Key::H => view.air_grid.on ^= true,
+            Key::P => view.drops.on ^= true,
             Key::B => view.smoke.on ^= true,
             Key::D => view.dye.on ^= true,
             Key::A => self.panels.analysis ^= true,
+            Key::C => self.toggle_comparison(),
             Key::Q => view.vortices.on ^= true,
             Key::G => {
                 let on = view.post.bloom == 0.0;
@@ -94,14 +96,16 @@ impl Studio {
             Key::W => self.tool = Tool::Move,
             Key::E => self.tool = Tool::Rotate,
             Key::R => self.tool = Tool::Scale,
-            Key::F => self.engine.frame_model(),
+            Key::F => self.frame_models(),
             Key::Num1 => self.look_from(0.0, 0.0),
             Key::Num3 => self.look_from(FRAC_PI_2, 0.0),
             Key::Num7 => self.look_from(0.0, TOP_VIEW_PITCH),
             Key::F1 => self.panels.help ^= true,
             Key::F11 => self.toggle_fullscreen(),
             Key::Escape => {
-                if self.panels.help || self.panels.hidden {
+                if self.aiming {
+                    self.aiming = false;
+                } else if self.panels.help || self.panels.hidden {
                     self.panels.help = false;
                     self.panels.hidden = false;
                 } else {
@@ -115,7 +119,7 @@ impl Studio {
     fn look_from(&mut self, yaw: f32, pitch: f32) {
         self.engine.camera.yaw = yaw;
         self.engine.camera.pitch = pitch;
-        self.engine.frame_model();
+        self.frame_models();
     }
 
     /// The most specific thing that is selected: an outline node, a key, then the object.
@@ -130,14 +134,35 @@ impl Studio {
     }
 }
 
-/// Off, speed, pressure, vorticity, off.
+/// Off, speed, pressure, vorticity, helicity, Q, off.
 fn cycle_slice(slice: &mut k3d_render::Slice) {
     let next = match (slice.on, slice.field) {
         (false, _) => Some(Field::Speed),
         (true, Field::Speed) => Some(Field::Cp),
         (true, Field::Cp) => Some(Field::Vorticity),
+        (true, Field::Vorticity) => Some(Field::Helicity),
+        (true, Field::Helicity) => Some(Field::Q),
         (true, _) => None,
     };
     slice.on = next.is_some();
     slice.field = next.unwrap_or(slice.field);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_slice_key_goes_through_all_quantities_once() {
+        let mut slice = k3d_render::Slice::default();
+        let mut seen = vec![];
+        loop {
+            cycle_slice(&mut slice);
+            if !slice.on {
+                break;
+            }
+            seen.push(slice.field);
+        }
+        assert_eq!(seen, [Field::Speed, Field::Cp, Field::Vorticity, Field::Helicity, Field::Q]);
+    }
 }

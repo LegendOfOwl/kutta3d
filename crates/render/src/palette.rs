@@ -126,6 +126,8 @@ pub fn field_color(palette: Palette, f: Field, v: f32, vorticity_range: f32) -> 
         Field::Cp => along(c.pressure, v / 3.0 + 0.5),
         Field::Vorticity => along(c.amount, v / range),
         Field::StreamVorticity | Field::SpanVorticity => along(c.swirl, v / range * 0.5 + 0.5),
+        Field::Helicity => along(c.swirl, v * 0.5 + 0.5),
+        Field::Q => along(c.swirl, v / (0.25 * range * range) * 0.5 + 0.5),
     };
     rgb.map(|c| c.round() as u8)
 }
@@ -136,13 +138,21 @@ pub fn friction_color(palette: Palette, cf: f32, end: f32) -> [u8; 3] {
     along(palette.colors().friction, cf / end.max(1e-9) * 0.5 + 0.5).map(|c| c.round() as u8)
 }
 
+/// Colour of a local catch efficiency, 0..1: the friction scale from its middle up.
+pub fn catch_color(palette: Palette, beta: f32) -> [u8; 3] {
+    along(palette.colors().friction, 0.5 + 0.5 * beta.clamp(0.0, 1.0)).map(|c| c.round() as u8)
+}
+
 /// Value range shown by `field_color`.
 pub fn field_range(f: Field, vorticity_range: f32) -> [f32; 2] {
     match f {
         Field::Speed => [0.0, 2.0],
         Field::Cp => [-1.5, 1.5],
         Field::Vorticity => [0.0, vorticity_range],
-        _ => [-vorticity_range, vorticity_range],
+        Field::StreamVorticity | Field::SpanVorticity => [-vorticity_range, vorticity_range],
+        Field::Helicity => [-1.0, 1.0],
+        // A solid rotation has the vorticity w and Q = w^2 / 4.
+        Field::Q => [-0.25, 0.25].map(|k| k * vorticity_range * vorticity_range),
     }
 }
 
@@ -150,7 +160,7 @@ pub fn field_range(f: Field, vorticity_range: f32) -> [f32; 2] {
 mod tests {
     use super::*;
 
-    const SIGNED: [Field; 3] = [Field::Cp, Field::StreamVorticity, Field::SpanVorticity];
+    const SIGNED: [Field; 5] = [Field::Cp, Field::StreamVorticity, Field::SpanVorticity, Field::Helicity, Field::Q];
 
     /// Lightness and the two colour axes of OKLab.
     fn oklab(c: [u8; 3]) -> [f32; 3] {
@@ -192,6 +202,8 @@ mod tests {
                 (1, Field::Cp, -1.5, 1.5),
                 (2, Field::SpanVorticity, -8.0, 8.0),
                 (3, Field::Vorticity, 0.0, 8.0),
+                (2, Field::Helicity, -1.0, 1.0),
+                (2, Field::Q, -16.0, 16.0),
             ] {
                 assert_eq!(field_range(f, 8.0), [low, high]);
                 for i in 0..=200 {

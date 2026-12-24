@@ -18,13 +18,15 @@ use k3d_geom::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum How {
     /// Whatever suits the file and the scene.
     Open,
+    /// As the design that the scene is compared with.
+    Beside,
     /// Always as another object.
     Add,
     /// In place of the scene; the question about unsaved changes has been answered.
@@ -66,6 +68,7 @@ fn same_at_the_tip(wing: &WingParams) -> bool {
 fn give_section(wing: &mut WingParams, section: Option<Section>, outline: Profile) -> bool {
     match section {
         Some(Section::Tip) => wing.tip = Some(outline),
+        Some(Section::Break(i)) if i < wing.breaks.len() => wing.breaks[i].section = Some(outline),
         None if same_at_the_tip(wing) => {
             wing.tip = None;
             wing.root = outline;
@@ -86,10 +89,10 @@ impl Studio {
     }
 
     pub fn import_as(&mut self, path: PathBuf, how: How) {
-        if files::is_scene(&path) && how != How::Replace {
+        if files::is_scene(&path) && !matches!(how, How::Replace | How::Beside) {
             return self.replace_scene(Replace::File(path));
         }
-        let wing = matches!(self.selected_object().map(|o| &o.shape), Some(Shape::Wing(_)));
+        let wing = matches!(self.selected_object().map(|o| &o.shape), Some(Shape::Wing(_) | Shape::Rotor(_)));
         if how == How::Open && wing && files::extension(&path) == "dat" {
             return self.import_section(&path);
         }
@@ -116,7 +119,13 @@ impl Studio {
             };
             let Some(Import { path, how, .. }) = self.imports.pop_front() else { return };
             match result {
-                Ok((scene, extras)) => self.take_in(scene, extras, &path, how),
+                Ok((scene, mut extras)) => {
+                    let note = extras.note.take();
+                    self.take_in(scene, extras, &path, how);
+                    if let Some(note) = note {
+                        self.show_message(note);
+                    }
+                }
                 Err(e) => self.show_message(e),
             }
         }
@@ -126,6 +135,10 @@ impl Studio {
         if how == How::Replace {
             let native = files::extension(path) == files::OPEN_EXTENSIONS[0];
             return self.load_scene(scene, native.then(|| path.to_owned()), &extras);
+        }
+        if how == How::Beside {
+            // Its angle and air are those of A.
+            return self.compare_with(Some(Arc::new(scene)));
         }
         let name = scene.name.clone();
         if how == How::Open && is_untouched_preset(self.scene(), self.file.as_deref()) {
@@ -151,7 +164,15 @@ impl Studio {
             Ok(outline) => outline,
             Err(e) => return self.show_message(e),
         };
-        let open = self.section_editor.as_ref().map(|e| e.section);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if let Shape::Rotor(_) = self.scene().objects[index].shape {
+            self.set_section(Section::Root, outline);
+            return self.show_message(Message::new(
+                format!("{name} palın kesiti oldu. Geri almak için Ctrl+Z."),
+                format!("{name} is now the section of the blade. Ctrl+Z takes it back."),
+            ));
+        }
+        let open = self.chosen_section();
         let mut both = false;
         self.edit(Edit::Shape, |s| {
             if let Shape::Wing(wing) = &mut s.objects[index].shape {
@@ -162,10 +183,10 @@ impl Studio {
             editor.reload(&outline);
         }
         self.select(Some(index));
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
         let (tr, en) = match open {
             _ if both => ("kanadın kök ve uç kesiti oldu", "is now the section of the wing at root and tip"),
             Some(Section::Tip) => ("kanadın uç kesiti oldu", "is now the section at the tip"),
+            Some(Section::Break(_)) => ("seçili ara kesit oldu", "is now the section at the chosen break"),
             _ => ("kanadın kök kesiti oldu, uç değişmedi", "is now the section at the root, the tip is as before"),
         };
         self.show_message(Message::new(format!("{name} {tr}. Geri almak için Ctrl+Z."), format!("{name} {en}. Ctrl+Z takes it back.")));

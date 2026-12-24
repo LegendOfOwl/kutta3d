@@ -30,10 +30,19 @@ struct Globals {
   air2: vec4f,        // spacing of its points (world), points per mesh, life (cells of flow), rows of the upright sheet
   air3: vec4f,        // upright sheet: lowest y, z; flat sheet: y, first z
   air4: vec4f,        // opacity of the lines, of the cells
+  // Particles with weight: 0 count, life (cells of flow), clock 0..1, advance (cells of flow);
+  // 1 lives gone by, way to take on the speed of the air (cells), Reynolds number at slip U, fall per cell;
+  // 2 middle of the window they start from, speed of fall over U; 3 its half sizes, count, count on the surface;
+  // 4 hits to efficiency, trust in it, area of a surface sample, speed when undisturbed; 5 point of the followed path, its advance, what the window of the counted is smaller by, kind
+  drops: array<vec4f, 6>,
   ramps: array<vec4f, 45>,  // speed, pressure, signed vorticity, its magnitude, friction; sRGB
   stream_c: array<vec4f, 3>, // streamlines at wind speed (w: gain), slower, faster; these and the next linear
   tint: array<vec4f, 2>,
   mist: array<vec4f, 2>,
+  // x: speed of the wind in the unit of the field, 1 but for rotors near hover; y: turning rotors.
+  wind: vec4f,
+  // Per rotor: centre, radius | axis, angle between two blades | direction of a blade, angle that they turned since the last carry of the smoke.
+  rotor: array<vec4f, 12>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var lin: sampler;
@@ -115,6 +124,27 @@ fn key_light() -> vec3f {
 }
 // The layer of air on a wall is full of smoke.
 fn smoke_source(phi: f32) -> f32 { return 1.0 - smoothstep(0.9, 2.0, phi); }
+// And smoke leaves the tips of turning blades, over the arc that they swept since the last time.
+fn blade_smoke(p: vec3f) -> f32 {
+  var most = 0.0;
+  for (var k = 0; k < i32(g.wind.y); k++) {
+    let hub = g.rotor[3 * k];
+    let axis = g.rotor[3 * k + 1];
+    let blade = g.rotor[3 * k + 2];
+    let d = p - hub.xyz;
+    let s = dot(d, axis.xyz) / g.lo.w;
+    if abs(s) > 1.6 { continue; }
+    let r = length(d - axis.xyz * (s * g.lo.w));
+    let off = (r - 0.97 * hub.w) / g.lo.w;
+    if abs(off) > 1.6 { continue; }
+    // The blades turn right-handed about the axis; the smoke lies behind them.
+    let past = -atan2(dot(d, cross(axis.xyz, blade.xyz)), dot(d, blade.xyz));
+    let behind = past - floor(past / axis.w) * axis.w;
+    if behind > blade.w { continue; }
+    most = max(most, (1.0 - smoothstep(0.6, 1.6, abs(off))) * (1.0 - smoothstep(0.6, 1.6, abs(s))));
+  }
+  return most;
+}
 fn geo_index(c: vec3i) -> u32 {
   let n = vec3i(g.n.xyz);
   let i = clamp(c, vec3i(0), n - 1);
@@ -213,26 +243,40 @@ fn mist(s: f32) -> vec3f { return select(g.mist[0].rgb, g.mist[1].rgb, s < 0.0);
 // Pale where the air moves with the wind, so that what the body does to it stands out:
 // one colour where it slows down, the other where it speeds up.
 fn stream_map(speed: f32) -> vec3f {
-  let s = 1.0 + (speed - 1.0) * g.stream_c[0].a;
+  let s = 1.0 + (speed - g.wind.x) * g.stream_c[0].a;
   let calm = g.stream_c[0].rgb;
   let slow = mix(calm, g.stream_c[1].rgb, smoothstep(0.0, 0.75, 1.0 - s));
   let fast = mix(calm, g.stream_c[2].rgb, smoothstep(0.02, 0.45, s - 1.0));
   return select(fast, slow, s < 1.0);
 }
 
+const HELICITY_FLOOR: f32 = 1.0; // as in view.rs
 // Value of slice `axis` at p: x = value for iso-lines, normalized, y = |t| for
 // the neutral fade.
 fn slice_value(axis: i32, p: vec3f) -> vec2f {
   let f = i32(g.slice_field[axis]);
   if f == 0 {
     let s = length(flow(p).xyz);
-    return vec2f(s * 0.5, abs(s - 1.0) * 1.6);
+    return vec2f(s * 0.5, abs(s - g.wind.x) * 1.6);
   }
   if f == 1 {
     let c = flow_near(p).w / 1.5;
     return vec2f(c, abs(c));
   }
   let w = swirl(p);
+  if f == 5 {
+    // The cosine between velocity and vorticity, let go where either is too small to have a direction.
+    let u = flow(p).xyz;
+    let turn = length(w.xyz);
+    let speed = length(u);
+    let h = dot(u, w.xyz) / max(turn * speed, 1e-6);
+    let v = h * smoothstep(HELICITY_FLOOR, 2.0 * HELICITY_FLOOR, turn) * smoothstep(0.02, 0.08, speed);
+    return vec2f(v, abs(v));
+  }
+  if f == 6 {
+    let v = w.w / (0.25 * g.slice_field.w * g.slice_field.w);
+    return vec2f(v, abs(v));
+  }
   var v = length(w.xyz);
   if f == 3 { v = w.x; }
   if f == 4 { v = w.z; }

@@ -4,6 +4,7 @@ use super::{collapse_button, grouped};
 use crate::{
     analysis::{AIR_DENSITY, same_re},
     app::{Plot, Studio},
+    compare::{self, Compared, Difference},
     engine::LiftTrust,
     i18n::Lang,
     metrics::{FlowState, Steadiness},
@@ -12,6 +13,7 @@ use crate::{
     theme::{self, LOG, SERIES, Unit},
 };
 use eframe::egui::*;
+use k3d_render::TrackPoint;
 use std::f32::consts::PI;
 
 pub fn show(app: &mut Studio, ui: &mut Ui) {
@@ -24,13 +26,22 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
     });
     ui.separator();
     ScrollArea::vertical().id_salt("right panel").auto_shrink([false, false]).show(ui, |ui| {
-        coefficients(app, ui);
-        breakdown(app, ui);
-        settling(app, ui);
-        ui.separator();
-        details(app, ui);
-        ui.separator();
-        plot(app, ui);
+        super::rotor::summary(app, ui);
+        // The simulation measures forces on walls only, and a rotor is none.
+        if app.engine.has_walls() || app.scene().main_rotor().is_none() {
+            if app.scene().main_rotor().is_some() {
+                ui.separator();
+            }
+            coefficients(app, ui);
+            unit_note(app, ui);
+            differences(app, ui);
+            breakdown(app, ui);
+            settling(app, ui);
+            ui.separator();
+            details(app, ui);
+            ui.separator();
+            plot(app, ui);
+        }
         ui.separator();
         reynolds(app, ui);
     });
@@ -75,8 +86,8 @@ fn coefficients(app: &Studio, ui: &mut Ui) {
         )
     } else if engine.laminar {
         l.t(
-            "Laminer yüzey akışıyla kürede Re 100 000'de yaklaşık 0,64 okunur (deney 0,47): tünelin duvarları değeri büyütür. Çevre payı 1 yapılırsa 0,73'e çıkar. Fikir verir, değer olarak kullanmayın.",
-            "With a laminar surface flow a sphere at Re 100 000 reads about 0.64 (experiment 0.47): the walls of the tunnel raise it. With Free space at 1 it rises to 0.73. An indication, not a value.",
+            "Laminer yüzey akışıyla kürede Re 100 000'de yaklaşık 0,63 okunur (deney 0,47): tünelin duvarları değeri büyütür. Çevre payı 1 yapılırsa 0,74'e çıkar. Fikir verir, değer olarak kullanmayın.",
+            "With a laminar surface flow a sphere at Re 100 000 reads about 0.63 (experiment 0.47): the walls of the tunnel raise it. With Free space at 1 it rises to 0.74. An indication, not a value.",
         )
     } else {
         l.t(
@@ -151,9 +162,104 @@ fn coefficients(app: &Studio, ui: &mut Ui) {
         Standing::Stalled => l.t("Kopma açısının üstünde: hızlı hesap geçerli değil.", "Beyond stall: the fast analysis is not valid."),
         Standing::Tilted => l.t("Eğik veya kaymış kanat: hızlı hesap yaklaşık.", "Tilted or shifted wing: the fast analysis is approximate."),
         Standing::Ground => l.t("Hızlı hesap zemin etkisini saymaz.", "The fast analysis leaves out the ground."),
+        Standing::Washed => l.t("Hızlı hesap pervanenin izini saymaz: kanadın izdeki kısmı için simülasyona bakın.", "The fast analysis of the wing leaves out the slipstream: for the part in it look at the simulation."),
         Standing::Absent | Standing::Moving | Standing::Good => return,
     };
     theme::note(ui, why);
+}
+
+/// Near hover there is no wind to divide by.
+fn unit_note(app: &Studio, ui: &mut Ui) {
+    if app.engine.pace.wind() < 0.999 {
+        let (l, v) = (app.lang, app.engine.unit_speed());
+        theme::note(ui, &l.digits(match l {
+            Lang::Turkish => format!("Rüzgâr çok hafif: katsayılar V₀ = {v:.1} m/s ile, yani rotorun ürettiği akımın hızıyla hesaplanır."),
+            Lang::English => format!("There is hardly any wind: the coefficients are taken over V₀ = {v:.1} m/s, the speed of the air that the rotor moves."),
+        }));
+    }
+    if app.scene().is_led_by_rotor() {
+        let (l, e) = (app.lang, &app.engine);
+        let help = l.t("Rotor dışındaki cisimlere etki eden kuvvet, simülasyondan: nitel.", "The force on the bodies other than the rotor, from the simulation: qualitative.");
+        theme::row(ui, l.t("Gövdede dikey kuvvet", "Vertical force on the body"), newtons_text(e.metrics.mean.x * e.coefficient_force())).on_hover_text(help);
+        theme::row(ui, l.t("Gövdede sürükleme", "Drag of the body"), newtons_text(e.metrics.mean.y * e.coefficient_force())).on_hover_text(help);
+    }
+}
+
+/// Both designs, each source in a table of its own: values of different sources say nothing about
+/// each other.
+fn differences(app: &Studio, ui: &mut Ui) {
+    let Some(c) = &app.compare else { return };
+    let l = app.lang;
+    ui.add_space(4.0);
+    let (fast, simulated) = compare::tables(app);
+    type Row<'a> = (&'a str, Compared, fn(f32) -> String);
+    let coefficient: fn(f32) -> String = |v| format!("{v:.2}");
+    if let Some(t) = &fast {
+        let mut rows: Vec<Row> = vec![("CL", t.cl, |v| format!("{v:.3}"))];
+        rows.extend(t.cd.map(|c| ("CD", c, (|v| format!("{v:.4}")) as fn(f32) -> String)));
+        rows.extend(t.ratio.map(|c| ("L/D", c, (|v| format!("{v:.1}")) as fn(f32) -> String)));
+        rows.push(("Cm", t.cm, |v| format!("{v:.3}")));
+        let wings_only = [&app.readout, &c.readout].iter().any(|r| r.standing == Standing::Bodies);
+        let title = if wings_only { l.t("Hızlı hesap, yalnız kanatlar", "Fast analysis, wings only") } else { l.t("Hızlı hesap", "Fast analysis") };
+        compared_rows(ui, l, title, theme::ACCENT, &rows).on_hover_text(l.t(
+            "İkisi de aynı Reynolds sayısında, her birinin kendi ortalama veteriyle. Kanatların sürükleme farkı için buna bakın.",
+            "Both at the same Reynolds number, each on its own mean chord. For the drag difference of wings look here.",
+        ));
+    }
+    if let Some(t) = &simulated {
+        let mut rows: Vec<Row> = vec![("CL", t.cl, coefficient)];
+        rows.extend(t.cd.map(|c| ("CD", c, coefficient)));
+        rows.push(("Cm", t.cm, |v| format!("{v:.3}")));
+        let title = l.t("Simülasyon", "Simulation");
+        compared_rows(ui, l, title, theme::WARNING, &rows).on_hover_text(l.t(
+            "İki akışın ortalamaları. Fark, iki değerin dalgalanmasından küçükse belirsizdir. Kanatların simülasyon sürüklemesi burada yoktur: kanattan çok, burnun hücrelerin neresine geldiğine bağlıdır.",
+            "Averages of both flows. A difference smaller than the fluctuation of the two is unclear. The simulated drag of wings is left out: it depends more on where the nose lies between the cells than on the wing.",
+        ));
+        if t.cd.is_none() && fast.is_none() && compare::same_reference(&app.engine, &c.pair.engine) {
+            theme::note(ui, l.t("Sürükleme farkı bu ikisi için güvenilir değil.", "The drag difference is not reliable for these two."));
+        }
+    }
+    if let Some(text) = compare::caveat(app) {
+        theme::note(ui, text);
+    }
+}
+
+/// A, B and the difference; the source is the title.
+pub fn compared_rows(ui: &mut Ui, l: Lang, title: &str, color: Color32, rows: &[(&str, Compared, fn(f32) -> String)]) -> Response {
+    // Left edges are for the name, right edges for the numbers.
+    const COLUMNS: [f32; 3] = [0.40, 0.64, 1.0];
+    const ROW: f32 = 17.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW * (rows.len() + 1) as f32 + 2.0), Sense::hover());
+    let painter = ui.painter();
+    let small = FontId::proportional(12.0);
+    let place = |i: usize, column: f32| pos2(rect.left() + rect.width() * column, rect.top() + ROW * (i as f32 + 0.5));
+    // The heads of the columns stand over the numbers of the first table only where there is room.
+    let used = painter.text(place(0, 0.0), Align2::LEFT_CENTER, title, small.clone(), color).right();
+    for (column, (head, color)) in COLUMNS.into_iter().zip([("A", theme::TEXT), ("B", theme::DESIGN_B), ("A − B", theme::MUTED)]) {
+        let at = place(0, column);
+        if at.x - 34.0 > used || column < 1.0 && at.x - 10.0 > used {
+            painter.text(at, Align2::RIGHT_CENTER, head, small.clone(), color);
+        }
+    }
+    let number = FontId::monospace(12.0);
+    for (i, (name, c, write)) in rows.iter().enumerate() {
+        let write = |v: f32| match write(v) {
+            _ if !v.is_finite() => "–".to_string(),
+            // No "-0.00".
+            text if text.trim_start_matches(['-', '0', '.']).is_empty() => l.digits(text.trim_start_matches('-')),
+            text => l.digits(text).replace('-', "−"),
+        };
+        painter.text(place(i + 1, 0.0), Align2::LEFT_CENTER, *name, small.clone(), theme::MUTED);
+        painter.text(place(i + 1, COLUMNS[0]), Align2::RIGHT_CENTER, write(c.a), number.clone(), theme::TEXT);
+        painter.text(place(i + 1, COLUMNS[1]), Align2::RIGHT_CENTER, write(c.b), number.clone(), theme::DESIGN_B);
+        let (text, font, color) = match c.difference {
+            Difference::Of(d) => (format!("{}{}", if d > 0.0 { "+" } else { "" }, write(d)), number.clone(), theme::TEXT),
+            Difference::None => (l.t("aynı", "same").into(), small.clone(), theme::MUTED),
+            Difference::Unclear => (l.t("fark belirsiz", "unclear").into(), small.clone(), theme::MUTED),
+        };
+        painter.text(place(i + 1, COLUMNS[2]), Align2::RIGHT_CENTER, text, font, color);
+    }
+    response
 }
 
 /// Shares of the drag that stands large above: (name, coefficient, colour).
@@ -314,6 +420,13 @@ fn details(app: &Studio, ui: &mut Ui) {
             theme::row(ui, l.t("Ön kesit alanı", "Frontal area"), format!("{:.3}", r.area));
         }
     }
+    if let Some(caught) = app.engine.render.caught() {
+        let value = caught.efficiency().map_or("–".into(), |e| l.percent(100.0 * e, 0));
+        theme::row(ui, l.t("Toplama verimi", "Catch efficiency"), value).on_hover_text(l.t(
+            "Modele doğru gelen yağmur ve tozun yüzeye çarpan payı. Yüzde 100: hiç sapmadan uçsalardı çarpacak olanların hepsi. Model hareket ederken sayılmaz.",
+            "Share of the rain and dust flying towards the model that strikes it. 100 per cent: all that would, if nothing turned them aside. Not counted while the model moves.",
+        ));
+    }
     if is_wing {
         flow_state(ui, app.engine.metrics.flow, l);
     }
@@ -346,7 +459,8 @@ fn pressure_center(cl: f32, cm: f32, l: Lang) -> String {
 
 fn plot(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
-    ui.horizontal(|ui| {
+    let followed = app.engine.render.track().is_some() || app.plot == Plot::Way;
+    ui.horizontal_wrapped(|ui| {
         // Four names have to fit beside the scroll bar.
         ui.spacing_mut().item_spacing.x = 4.0;
         for (plot, name) in [
@@ -359,10 +473,20 @@ fn plot(app: &mut Studio, ui: &mut Ui) {
                 app.plot = plot;
             }
         }
+        if followed && theme::toggle(ui, app.plot == Plot::Way, l.t("İzlenen parçacık", "Followed particle")).clicked() {
+            app.plot = Plot::Way;
+        }
     });
     let waiting = l.t("Akışın dengelenmesi bekleniyor", "Waiting for the flow to settle");
     let polar = &app.engine.metrics.polar;
-    let chart = match app.plot {
+    let beside = app.compare.as_ref().map(|c| &c.pair.engine);
+    let points = |e: &crate::engine::Engine, f: fn((&i32, &crate::metrics::PolarPoint)) -> [f32; 2]| e.metrics.polar.iter().map(f).collect::<Vec<_>>();
+    // Below the curves of A, and pale.
+    let pale = |name, points, dots, color: Color32| {
+        let strength = if color == theme::DESIGN_B { 0.75 } else { 0.5 };
+        Series { name, points, dots, color: color.gamma_multiply(strength) }
+    };
+    let mut chart = match app.plot {
         Plot::History => {
             let line = |i: usize| app.engine.metrics.history.iter().map(|p| [p[0], p[i]]).collect();
             Chart {
@@ -375,6 +499,7 @@ fn plot(app: &mut Studio, ui: &mut Ui) {
                 empty: waiting,
                 from_zero: true,
                 clip_spikes: true,
+                ..Default::default()
             }
         }
         Plot::Polar => {
@@ -386,6 +511,7 @@ fn plot(app: &mut Studio, ui: &mut Ui) {
                 empty: waiting,
                 from_zero: true,
                 clip_spikes: false,
+                ..Default::default()
             }
         }
         Plot::DragPolar => {
@@ -397,18 +523,80 @@ fn plot(app: &mut Studio, ui: &mut Ui) {
                 empty: waiting,
                 from_zero: true,
                 clip_spikes: false,
+                ..Default::default()
             }
         }
         Plot::Span => span_chart(app),
+        Plot::Way => way_chart(app),
     };
+    let shared = |b: &crate::engine::Engine| app.plot == Plot::Way || compare::same_reference(&app.engine, b);
+    if let Some(b) = beside.filter(|b| shared(b)) {
+        let own = match app.plot {
+            // Time in passages of the chord of A, so that both curves run in the same wind.
+            Plot::History => {
+                let stretch = b.chord() / app.engine.chord();
+                let line = |i: usize| b.metrics.history.iter().map(|p| [p[0] * stretch, p[i]]).collect::<Vec<_>>();
+                vec![pale("B", line(1), false, SERIES[0]), pale("", line(2), false, SERIES[1])]
+            }
+            Plot::Polar => vec![pale("B", points(b, |(a, p)| [*a as f32, p.cl]), true, theme::DESIGN_B)],
+            Plot::DragPolar => vec![pale("B", points(b, |(_, p)| [p.cd, p.cl]), true, theme::DESIGN_B)],
+            Plot::Span => {
+                let mut s = span_series(b, l);
+                s.truncate(1);
+                s.into_iter().map(|s| pale("B", s.points, false, theme::DESIGN_B)).collect()
+            }
+            Plot::Way => b.render.track().map(|t| pale("B", way(&t.heavy, nose(b), app.engine.chord(), |p| p.speed), false, way_color(0))).into_iter().collect(),
+        };
+        let first = chart.series.len();
+        chart.series.extend(own);
+        // Drawn first, named last.
+        chart.series.rotate_left(first);
+    }
     plots::show(ui, &chart);
     sweep_button(app, ui);
 }
 
-/// Lift along the span next to an ellipse with the same total.
-fn span_chart(app: &Studio) -> Chart<'_> {
+/// Foremost x of the model.
+fn nose(e: &crate::engine::Engine) -> f32 {
+    e.bounds().map_or(0.0, |b| b.0.x)
+}
+
+/// A value along the way of a particle. The last point of one that struck is at rest.
+fn way(points: &[TrackPoint], nose: f32, chord: f32, value: fn(&TrackPoint) -> f32) -> Vec<[f32; 2]> {
+    points.iter().filter(|p| p.end == 0.0).map(|p| [(p.pos.x - nose) / chord, value(p)]).collect()
+}
+
+fn way_color(i: usize) -> Color32 {
+    let [r, g, b] = k3d_render::TRACK_COLORS[i].map(|c| (c * 255.0) as u8);
+    Color32::from_rgb(r, g, b)
+}
+
+/// Speed of the followed particle and of the air that started with it, and the pressure that it met.
+fn way_chart(app: &Studio) -> Chart<'_> {
     let l = app.lang;
-    let engine = &app.engine;
+    let chord = app.engine.chord();
+    let nose = nose(&app.engine);
+    let none = k3d_render::Track::default();
+    let track = app.engine.render.track().unwrap_or(&none);
+    let line = |points: &[TrackPoint], value| way(points, nose, chord, value);
+    let color = way_color;
+    Chart {
+        x_label: l.t("Ön uçtan uzaklık, veter (boy)", "Distance from the nose, chords (lengths)"),
+        x_short: "x",
+        series: vec![
+            Series { name: l.t("Hız/U", "Speed/U"), points: line(&track.heavy, |p| p.speed), dots: false, color: color(0) },
+            Series { name: l.t("Hava", "Air"), points: line(&track.air, |p| p.speed), dots: false, color: color(1) },
+            Series { name: "Cp", points: line(&track.heavy, |p| p.cp), dots: false, color: theme::MUTED },
+        ],
+        empty: l.t("Yağmur ve toz katmanından bir parçacık izleyin", "Follow a particle from the layer Rain and dust"),
+        from_zero: true,
+        clip_spikes: false,
+        ..Default::default()
+    }
+}
+
+/// Lift along the span next to an ellipse with the same total.
+fn span_series(engine: &crate::engine::Engine, l: Lang) -> Vec<Series<'static>> {
     let chord = engine.chord();
     let mut points: Vec<[f32; 2]> = engine.span_load.iter().map(|[z, lift]| [*z, lift / chord]).collect();
     let domain = engine.sim.as_ref().map(|s| *s.domain());
@@ -422,13 +610,19 @@ fn span_chart(app: &Studio) -> Chart<'_> {
         series.push(Series { name: l.t("Elips", "Ellipse"), points: ellipse, dots: false, color: theme::MUTED });
     }
     series.insert(0, Series { name: l.t("Kaldırma", "Lift"), points, dots: false, color: SERIES[0] });
+    series
+}
+
+fn span_chart(app: &Studio) -> Chart<'_> {
+    let l = app.lang;
     Chart {
         x_label: l.t("Birim açıklıkta kaldırma, z boyunca, simülasyon", "Lift per unit span along z, simulation"),
         x_short: "z",
-        series,
+        series: span_series(&app.engine, l),
         empty: l.t("Ölçüm bekleniyor", "Waiting for data"),
         from_zero: true,
         clip_spikes: false,
+        ..Default::default()
     }
 }
 
@@ -474,6 +668,11 @@ fn reynolds(app: &mut Studio, ui: &mut Ui) {
         "Akış simülasyonunun Reynolds sayısı. Simülasyondan gelen her değer bu sayıdadır.",
         "Reynolds number of the flow simulation. Every value of the simulation is at this number.",
     ));
+    let led = app.scene().is_led_by_rotor();
+    if led {
+        // The blades have their own numbers in the analysis, and in hover there is no other.
+        return real_size(app, ui);
+    }
     let name = if is_wing(app) { l.t("Gerçek uçağın Re sayısı", "Re of the real aircraft") } else { l.t("Gerçek boyutta Re", "Re at full size") };
     theme::row(ui, name, grouped(real)).on_hover_text(l.t(
         "Gerçek veter ve hızdan. Hızlı hesabın her değeri bu sayıdadır.",
@@ -511,7 +710,13 @@ fn is_wing(app: &Studio) -> bool {
 pub fn real_size(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
     let wing = is_wing(app);
+    let led = app.scene().is_led_by_rotor();
     let s = &mut app.analysis.settings;
+    if led {
+        // The size is that of the rotor, which has fields of its own.
+        theme::slider(ui, l.t("Uçuş hızı", "Flight speed"), &mut s.speed, 0.0..=150.0, Unit { suffix: " m/s", decimals: 1, logarithmic: false });
+        return drop(theme::note(ui, l.t("0: pervane yerinde duruyor, helikopter askıda.", "0: the propeller stands, the helicopter hovers.")));
+    }
     let name = if wing { l.t("Ort. veter", "Mean chord") } else { l.t("Uzunluk", "Length") };
     theme::slider(ui, name, &mut s.chord_m, 0.05..=10.0, Unit { suffix: " m", ..LOG });
     theme::slider(ui, l.t("Hız", "Speed"), &mut s.speed, 2.0..=150.0, Unit { suffix: " m/s", decimals: 1, logarithmic: true });
@@ -521,7 +726,7 @@ pub fn real_size(app: &mut Studio, ui: &mut Ui) {
     }
 }
 
-fn newtons_text(newtons: f32) -> String {
+pub fn newtons_text(newtons: f32) -> String {
     match newtons.abs() {
         n if n >= 1e4 => format!("{:.1} kN", newtons / 1000.0),
         n if n >= 10.0 => format!("{newtons:.0} N"),

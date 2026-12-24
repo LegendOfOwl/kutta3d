@@ -1,15 +1,16 @@
 //! What to draw: smoke, streamlines, vortices, slices, surface colours.
 
 use crate::{
-    app::Studio,
+    app::{Plot, Studio},
     i18n::Lang,
     theme::{self, LOG, PLAIN},
-    viewport::field_name,
+    viewport::{field_help, field_name},
 };
 use eframe::egui::*;
-use k3d_render::{BodyColor, DyeColor, Field, Palette, Sheets, Slice, SmokeTint, ViewSettings, VortexMode};
+use k3d_render::{BodyColor, DropKind, DyeColor, Field, Palette, Sheets, Slice, SmokeTint, ViewSettings, VortexMode};
 
-const FIELDS: [Field; 5] = [Field::Speed, Field::Cp, Field::Vorticity, Field::StreamVorticity, Field::SpanVorticity];
+const FIELDS: [Field; 7] =
+    [Field::Speed, Field::Cp, Field::Vorticity, Field::StreamVorticity, Field::SpanVorticity, Field::Helicity, Field::Q];
 
 pub fn show(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
@@ -22,6 +23,8 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
     smoke(view, ui, l);
     streamlines(view, ui, l);
     air_grid(view, ui, l, tunnel);
+    drops(app, ui);
+    let view = &mut app.engine.view;
     rake(view, ui, l, tunnel);
     ui.separator();
     slices(view, ui, l, tunnel);
@@ -29,6 +32,9 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
     surface(view, ui, l);
     if app.engine.shear_too_large() {
         theme::note(ui, l.t("Yüzey sürtünmesi için ekran kartı belleği yetmiyor. Daha az hücre seçin.", "Not enough graphics memory for the skin friction. Choose fewer cells."));
+    }
+    if app.engine.catch_too_large() {
+        theme::note(ui, l.t("Birikme için ekran kartı belleği yetmiyor. Daha az hücre seçin.", "Not enough graphics memory for the catch. Choose fewer cells."));
     }
     let view = &mut app.engine.view;
     ui.separator();
@@ -58,10 +64,15 @@ fn palette(view: &mut ViewSettings, ui: &mut Ui, l: Lang) {
 fn layer(ui: &mut Ui, id: &str, name: &str, on: &mut bool, settings: impl FnOnce(&mut Ui)) {
     // The smoke is what one adjusts most.
     let open = id == "vortices";
+    // The kind of rain or dust is the first thing one wants to choose, however it was switched on.
+    let opens = id == "drops";
     let id = ui.make_persistent_id(id);
-    collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open)
-        .show_header(ui, |ui| ui.checkbox(on, name))
-        .body(|ui| settings(ui));
+    let mut state = collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
+    let was_on = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(id.with("on"), false), *on));
+    if opens && *on && !was_on {
+        state.set_open(true);
+    }
+    state.show_header(ui, |ui| theme::checkbox(ui, on, name)).body(|ui| settings(ui));
 }
 
 fn dye(view: &mut ViewSettings, ui: &mut Ui, l: Lang) {
@@ -154,6 +165,80 @@ fn air_grid(view: &mut ViewSettings, ui: &mut Ui, l: Lang, tunnel: Option<(glam:
     ui.scope(switch).response.on_hover_text(help);
 }
 
+/// Particles with weight. How they move follows from the real size and speed in the measurement panel.
+fn drops(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    let mut d = app.engine.view.drops.clone();
+    let help = l.t(
+        "Havaya tam uymayan parçacıklar. Hava onları sürükler, yerçekimi aşağı çeker; onlar havayı etkilemez. Modele çarpan orada kalır ve sayılır. Gerçek boyut ve hız, Ölçümler panelindeki değerlerdir.",
+        "Particles that do not follow the air exactly. The air drags them and gravity pulls them down; they do not act on the air. What strikes the model ends there and is counted. The real size and speed are those of the measurement panel.",
+    );
+    let (stokes, motion) = (app.engine.stokes_number(), app.engine.drop_motion());
+    let following = app.engine.render.track().is_some();
+    let mut follow = false;
+    let shown = d.on;
+    let switch = |ui: &mut Ui| {
+        layer(ui, "drops", l.t("Yağmur ve toz", "Rain and dust"), &mut d.on, |ui| {
+            let before = d.kind;
+            choices(
+                ui,
+                &mut d.kind,
+                &[
+                    (DropKind::Rain, l.t("Yağmur", "Rain")),
+                    (DropKind::Cloud, l.t("Bulut", "Cloud")),
+                    (DropKind::Sand, l.t("Kum", "Sand")),
+                    (DropKind::Snow, l.t("Kar", "Snow")),
+                ],
+            );
+            if d.kind != before {
+                d.size = 1.0;
+            }
+            let (unit, scale) = if d.kind == DropKind::Cloud { (" µm", 1e6) } else { (" mm", 1e3) };
+            let typical = d.kind.diameter() * scale;
+            let mut size = d.size * typical;
+            let units = theme::Unit { suffix: unit, decimals: if typical < 10.0 { 2 } else { 0 }, logarithmic: true };
+            if theme::slider(ui, l.t("Çap", "Diameter"), &mut size, 0.25 * typical..=4.0 * typical, units) {
+                d.size = size / typical;
+            }
+            let digits = if stokes < 0.095 { 3 } else if stokes < 9.5 { 2 } else { 0 };
+            let meaning = match stokes {
+                s if s < 0.02 => l.t("Küçük: hava ile birlikte döner, modele pek değmez.", "Small: it turns with the air and hardly touches the model."),
+                s if s < 2.0 => l.t("Orta: keskin dönüşlerde havadan kopar, öne bakan kenarlara çarpar.", "Medium: it leaves the air in sharp turns and strikes the edges that face the wind."),
+                _ => l.t("Büyük: havaya uymaz, neredeyse düz uçar.", "Large: it ignores the air and flies almost straight."),
+            };
+            let text = format!("{} {}. {meaning}", l.t("Stokes sayısı", "Stokes number"), l.digits(format!("{stokes:.digits$}")));
+            let detail = format!(
+                "{}\n{} {:.0}\n{} {:.2} m/s",
+                l.t(
+                    "Parçacığın havanın hızını alması için gereken yolun modelin veterine (boyuna) oranı. Gerçek boyut ve hızdan hesaplanır.",
+                    "The way a particle needs to take on the speed of the air, over the chord (length) of the model. From the real size and speed.",
+                ),
+                l.t("Parçacığın Reynolds sayısı:", "Reynolds number of the particle:"),
+                motion.re,
+                l.t("Durgun havada düşüş hızı:", "Falls in still air at"),
+                motion.fall * app.engine.real[1],
+            );
+            theme::note(ui, &text).on_hover_text(l.digits(detail));
+            let name = if app.aiming { l.t("Vazgeç", "Cancel") } else { l.t("Bir parçacığı izle", "Follow a particle") };
+            ui.horizontal(|ui| {
+                follow = shown && theme::button(ui, name).on_hover_text(l.t(
+                    "Sonra resimde bir yere tıklayın. Parçacığın ve onunla bırakılan ağırlıksız havanın yolu çizilir, hız ve basınç grafiği Ölçümler panelinde çıkar.",
+                    "Then click somewhere in the picture. The way of the particle and that of weightless air released with it are drawn; speed and pressure along the way appear in the measurement panel.",
+                )).clicked();
+                if following && !app.aiming && theme::button(ui, l.t("Yolu sil", "Clear path")).clicked() {
+                    app.unfollow_drop();
+                    if app.plot == Plot::Way {
+                        app.plot = Plot::History;
+                    }
+                }
+            });
+        });
+    };
+    ui.scope(switch).response.on_hover_text(help);
+    app.engine.view.drops = d;
+    app.aiming ^= follow;
+}
+
 fn vortices(view: &mut ViewSettings, ui: &mut Ui, l: Lang) {
     let v = &mut view.vortices;
     layer(ui, "vortices", l.t("Duman ve girdaplar", "Smoke and vortices"), &mut v.on, |ui| {
@@ -229,11 +314,18 @@ fn slice_controls(slice: &mut Slice, ui: &mut Ui, l: Lang, name: &str, range: st
     }
     ui.indent("slice", |ui| {
         let combo = ComboBox::from_id_salt("field").width(ui.available_width());
-        combo.selected_text(field_name(l, slice.field)).show_ui(ui, |ui| {
+        let combo = combo.selected_text(field_name(l, slice.field)).show_ui(ui, |ui| {
             for field in FIELDS {
-                ui.selectable_value(&mut slice.field, field, field_name(l, field));
+                let item = ui.selectable_value(&mut slice.field, field, field_name(l, field));
+                if let Some(help) = field_help(l, field) {
+                    item.on_hover_text(help);
+                }
             }
         });
+        let combo = combo.response;
+        if let Some(help) = field_help(l, slice.field) {
+            combo.on_hover_text(help);
+        }
         theme::slider(ui, l.t("Konum", "Position"), &mut slice.pos, range, PLAIN);
         theme::slider(ui, l.t("Opaklık", "Opacity"), &mut slice.opacity, 0.0..=1.0, PLAIN);
     });
@@ -241,6 +333,7 @@ fn slice_controls(slice: &mut Slice, ui: &mut Ui, l: Lang, name: &str, range: st
 
 fn surface(view: &mut ViewSettings, ui: &mut Ui, l: Lang) {
     theme::caption(ui, l.t("Model yüzeyi", "Model surface"));
+    let before = view.body.color;
     choices(
         ui,
         &mut view.body.color,
@@ -249,13 +342,26 @@ fn surface(view: &mut ViewSettings, ui: &mut Ui, l: Lang) {
             (BodyColor::Cp, l.t("Basınç", "Pressure")),
             (BodyColor::Speed, l.t("Hız", "Speed")),
             (BodyColor::Friction, l.t("Sürtünme", "Friction")),
+            (BodyColor::Catch, l.t("Birikme", "Catch")),
         ],
     );
+    if view.body.color == BodyColor::Catch {
+        // It is the picture of that layer.
+        view.drops.on |= before != BodyColor::Catch;
+        theme::note(ui, if view.drops.on {
+            l.t("Yüzeyin tuttuğu yağmur ve toz: 1, önü boş bir levhaya gelen kadar. Model dururken sayılır.", "Rain and dust that the surface catches: 1 is as much as meets an open plate. Counted while the model rests.")
+        } else {
+            l.t("Birikme için Yağmur ve toz katmanını açın.", "Switch on Rain and dust to see the catch.")
+        });
+    }
     ui.checkbox(&mut view.body.friction_lines, l.t("Sürtünme çizgileri", "Friction lines")).on_hover_text(l.t(
         "Yüzeydeki sürtünmenin yönü, tünelde yağ boyasının gösterdiği gibi. Çizgiler ince uçtan kalın uca doğru gider, akışın ayrıldığı yerde toplanır. Mavi: rüzgâra ters akış.",
         "Direction of the friction on the surface, as oil shows it in a tunnel. The lines run from the thin to the thick end and gather where the flow leaves. Blue: flow against the wind.",
     ));
-    ui.checkbox(&mut view.arrows.show, l.t("Kaldırma ve sürükleme okları", "Lift and drag arrows"));
+    ui.checkbox(&mut view.arrows.show, l.t("Kuvvet okları", "Force arrows")).on_hover_text(l.t(
+        "Cisimlerde simülasyonun kaldırma ve sürüklemesi. Rotorda hızlı hesabın itkisi ve pal boyunca yük; kırmızı yerde akış kopmuştur.",
+        "Lift and drag of the bodies from the simulation. For a rotor the thrust and the load along the blades from the fast analysis; red where the flow has separated.",
+    ));
 }
 
 fn surroundings(view: &mut ViewSettings, ui: &mut Ui, l: Lang) {

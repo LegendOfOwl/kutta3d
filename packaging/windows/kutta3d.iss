@@ -1,8 +1,8 @@
 ; Installer for Windows, built with Inno Setup 6:
-;   iscc /DAppVersion=0.2.0 /DExe=..\..\dist\kutta3d.exe packaging\windows\kutta3d.iss
+;   iscc /DAppVersion=0.4.0 /DExe=..\..\dist\kutta3d.exe packaging\windows\kutta3d.iss
 ; Installs for the current user, so no administrator rights are needed.
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.4.0"
 #endif
 #ifndef Exe
   #define Exe "..\..\dist\kutta3d.exe"

@@ -41,6 +41,7 @@ pub fn top(app: &mut Studio, ui: &mut Ui) {
             if theme::toggle(ui, app.panels.analysis, l.t("Analiz", "Analysis")).on_hover_text("A").clicked() {
                 app.panels.analysis ^= true;
             }
+            compare_button(app, ui);
             let open = app.panels.timeline && app.section_editor.is_none();
             if theme::toggle(ui, open, l.t("Zaman çizelgesi", "Timeline")).clicked() {
                 app.panels.timeline = !open;
@@ -54,6 +55,27 @@ pub fn top(app: &mut Studio, ui: &mut Ui) {
             }
         });
     });
+}
+
+/// Greyed out with the reason where the card cannot do it. Pressed again it ends the comparison.
+fn compare_button(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    let on = app.history.beside.is_some();
+    let trouble = if on { None } else { app.comparable().err() };
+    let name = l.t("Karşılaştır", "Compare");
+    let button = ui.add_enabled(on || trouble.is_none(), Button::selectable(on, name));
+    theme::mark(ui, name, button.rect);
+    let help = l.t(
+        "Tasarımın şimdiki hâlini B olarak dondurur ve yanında gösterir; siz A'yı düzenlemeye devam edersiniz. Açı, rüzgâr, kamera ve katmanlar ikisinde de aynıdır. (C)",
+        "Freezes the present design as B and shows it beside; you go on editing A. Angle, wind, camera and layers are the same for both. (C)",
+    );
+    let button = match trouble {
+        Some(why) => button.on_disabled_hover_text(why.message().text(l)),
+        None => button.on_hover_text(help),
+    };
+    if button.clicked() {
+        app.toggle_comparison();
+    }
 }
 
 fn logo(ui: &mut Ui) {
@@ -92,6 +114,9 @@ fn file_menu(app: &mut Studio, ui: &mut Ui) {
     if entry(ui, true, l.t("Aç veya içe aktar…", "Open or import…"), "Ctrl+O") {
         app.open_dialog(crate::import::How::Open);
     }
+    if entry(ui, app.compare.is_some() || app.comparable().is_ok(), l.t("B olarak aç…", "Open as B…"), "") {
+        app.open_dialog(crate::import::How::Beside);
+    }
     if entry(ui, true, l.t("Kaydet", "Save"), "Ctrl+S") {
         app.save(false);
     }
@@ -108,6 +133,10 @@ fn file_menu(app: &mut Studio, ui: &mut Ui) {
     if entry(ui, true, l.t("Kuvvet geçmişini CSV olarak aktar…", "Export force history as CSV…"), "") {
         let csv = files::history_csv(&app.engine.metrics);
         app.export_csv("forces.csv", csv);
+    }
+    let wing = matches!(app.selected_object().map(|o| &o.shape), Some(k3d_geom::scene::Shape::Wing(_)));
+    if entry(ui, wing, l.t("Seçili kanadı XFLR5 veya CSV olarak aktar…", "Export selected wing for XFLR5 or as CSV…"), "") {
+        app.export_wing();
     }
     if entry(ui, true, l.t("Ekran görüntüsü…", "Screenshot…"), "") {
         app.screenshot_dialog();

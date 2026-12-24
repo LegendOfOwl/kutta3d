@@ -26,6 +26,10 @@ pub struct Station {
     /// Zero-lift angle in degrees, only used without a camber table.
     #[serde(default)]
     pub alpha0: f64,
+    /// The wing changes its course here: a strip of the lattice has to end. Stations that only describe
+    /// a curved outline leave this off.
+    #[serde(default)]
+    pub kink: bool,
     /// t/c, for drawing; the thin-surface methods do not use it.
     #[serde(default)]
     pub thickness: f64,

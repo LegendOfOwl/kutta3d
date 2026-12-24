@@ -9,6 +9,7 @@ const RIGHT: f32 = 14.0;
 const TOP: f32 = 22.0;
 const BOTTOM: f32 = 34.0;
 
+#[derive(Default)]
 pub struct Series<'a> {
     /// Empty: only a line for comparison, without a place in the key and the readout.
     pub name: &'a str,
@@ -18,6 +19,7 @@ pub struct Series<'a> {
     pub color: Color32,
 }
 
+#[derive(Default)]
 pub struct Chart<'a> {
     pub x_label: &'a str,
     /// Name of x in the hover readout.
@@ -29,6 +31,12 @@ pub struct Chart<'a> {
     pub from_zero: bool,
     /// Let rare spikes run out of the plot instead of flattening everything else.
     pub clip_spikes: bool,
+    /// A line at this x, for the present state.
+    pub cursor: Option<f32>,
+    /// The first series are sums that grow from one to the next: colour what lies between them.
+    pub stacked: usize,
+    /// In points; 0: the usual one.
+    pub height: f32,
 }
 
 /// A value range with round tick marks.
@@ -86,7 +94,8 @@ fn round_step(raw: f32) -> f32 {
 }
 
 pub fn show(ui: &mut Ui, chart: &Chart) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+    let height = if chart.height > 0.0 { chart.height } else { HEIGHT };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     theme::mark(ui, "plot", rect);
     let plot = Rect::from_min_max(rect.min + vec2(LEFT, TOP), rect.max - vec2(RIGHT, BOTTOM));
     let points = || {
@@ -110,6 +119,10 @@ pub fn show(ui: &mut Ui, chart: &Chart) {
     };
     draw_axes(ui, rect, plot, x, y, chart.x_label, &write);
     let inside = ui.painter().with_clip_rect(plot.expand(4.0).intersect(ui.clip_rect()));
+    fill_between(&inside, &chart.series[..chart.stacked.min(chart.series.len())], &place);
+    if let Some(at) = chart.cursor.filter(|v| (x.low..=x.high).contains(v)) {
+        inside.vline(place([at, y.low]).x, plot.y_range(), Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.8)));
+    }
     for series in &chart.series {
         draw_series(&inside, series, &place);
     }
@@ -136,6 +149,25 @@ fn draw_axes(ui: &Ui, rect: Rect, plot: Rect, x: Scale, y: Scale, x_label: &str,
     }
     let place = pos2(plot.center().x, rect.bottom());
     painter.text(place, Align2::CENTER_BOTTOM, x_label, FontId::proportional(12.0), theme::MUTED);
+}
+
+/// The parts of a sum over each other, from zero up. All have the same places on x.
+fn fill_between(painter: &Painter, sums: &[Series], place: &impl Fn([f32; 2]) -> Pos2) {
+    for (i, upper) in sums.iter().enumerate() {
+        let mut mesh = Mesh::default();
+        let color = upper.color.gamma_multiply(0.42);
+        for (k, p) in upper.points.iter().enumerate() {
+            let below = i.checked_sub(1).and_then(|i| sums[i].points.get(k)).map_or(0.0, |p| p[1]);
+            mesh.colored_vertex(place([p[0], below]), color);
+            mesh.colored_vertex(place(*p), color);
+            if k > 0 {
+                let n = 2 * k as u32;
+                mesh.add_triangle(n - 2, n - 1, n);
+                mesh.add_triangle(n - 1, n, n + 1);
+            }
+        }
+        painter.add(Shape::mesh(mesh));
+    }
 }
 
 fn draw_series(painter: &Painter, series: &Series, place: &impl Fn([f32; 2]) -> Pos2) {

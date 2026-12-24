@@ -1,12 +1,13 @@
 //! Ready-made scenes.
 
 use crate::profile::{self, Node, Profile};
+use crate::rotor::{RotorKind, RotorParams};
 use crate::scene::{Key, Object, Pose, Scene, Shape};
-use crate::wing::{Control, WingParams};
+use crate::wing::{Break, Control, WingParams};
 use glam::{Vec3, vec3};
 
-pub const NAMES: [&str; 10] =
-    ["wing", "delta", "winglet", "airliner", "car", "sphere", "cylinder", "propeller", "neko", "flap_demo"];
+pub const NAMES: [&str; 13] =
+    ["wing", "delta", "winglet", "airliner", "sailplane", "propeller", "propeller_wing", "helicopter", "car", "sphere", "cylinder", "neko", "flap_demo"];
 
 pub fn get(name: &str) -> Option<Scene> {
     let (objects, loop_len, ground) = match name {
@@ -31,19 +32,13 @@ pub fn get(name: &str) -> Option<Scene> {
             false,
         ),
         "airliner" => (airliner(), 0.0, false),
+        "sailplane" => (sailplane(), 0.0, false),
         "car" => (car(), 0.0, true),
         "sphere" => (vec![Object::new("sphere", Shape::Ellipsoid { size: Vec3::ONE })], 0.0, false),
         "cylinder" => (vec![Object::new("cylinder", Shape::Cylinder { d: 0.5, len: 3.0 })], 0.0, false),
-        "propeller" => {
-            let mut o = Object::new(
-                "propeller",
-                Shape::Propeller { diameter: 2.0, blades: 3, chord: 0.22, pitch_deg: 22.0, hub: 0.32 },
-            );
-            // The solver allows a tip speed of about 1.35 times the wind. At that pace no blade
-            // angle gives thrust (measured from 22 to 60 degrees): the wind turns the rotor.
-            o.spin = 0.5;
-            (vec![o], 2.0, false)
-        }
+        "propeller" => (vec![propeller(2.0)], 0.0, false),
+        "propeller_wing" => (propeller_wing(), 0.0, false),
+        "helicopter" => (helicopter(), 0.0, false),
         "neko" => (vec![neko()], 0.0, false),
         "flap_demo" => (vec![flap_demo()], 6.0, false),
         _ => return None,
@@ -79,26 +74,31 @@ fn delta() -> Object {
     )
 }
 
+/// A white fuselage or nacelle.
+fn body(name: &str, length: f32, diameter: f32, nose: f32, tail: f32, pos: Vec3) -> Object {
+    let mut o = Object::new(name, Shape::Fuselage { length, diameter, nose, tail });
+    o.base = Pose::at(pos);
+    o.color = [0.86, 0.88, 0.92];
+    o
+}
+
+/// The planform of a short-haul jet: a straight leading edge, and up to the kink at the engines a trailing edge
+/// without sweep, where the landing gear folds in.
 fn airliner() -> Vec<Object> {
-    let white = [0.86, 0.88, 0.92];
-    let body = |name: &str, length, diameter, nose, tail, pos| {
-        let mut o = Object::new(name, Shape::Fuselage { length, diameter, nose, tail });
-        o.base = Pose::at(pos);
-        o.color = white;
-        o
-    };
     let main = wing(
         "wing",
         WingParams {
+            root: naca("2414"),
             tip: Some(naca("2410")),
             span: 5.4,
-            chord: 1.0,
-            taper: 0.3,
-            sweep_deg: 27.0,
-            twist_deg: -3.0,
-            dihedral_deg: 6.0,
+            chord: 1.1,
+            taper: 0.22,
+            sweep_deg: 22.2,
+            twist_deg: -3.5,
+            dihedral_deg: 5.0,
             winglet: 0.22,
-            controls: vec![Control::new("flap", 0.72, 0.12, 0.55, false), Control::new("aileron", 0.75, 0.62, 0.93, true)],
+            controls: vec![Control::new("flap", 0.72, 0.12, 0.7, false), Control::new("aileron", 0.75, 0.75, 0.95, true)],
+            breaks: vec![Break { at: 0.36, chord: 0.56, sweep_deg: 25.5, dihedral_deg: 5.0, twist_deg: -1.0, section: Some(naca("2411")) }],
             ..Default::default()
         },
         vec3(0.0, -0.13, 0.0),
@@ -135,9 +135,112 @@ fn airliner() -> Vec<Object> {
     fin.base.rot.x = -90.0;
     let mut out = vec![body("fuselage", 5.6, 0.54, 0.16, 0.34, vec3(0.3, 0.0, 0.0)), main, tailplane, fin];
     for (name, z) in [("engine R", 0.92), ("engine L", -0.92)] {
-        out.push(body(name, 0.66, 0.27, 0.22, 0.5, vec3(0.3, -0.2, z)));
+        out.push(body(name, 0.66, 0.27, 0.22, 0.5, vec3(0.22, -0.2, z)));
     }
     out
+}
+
+/// A glider of 15 m, 1.25 m to the unit: three panels that come close to an ellipse, small winglets and a T-tail.
+fn sailplane() -> Vec<Object> {
+    let main = wing(
+        "wing",
+        WingParams {
+            root: naca("4415"),
+            tip: Some(naca("4412")),
+            span: 12.0,
+            chord: 0.68,
+            taper: 0.36,
+            sweep_deg: 0.0,
+            twist_deg: -2.0,
+            dihedral_deg: 2.5,
+            winglet: 0.26,
+            controls: vec![Control::new("flap", 0.8, 0.06, 0.5, false), Control::new("aileron", 0.78, 0.52, 0.95, true)],
+            breaks: vec![
+                Break { at: 0.5, chord: 0.86, sweep_deg: 1.0, dihedral_deg: 3.5, twist_deg: 0.0, section: None },
+                Break { at: 0.82, chord: 0.62, sweep_deg: 4.0, dihedral_deg: 6.0, twist_deg: -1.0, section: None },
+            ],
+            ..Default::default()
+        },
+        vec3(0.0, 0.12, 0.0),
+    );
+    let mut fin = wing(
+        "fin",
+        WingParams {
+            root: naca("0012"),
+            span: 0.95,
+            chord: 0.78,
+            taper: 0.62,
+            sweep_deg: 10.0,
+            controls: vec![Control::new("rudder", 0.65, 0.05, 0.92, false)],
+            both_sides: false,
+            ..Default::default()
+        },
+        vec3(3.35, 0.02, 0.0),
+    );
+    fin.base.rot.x = -90.0;
+    let tailplane = wing(
+        "tailplane",
+        WingParams {
+            root: naca("0010"),
+            span: 1.95,
+            chord: 0.4,
+            taper: 0.55,
+            sweep_deg: 4.0,
+            twist_deg: 0.0,
+            controls: vec![Control::new("elevator", 0.72, 0.03, 0.95, false)],
+            ..Default::default()
+        },
+        vec3(3.5, 0.95, 0.0),
+    );
+    let boom = body("tail boom", 3.6, 0.2, 0.3, 0.3, vec3(2.0, 0.02, 0.0));
+    vec![main, body("fuselage", 3.3, 0.52, 0.4, 0.55, vec3(-0.25, -0.02, 0.0)), boom, tailplane, fin]
+}
+
+/// A 10 x 6 inch propeller of a model airplane, whatever its size in the scene.
+fn propeller(diameter: f32) -> Object {
+    let p = RotorParams { diameter, chord: 0.06 * diameter, pitch: 0.6 * diameter, taper: 0.5, rpm: 6000.0, ..Default::default() };
+    let mut o = Object::new("propeller", Shape::Rotor(p));
+    o.color = [0.30, 0.33, 0.38];
+    o
+}
+
+/// The propeller of a model airplane in front of a plain wing: its middle lies in the slipstream.
+fn propeller_wing() -> Vec<Object> {
+    let main = wing("wing", WingParams { span: 4.2, taper: 1.0, sweep_deg: 0.0, controls: vec![], ..Default::default() }, Vec3::ZERO);
+    let mut rotor = propeller(1.6);
+    rotor.base = Pose::at(vec3(-0.85, 0.0, 0.0));
+    let mut nacelle = Object::new("nacelle", Shape::Fuselage { length: 1.1, diameter: 0.2, nose: 0.2, tail: 0.5 });
+    nacelle.base = Pose::at(vec3(-0.22, 0.0, 0.0));
+    vec![main, rotor, nacelle]
+}
+
+/// A light two-seat helicopter: main rotor of 7.7 m, 620 kg. The tail rotor is only drawn, its power is a share of the main rotor's.
+fn helicopter() -> Vec<Object> {
+    let white = [0.86, 0.88, 0.92];
+    let main = RotorParams {
+        kind: RotorKind::Helicopter,
+        diameter: 7.7,
+        blades: 2,
+        chord: 0.18,
+        twist_deg: -8.0,
+        rpm: 530.0,
+        taper: 1.0,
+        section: naca("0015"),
+        mass: 620.0,
+        ..Default::default()
+    };
+    let mut rotor = Object::new("rotor", Shape::Rotor(main));
+    rotor.color = [0.30, 0.33, 0.38];
+    let mut mast = Object::new("mast", Shape::Box { size: vec3(0.45, 0.75, 0.16) });
+    mast.base = Pose::at(vec3(0.1, -0.65, 0.0));
+    mast.color = white;
+    let mut fin = Object::new("fin", Shape::Prism { profile: naca("0012"), chord: 0.45, width: 1.1, round: 0.0 });
+    fin.base = Pose { pos: vec3(4.5, -1.0, 0.0), rot: vec3(-90.0, 0.0, 0.0), scale: 1.0 };
+    fin.color = white;
+    let mut tail = Object::new("tail rotor", Shape::Cylinder { d: 1.06, len: 0.04 });
+    tail.base = Pose::at(vec3(4.6, -1.15, -0.2));
+    tail.color = [0.45, 0.48, 0.53];
+    vec![rotor, body("cabin", 2.6, 1.25, 0.45, 0.5, vec3(-0.35, -1.6, 0.0)), body("tail boom", 4.4, 0.26, 0.1, 0.1, vec3(2.6, -1.35, 0.0)), mast, fin, tail]
 }
 
 fn car() -> Vec<Object> {

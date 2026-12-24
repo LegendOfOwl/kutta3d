@@ -5,6 +5,7 @@
 use crate::finite_or;
 use crate::mesh::{self, Material, TriMesh};
 use crate::profile::Profile;
+use crate::rotor::{RotorKind, RotorParams};
 use crate::sdf;
 use crate::types::{Domain, MAX_PARTS, Part, Sdf};
 use crate::wing::{self, WingParams};
@@ -136,8 +137,9 @@ pub enum Shape {
     Box { size: Vec3 },
     /// Along x, centred; `nose` and `tail` are fractions of the length. The tail sweeps up.
     Fuselage { length: f32, diameter: f32, nose: f32, tail: f32 },
-    /// Axis along x; `pitch_deg` is the blade angle at 75 % radius.
-    Propeller { diameter: f32, blades: u32, chord: f32, pitch_deg: f32, hub: f32 },
+    /// A propeller or a helicopter rotor. Its blades are only drawn; on the air it acts as a disc.
+    #[serde(alias = "Propeller")]
+    Rotor(RotorParams),
     /// An imported mesh, centred, its longest extent scaled to `size`.
     Model { path: String, mesh: Arc<EmbeddedMesh>, size: f32, up_z: bool, shell: bool },
 }
@@ -336,6 +338,11 @@ pub struct Piece {
 }
 
 impl Shape {
+    /// Whether it is a wall for the flow.
+    pub fn is_solid(&self) -> bool {
+        !matches!(self, Shape::Rotor(_))
+    }
+
     /// Load a model file into a self-contained shape.
     pub fn import_model(path: &Path) -> Result<Shape, String> {
         Ok(Self::load_model(path)?.0)
@@ -373,9 +380,7 @@ impl Shape {
             Shape::Fuselage { length, diameter, nose, tail } => {
                 one("fuselage", fuselage(pos(*length), pos(*diameter), *nose, *tail))
             }
-            Shape::Propeller { diameter, blades, chord, pitch_deg, hub } => {
-                one("propeller", propeller(pos(*diameter), (*blades).clamp(1, 12), pos(*chord), *pitch_deg, pos(*hub)))
-            }
+            Shape::Rotor(p) => one("rotor", p.mesh()),
             Shape::Model { mesh, size, up_z, .. } => {
                 let mut m = mesh.to_mesh();
                 if m.tri.is_empty() {
@@ -426,41 +431,6 @@ fn fuselage(length: f32, diameter: f32, nose: f32, tail: f32) -> TriMesh {
     m
 }
 
-fn propeller(diameter: f32, blades: u32, chord: f32, pitch_deg: f32, hub: f32) -> TriMesh {
-    let tip = diameter * 0.5;
-    let hub = hub.min(diameter * 0.4);
-    let root = hub * 0.35;
-    let section = crate::profile::naca("4412", 24).unwrap();
-    let advance = 0.75 * tip * finite_or(pitch_deg, 0.0).clamp(0.0, 80.0).to_radians().tan();
-    let stations = 20;
-    let rings: Vec<Vec<Vec3>> = (0..=stations)
-        .map(|k| {
-            let f = k as f32 / stations as f32;
-            let r = root + (tip - root) * f;
-            // Constant geometric pitch: the blade flattens toward the tip.
-            let beta = (advance / r).atan();
-            let c = chord * (0.55 + 0.45 * (std::f32::consts::PI * (0.15 + 0.7 * f)).sin()) * (1.0 - f.powi(6) * 0.75);
-            let thick = 1.5 - f * 0.7;
-            let t = vec3(beta.sin(), 0.0, -beta.cos());
-            let n = vec3(-beta.cos(), 0.0, -beta.sin());
-            section.iter().map(|p| Vec3::Y * r + t * ((p.x - 0.4) * c) + n * (p.y * c * thick)).collect()
-        })
-        .collect();
-    let cap: Vec<Vec2> = section.clone();
-    let blade = mesh::loft(&rings, [&cap, &cap]);
-    let len = hub * 1.6;
-    let mut m = mesh::revolve(32, 40, Vec2::ONE, |t| {
-        // Pointed spinner ahead, flat-ish back.
-        let rad = if t <= 0.0 || t >= 1.0 { 0.0 } else if t < 0.6 { (1.0 - (1.0 - t / 0.6).powi(2)).sqrt() } else { (1.0 - ((t - 0.6) / 0.4).powi(8)).sqrt() };
-        ((t - 0.6) * len, rad * hub * 0.5)
-    });
-    for i in 0..blades {
-        let a = std::f32::consts::TAU * i as f32 / blades as f32;
-        m.append(&blade.clone().transformed(Mat4::from_rotation_x(a)));
-    }
-    m
-}
-
 impl Object {
     pub fn new(name: &str, shape: Shape) -> Self {
         Object { name: name.into(), shape, ..Default::default() }
@@ -495,7 +465,11 @@ impl Object {
             }
         }
         let mut w = W(Default::default());
-        let _ = serde_json::to_writer(&mut w, &self.shape);
+        let _ = match &self.shape {
+            // The rotation and the weight of the helicopter bend no blade.
+            Shape::Rotor(p) => serde_json::to_writer(&mut w, &("rotor", p.drawn())),
+            shape => serde_json::to_writer(&mut w, shape),
+        };
         std::hash::Hasher::finish(&w.0)
     }
 
@@ -592,6 +566,11 @@ fn bake_piece(p: Piece, vox: f32, shell: Option<f32>) -> (String, Arc<TriMesh>, 
     (p.name, Arc::new(p.mesh), Arc::new(s))
 }
 
+/// Stands for what the flow does not see; the solver leaves out a field without extent.
+fn no_wall() -> Sdf {
+    Sdf { dims: [1; 3], origin: Vec3::ZERO, vox: 1.0, band: 1.0, data: vec![1.0] }
+}
+
 /// Baked geometry kept between builds; keep one per worker thread.
 #[derive(Default)]
 pub struct BakeCache {
@@ -599,6 +578,8 @@ pub struct BakeCache {
     map: HashMap<u64, Vec<Baked>>,
     /// Objects actually baked by the last build (the rest were reused).
     pub baked: usize,
+    /// Bake again for every other resolution, also for a slightly different one.
+    pub exact: bool,
 }
 
 /// Area and length scales for force coefficients.
@@ -660,6 +641,9 @@ impl Scene {
             return Err(format!("scene version {} is newer than this program", s.version));
         }
         for o in &mut s.objects {
+            if let Shape::Wing(p) = &o.shape {
+                p.check()?;
+            }
             o.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
         }
         Ok(s)
@@ -693,9 +677,11 @@ impl Scene {
             let entries = cache.map.entry(o.geometry_key()).or_default();
             let want = vox / o.pose_at(0.0).0.scale.max(1e-3);
             // A modest change of scale or resolution is not worth a rebake.
-            let k = entries.iter().position(|b| (0.75..1.34).contains(&(b.vox / want))).unwrap_or_else(|| {
+            let good = |b: &Baked| if cache.exact { b.vox == want } else { (0.75..1.34).contains(&(b.vox / want)) };
+            let k = entries.iter().position(good).unwrap_or_else(|| {
                 let shell = matches!(o.shape, Shape::Model { shell: true, .. }).then_some(1.5 * want);
-                let pieces = o.build_meshes().into_iter().map(|p| bake_piece(p, want, shell)).collect();
+                let bake = |p: Piece| if o.shape.is_solid() { bake_piece(p, want, shell) } else { (p.name, Arc::new(p.mesh), Arc::new(no_wall())) };
+                let pieces = o.build_meshes().into_iter().map(bake).collect();
                 entries.push(Baked { vox: want, used: false, pieces });
                 cache.baked += 1;
                 entries.len() - 1
@@ -734,7 +720,7 @@ impl Scene {
     /// Whether the walls get a laminar boundary layer at this Reynolds number.
     pub fn is_laminar(&self, re: f32) -> bool {
         let round = |o: &Object| matches!(o.shape, Shape::Ellipsoid { .. } | Shape::Cylinder { .. });
-        let mut visible = self.objects.iter().filter(|o| o.visible).peekable();
+        let mut visible = self.objects.iter().filter(|o| o.visible && o.shape.is_solid()).peekable();
         match self.surface {
             SurfaceFlow::Auto => re < DRAG_CRISIS && visible.peek().is_some() && visible.all(round),
             SurfaceFlow::Turbulent => false,
@@ -756,7 +742,7 @@ impl Scene {
             v
         };
         vis.iter().all(|o| {
-            if matches!(o.shape, Shape::Model { .. } | Shape::Propeller { .. }) || o.spin != 0.0 {
+            if matches!(o.shape, Shape::Model { .. } | Shape::Rotor(_)) || o.spin != 0.0 {
                 return false;
             }
             let keys = tracks(o);
@@ -781,6 +767,7 @@ impl Scene {
                     && p.dihedral_deg == 0.0
                     && p.twist_deg == 0.0
                     && p.winglet == 0.0
+                    && p.breaks.iter().all(|b| b.section.as_ref().is_none_or(flat) && b.dihedral_deg == 0.0 && b.twist_deg == 0.0)
                     && !(0..p.controls.len()).any(used);
             }
             if !upright {
@@ -831,16 +818,16 @@ impl Scene {
                     add(m.transform_point3(half * vec3(side(1), side(2), side(4))));
                 }
             } else {
-                rest_triangles(o, &o.build_meshes()).flatten().for_each(&mut add);
+                rest_triangles(o, &o.build_meshes()).flatten().chain(rest_rim(o)).for_each(&mut add);
             }
         }
         (lo.x <= hi.x).then_some((lo, hi))
     }
 
     /// Visible vertices in model space (no angle of attack) at t = 0.
-    fn rest_triangles(&self) -> Vec<[Vec3; 3]> {
+    fn rest_triangles(&self, which: impl Fn(&Object) -> bool) -> Vec<[Vec3; 3]> {
         let mut out = vec![];
-        for o in self.objects.iter().filter(|o| o.visible) {
+        for o in self.objects.iter().filter(|o| o.visible && which(o)) {
             out.extend(rest_triangles(o, &o.build_meshes()));
         }
         out
@@ -859,14 +846,46 @@ impl Scene {
             let z = (a.min(b), a.max(b));
             return RefValues { area, chord: pf.mac * s, span, aspect: span * span / area, is_wing: true, z };
         }
-        let tris = self.rest_triangles();
+        let tris = self.rest_triangles(|o| o.shape.is_solid());
+        let shadow = |tris: &[[Vec3; 3]]| {
+            let (lo, hi) = tris.iter().flatten().fold((Vec3::MAX, Vec3::MIN), |(a, b), p| (a.min(*p), b.max(*p)));
+            (lo, hi, frontal_area(tris, lo, hi).max(1e-6))
+        };
+        // A rotor gives the scale of the scene. The area is that of the bodies, whose forces are measured, if there are any.
+        if let (Some(d), Some((_, pose))) = (self.rotor_diameter(), self.main_rotor()) {
+            let z = pose.pos.z;
+            let area = if tris.is_empty() { 0.25 * std::f32::consts::PI * d * d } else { shadow(&tris).2 };
+            return RefValues { area, chord: d, span: d, aspect: d * d / area, is_wing: false, z: (z - 0.5 * d, z + 0.5 * d) };
+        }
         if tris.is_empty() {
             return RefValues { area: 1.0, chord: 1.0, span: 1.0, aspect: 1.0, is_wing: false, z: (-0.5, 0.5) };
         }
-        let (lo, hi) = tris.iter().flatten().fold((Vec3::MAX, Vec3::MIN), |(a, b), p| (a.min(*p), b.max(*p)));
-        let area = frontal_area(&tris, lo, hi).max(1e-6);
+        let (lo, hi, area) = shadow(&tris);
         let span = hi.z - lo.z;
         RefValues { area, chord: (hi.x - lo.x).max(1e-3), span, aspect: span * span / area, is_wing: false, z: (lo.z, hi.z) }
+    }
+
+    /// The largest rotor in sight.
+    pub fn main_rotor(&self) -> Option<(&RotorParams, Pose)> {
+        self.rotors().map(|(_, p)| p).max_by(|a, b| (a.0.radius() * a.1.scale).total_cmp(&(b.0.radius() * b.1.scale)))
+    }
+
+    /// Every rotor in sight with its object and its pose at rest.
+    pub fn rotors(&self) -> impl Iterator<Item = (usize, (&RotorParams, Pose))> {
+        self.objects.iter().enumerate().filter(|(_, o)| o.visible).filter_map(|(i, o)| match &o.shape {
+            Shape::Rotor(p) => Some((i, (p, o.pose_at(0.0).0))),
+            _ => None,
+        })
+    }
+
+    /// Of the largest rotor, in scene units.
+    pub fn rotor_diameter(&self) -> Option<f32> {
+        self.main_rotor().map(|(p, pose)| 2.0 * p.radius() * pose.scale.max(1e-3))
+    }
+
+    /// Without a wing the diameter of its rotor is the size of a scene.
+    pub fn is_led_by_rotor(&self) -> bool {
+        self.main_wing().is_none() && self.main_rotor().is_some()
     }
 
     pub fn has_wing(&self) -> bool {
@@ -881,7 +900,7 @@ impl Scene {
         if let Some((p, pose)) = self.main_wing() {
             return pose.matrix().transform_point3(wing::planform(p).quarter_mac);
         }
-        let tris = self.rest_triangles();
+        let tris = self.rest_triangles(|_| true);
         if tris.is_empty() {
             return Vec3::ZERO;
         }
@@ -892,16 +911,51 @@ impl Scene {
     /// Middle of the bounds, moved onto the axis of the only body that spins.
     fn middle(&self, lo: Vec3, hi: Vec3) -> Vec3 {
         let middle = lo * 0.5 + hi * 0.5;
-        let mut spinning = self.objects.iter().filter(|o| o.visible && (o.spin != 0.0 || matches!(o.shape, Shape::Propeller { .. })));
+        let mut spinning = self.objects.iter().filter(|o| o.visible && (o.spin != 0.0 || !o.shape.is_solid()));
         let (Some(o), None) = (spinning.next(), spinning.next()) else { return middle };
         let pose = o.pose_at(0.0).0;
-        let axis = pose.matrix().transform_vector3(Vec3::X).normalize_or_zero();
+        let axis = if let Shape::Rotor(p) = &o.shape { p.axis() } else { Vec3::X };
+        let axis = pose.matrix().transform_vector3(axis).normalize_or_zero();
         pose.pos + axis * (middle - pose.pos).dot(axis)
+    }
+
+    /// Leading edge of the main wing at its root, else the foremost point, in model space at t = 0.
+    /// Without a wing this meshes the scene.
+    pub fn nose(&self) -> Option<Vec3> {
+        if let Some((p, pose)) = self.main_wing() {
+            let root = &wing::stations(p).list[0];
+            let (sin, cos) = root.twist_deg.to_radians().sin_cos();
+            return Some(pose.matrix().transform_point3(root.quarter + vec3(-cos, sin, 0.0) * 0.25 * root.chord));
+        }
+        self.rest_triangles(|_| true).into_iter().flatten().min_by(|a, b| a.x.total_cmp(&b.x))
     }
 
     /// Box around the model over the whole loop and the alpha range (about
     /// `pivot()`), with a lattice of at most `budget_cells`.
     pub fn auto_domain(&self, d: &DomainParams) -> Domain {
+        fit_domain(self.extent(d), d)
+    }
+
+    /// One box that suits this scene and also `other`, for two flows that are to be compared.
+    /// On the ground both touch the same belt. The reference length is that of `self`.
+    pub fn auto_domain_beside(&self, other: &Scene, d: &DomainParams) -> Domain {
+        let (own, mut b) = (self.extent(d), other.extent(d));
+        if d.ground {
+            let down = own.lo.y - b.lo.y;
+            for y in [&mut b.lo.y, &mut b.hi.y, &mut b.height.0, &mut b.height.1] {
+                *y += down;
+            }
+        }
+        let both = Extent {
+            lo: own.lo.min(b.lo),
+            hi: own.hi.max(b.hi),
+            height: (own.height.0.min(b.height.0), own.height.1.max(b.height.1)),
+            chord: own.chord.max(b.chord),
+        };
+        Domain { ref_len: own.chord, ..fit_domain(both, d) }
+    }
+
+    fn extent(&self, d: &DomainParams) -> Extent {
         let objects: Vec<_> = self.objects.iter().filter(|o| o.visible).map(|o| (o, o.build_meshes())).collect();
         let (pivot, chord) = if let Some((p, pose)) = self.main_wing() {
             let pf = wing::planform(p);
@@ -910,7 +964,8 @@ impl Scene {
             // The fallback chord needs only the rest bounds, not the rasterized frontal area.
             let (lo, hi) = objects.iter().flat_map(|(o, pieces)| rest_triangles(o, pieces)).flatten()
                 .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
-            if lo.x <= hi.x { (self.middle(lo, hi), (hi.x - lo.x).max(1e-3)) } else { (Vec3::ZERO, 1.0) }
+            let length = self.rotor_diameter().unwrap_or(hi.x - lo.x);
+            if lo.x <= hi.x { (self.middle(lo, hi), length.max(1e-3)) } else { (Vec3::ZERO, 1.0) }
         };
         let mut breaks = vec![0.0, finite_or(self.loop_len, 0.0).max(0.0)];
         breaks.extend(objects.iter().flat_map(|(o, _)| o.keys.iter().map(|k| k.t)).filter(|t| t.is_finite()));
@@ -936,7 +991,12 @@ impl Scene {
             let poses: Vec<_> = times.iter().map(|&t| o.pose_at(t)).collect();
             for piece in pieces {
                 let reduced;
-                let pts = if times.len() * alphas.len() > 200 {
+                let pts = if let Shape::Rotor(p) = &o.shape {
+                    // The blades sweep the disc. That of a helicopter blows down, which needs room as well.
+                    let below = if p.kind == RotorKind::Helicopter && !d.ground { 1.6 * p.radius() } else { 0.0 };
+                    reduced = p.rim().chain(p.rim().map(|q| q - p.axis() * below)).collect();
+                    &reduced
+                } else if times.len() * alphas.len() > 200 {
                     reduced = extremes(&piece.mesh.pos);
                     &reduced
                 } else {
@@ -978,44 +1038,64 @@ impl Scene {
         if lo.x > hi.x {
             (lo, hi, ylo, yhi) = (Vec3::splat(-0.5), Vec3::splat(0.5), -0.5, 0.5);
         }
-        let ext = hi - lo;
-        let margin = finite_or(d.margin, 1.0).clamp(0.2, 5.0);
-        // Disturbances scale with the lifting surfaces, not the overall length: the caps keep
-        // an assembly many chords long (an airliner) from getting an ocean of empty cells.
-        let l = ext.x.max(ext.y).max(chord).min((4.0 * chord).max(2.0 * ext.y));
-        let m = (0.5 * l).max(1.2 * ext.y.max(ext.z.min(l).min(3.0 * chord))) * margin;
-        let mut min = vec3(lo.x - (1.2 * l * margin).max(m), lo.y - m, lo.z - m);
-        let max = vec3(hi.x + (2.8 * l * margin).max(m), hi.y + m, hi.z + m);
-        if d.ground {
-            min.y = lo.y - d.clearance.unwrap_or(0.12 * (yhi - ylo)).max(0.0);
-        }
-        let symmetric = d.symmetric;
-        if symmetric {
-            min.z = 0.0;
-        }
-        let size = (max - min).max(Vec3::splat(0.01));
-        let budget = d.budget_cells.max(4096);
-        let mut dx = (size.x as f64 * size.y as f64 * size.z as f64 / budget as f64).cbrt() as f32;
-        dx = dx.max(size.max_element() / 1024.0);
-        let n = loop {
-            // Round outward so meeting the cell budget never clips the requested margin.
-            let n = size.to_array().map(|s| ((s as f64 / dx as f64 / 4.0).ceil().max(2.0) as u32) * 4);
-            if n.iter().map(|v| *v as u64).product::<u64>() <= budget {
-                break n;
-            }
-            dx *= 1.003;
-        };
-        // Spread the rounding evenly, but keep the floor and the mirror plane where they are.
-        let real = vec3(n[0] as f32, n[1] as f32, n[2] as f32) * dx;
-        let mut low = min - (real - size) * 0.5;
-        if d.ground {
-            low.y = min.y;
-        }
-        if symmetric {
-            low.z = 0.0;
-        }
-        Domain { n, dx, origin: low + Vec3::splat(dx * 0.5), symmetric, ground: d.ground, ref_len: chord }
+        Extent { lo, hi, height: (ylo, yhi), chord }
     }
+}
+
+/// What a scene needs of the space around it.
+struct Extent {
+    lo: Vec3,
+    hi: Vec3,
+    /// Of the body alone, for the ground clearance.
+    height: (f32, f32),
+    chord: f32,
+}
+
+fn fit_domain(Extent { lo, hi, height: (ylo, yhi), chord }: Extent, d: &DomainParams) -> Domain {
+    let ext = hi - lo;
+    let margin = finite_or(d.margin, 1.0).clamp(0.2, 5.0);
+    // Disturbances scale with the lifting surfaces, not the overall length: the caps keep
+    // an assembly many chords long (an airliner) from getting an ocean of empty cells.
+    let l = ext.x.max(ext.y).max(chord).min((4.0 * chord).max(2.0 * ext.y));
+    let m = (0.5 * l).max(1.2 * ext.y.max(ext.z.min(l).min(3.0 * chord))) * margin;
+    let mut min = vec3(lo.x - (1.2 * l * margin).max(m), lo.y - m, lo.z - m);
+    let max = vec3(hi.x + (2.8 * l * margin).max(m), hi.y + m, hi.z + m);
+    if d.ground {
+        min.y = lo.y - d.clearance.unwrap_or(0.12 * (yhi - ylo)).max(0.0);
+    }
+    let symmetric = d.symmetric;
+    if symmetric {
+        min.z = 0.0;
+    }
+    let size = (max - min).max(Vec3::splat(0.01));
+    let budget = d.budget_cells.max(4096);
+    let mut dx = (size.x as f64 * size.y as f64 * size.z as f64 / budget as f64).cbrt() as f32;
+    dx = dx.max(size.max_element() / 1024.0);
+    let n = loop {
+        // Round outward so meeting the cell budget never clips the requested margin.
+        let n = size.to_array().map(|s| ((s as f64 / dx as f64 / 4.0).ceil().max(2.0) as u32) * 4);
+        if n.iter().map(|v| *v as u64).product::<u64>() <= budget {
+            break n;
+        }
+        dx *= 1.003;
+    };
+    // Spread the rounding evenly, but keep the floor and the mirror plane where they are.
+    let real = vec3(n[0] as f32, n[1] as f32, n[2] as f32) * dx;
+    let mut low = min - (real - size) * 0.5;
+    if d.ground {
+        low.y = min.y;
+    }
+    if symmetric {
+        low.z = 0.0;
+    }
+    Domain { n, dx, origin: low + Vec3::splat(dx * 0.5), symmetric, ground: d.ground, ref_len: chord }
+}
+
+/// The circle that the blades of a rotor reach.
+fn rest_rim(o: &Object) -> impl Iterator<Item = Vec3> + use<> {
+    let m = o.pose_at(0.0).0.matrix();
+    let rim = if let Shape::Rotor(p) = &o.shape { Some(p.rim()) } else { None };
+    rim.into_iter().flatten().map(move |p| m.transform_point3(p))
 }
 
 fn rest_triangles<'a>(o: &Object, pieces: &'a [Piece]) -> impl Iterator<Item = [Vec3; 3]> + use<'a> {

@@ -72,7 +72,7 @@ pub struct GizmoDrag {
 }
 
 /// Where along the line `origin + s * axis` the ray passes closest, if that is a clear answer.
-fn closest_on_axis(ray: (Vec3, Vec3), origin: Vec3, axis: Vec3) -> Option<f32> {
+pub fn closest_on_axis(ray: (Vec3, Vec3), origin: Vec3, axis: Vec3) -> Option<f32> {
     let (eye, dir) = ray;
     let w = eye - origin;
     let b = dir.dot(axis);

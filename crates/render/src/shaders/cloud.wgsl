@@ -41,6 +41,6 @@ fn cs_carry(@builtin(global_invocation_id) id: vec3u) {
     }
     c = clamp(c, lo, hi) * g.cloud.z;
   }
-  c = max(c, smoke_source(phi));
+  c = max(max(c, smoke_source(phi)), blade_smoke(p));
   textureStore(next, id, vec4f(c, 0.0, 0.0, 0.0));
 }

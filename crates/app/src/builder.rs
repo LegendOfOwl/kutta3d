@@ -75,6 +75,11 @@ impl Tunnel {
         cells <= self.max_cells && cells * Solver::bytes_per_cell(self.compact) <= self.memory_budget
     }
 
+    /// What each of two flows may take that are simulated at the same time.
+    pub fn halved(&self) -> Self {
+        Tunnel { memory_budget: self.memory_budget / 2, ..*self }
+    }
+
     /// The largest choice that the card affords, up to `million_cells`.
     pub fn at_most(&self, million_cells: u32) -> u32 {
         let fits = |n: &u32| *n <= million_cells && self.affords(*n);
@@ -85,7 +90,12 @@ impl Tunnel {
 /// A wing needs its cells along the chord. A blunt body fills more of the tunnel, and near walls
 /// speed up the air around it.
 pub fn default_margin(scene: &Scene) -> f32 {
-    if scene.has_wing() { 1.0 } else { 2.0 }
+    match () {
+        () if scene.has_wing() => 1.0,
+        // A disc lets the air through. What it needs is a long way behind it.
+        () if scene.is_led_by_rotor() => 1.3,
+        () => 2.0,
+    }
 }
 
 /// What a request is allowed to change. Later variants include the earlier ones.
@@ -106,9 +116,15 @@ pub struct Request {
     pub change: Change,
     /// The box in use, if any.
     pub current: Option<Domain>,
+    /// The solver in use has no shaders for rotors. They take seconds, so a new one is made here instead.
+    pub lacks_discs: bool,
     pub tunnel: Tunnel,
     pub alpha: f32,
     pub beta: f32,
+    /// The design that this one is compared with: the box has to suit both.
+    pub beside: Option<Arc<Scene>>,
+    /// The box of the first of two flows, which the second one takes over.
+    pub follow: Option<Domain>,
 }
 
 pub struct Built {
@@ -123,6 +139,8 @@ pub struct Built {
     pub parts: Vec<Part>,
     pub pivot: Vec3,
     pub reference: RefValues,
+    /// Only for designs that are compared, see `Scene::nose`.
+    pub nose: Option<Vec3>,
     /// Per part, the vertices that can move fastest when it turns.
     pub outermost: Vec<Vec<Vec3>>,
     /// For the picture, of the meshes that are new.
@@ -152,9 +170,10 @@ impl Builder {
             let mut drawn: Vec<Weak<TriMesh>> = vec![];
             while let Ok(request) = inbox.recv() {
                 let change = request.change;
+                let lacks_discs = request.lacks_discs && request.scene.main_rotor().is_some();
                 let work = std::panic::AssertUnwindSafe(|| {
                     let mut built = build(request, &mut cache)?;
-                    if built.current != Some(built.domain) {
+                    if built.current != Some(built.domain) || lacks_discs {
                         built.solver = Some(create_solver(&dev, &queue, &built)?);
                     }
                     drawn.retain(|w| w.strong_count() > 0);
@@ -188,7 +207,7 @@ impl Builder {
 }
 
 fn build(request: Request, cache: &mut BakeCache) -> Result<Built, Message> {
-    let Request { generation, scene, change, current, tunnel, alpha, beta } = request;
+    let Request { generation, scene, change, current, tunnel, alpha, beta, beside, follow, .. } = request;
     let wanted_parts: usize = scene.objects.iter().map(|o| o.hinges().len()).sum();
     if wanted_parts > MAX_PARTS {
         return Err(Message::new(
@@ -196,21 +215,32 @@ fn build(request: Request, cache: &mut BakeCache) -> Result<Built, Message> {
             format!("The scene has {wanted_parts} parts; at most {MAX_PARTS} are supported."),
         ));
     }
-    let symmetric = tunnel.symmetry && scene.is_symmetric(beta);
+    let other = beside.as_deref();
+    let symmetric = tunnel.symmetry && scene.is_symmetric(beta) && other.is_none_or(|s| s.is_symmetric(beta));
     let kept = current.filter(|_| change == Change::Geometry);
-    let domain = kept.unwrap_or_else(|| choose_domain(&scene, &tunnel, alpha, beta, symmetric));
+    let reference = scene.reference();
+    let taken_over = follow.map(|d| Domain { ref_len: reference.chord, ..d });
+    let domain = kept.or(taken_over).unwrap_or_else(|| choose_domain(&scene, other, &tunnel, alpha, beta, symmetric));
     check_memory(&domain, &tunnel)?;
+    // Two designs are compared fairly only with their walls sampled at the same distance.
+    let compared = other.is_some() || follow.is_some();
+    cache.exact = compared;
     let parts = scene.build(domain.dx, cache);
     let pivot = scene.pivot();
-    let needs_new_box = kept.is_some()
-        && (domain.symmetric != symmetric
-            || domain.ground != scene.ground
-            || sticks_out_during_loop(&scene, &parts, &domain, alpha, beta, pivot)
-            || choose_domain(&scene, &tunnel, alpha, beta, symmetric).dx < WASTEFUL * domain.dx);
-    let reference = scene.reference();
+    let needs_new_box = if follow.is_some() {
+        // The first flow chose it for both, and `Engine` looks after turned models.
+        domain.symmetric && !symmetric
+    } else {
+        kept.is_some()
+            && (domain.symmetric != symmetric
+                || domain.ground != scene.ground
+                || sticks_out_during_loop(&scene, &parts, &domain, alpha, beta, pivot)
+                || choose_domain(&scene, other, &tunnel, alpha, beta, symmetric).dx < WASTEFUL * domain.dx)
+    };
+    let nose = compared.then(|| scene.nose()).flatten();
     let outermost = parts.iter().map(outermost_vertices).collect();
     let solver = None;
-    Ok(Built { generation, scene, change, current, domain, solver, parts, pivot, reference, outermost, vertices: vec![], needs_new_box })
+    Ok(Built { generation, scene, change, current, domain, solver, parts, pivot, reference, nose, outermost, vertices: vec![], needs_new_box })
 }
 
 /// A solver with the parts in place. The one in use keeps running meanwhile: the memory budget is
@@ -222,6 +252,9 @@ fn create_solver(dev: &wgpu::Device, queue: &wgpu::Queue, b: &Built) -> Result<S
     let other = dev.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut solver = Solver::new(dev, queue, b.domain, SimParams::default());
     solver.set_parts(&b.parts.iter().map(|p| p.sdf.clone()).collect::<Vec<_>>());
+    if b.scene.main_rotor().is_some() {
+        solver.prepare_discs();
+    }
     let other = pollster::block_on(other.pop());
     if pollster::block_on(memory.pop()).is_some() {
         return Err(Message::new(
@@ -252,20 +285,24 @@ fn check_limits(limits: &wgpu::Limits, compact: bool, domain: &Domain, parts: &[
     ))
 }
 
-fn choose_domain(scene: &Scene, tunnel: &Tunnel, alpha: f32, beta: f32, symmetric: bool) -> Domain {
+fn choose_domain(scene: &Scene, other: Option<&Scene>, tunnel: &Tunnel, alpha: f32, beta: f32, symmetric: bool) -> Domain {
     // Free space for the usual angles. Steeper ones still fit in the box, only with less space
     // around them; a wider range would cost resolution at all angles. A model on the ground
     // touches it at one angle only.
     let alpha_range = if scene.ground { (alpha, alpha) } else { (alpha.min(0.0), alpha.max(10.0)) };
-    scene.auto_domain(&DomainParams {
+    let params = DomainParams {
         budget_cells: u64::from(tunnel.million_cells) * 1_000_000,
         alpha: alpha_range,
         beta,
         ground: scene.ground,
-        margin: tunnel.margin_for(scene),
+        margin: other.into_iter().map(|o| tunnel.margin_for(o)).fold(tunnel.margin_for(scene), f32::max),
         symmetric,
         clearance: Some(tunnel.clearance),
-    })
+    };
+    match other {
+        Some(other) => scene.auto_domain_beside(other, &params),
+        None => scene.auto_domain(&params),
+    }
 }
 
 fn check_memory(domain: &Domain, tunnel: &Tunnel) -> Result<(), Message> {
@@ -328,7 +365,7 @@ mod tests {
         Tunnel { million_cells: 5, margin: None, symmetry: true, clearance: 0.02, memory_budget: 4 << 30, max_cells: u64::MAX, compact: false };
 
     fn request(scene: k3d_geom::scene::Scene, change: Change, current: Option<Domain>) -> Request {
-        Request { generation: 0, scene: Arc::new(scene), change, current, tunnel: TUNNEL, alpha: 6.0, beta: 0.0 }
+        Request { generation: 0, scene: Arc::new(scene), change, current, lacks_discs: false, tunnel: TUNNEL, alpha: 6.0, beta: 0.0, beside: None, follow: None }
     }
 
     #[test]

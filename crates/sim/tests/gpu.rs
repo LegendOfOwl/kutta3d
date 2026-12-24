@@ -2,7 +2,7 @@
 
 use glam::{Mat4, Vec3, vec3};
 use k3d_geom::types::Domain;
-use k3d_sim::{Loads, Options, SimParams, Solver, gpu, gpu::Gpu, read_shear, read_state, shapes};
+use k3d_sim::{Disc, DiscTable, Loads, Options, SimParams, Solver, gpu, gpu::Gpu, read_shear, read_state, shapes};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 fn device() -> MutexGuard<'static, Gpu> {
@@ -515,4 +515,181 @@ fn wandering_bodies_forget_their_place_on_the_grid() {
     };
     let (still, moving) = (spread(0.0), spread(6.0));
     assert!(moving < 0.3 * still, "{still} {moving}");
+}
+
+/// Momentum that a disc puts into resting air in a closed box, per step, against its load.
+fn push(g: &Gpu, compact: bool, turn: Mat4, disc: Disc) -> (Vec3, Vec3) {
+    let d = Domain { n: [64, 64, 64], dx: 1.0 / 32.0, origin: Vec3::splat(-31.5 / 32.0), symmetric: false, ground: false, ref_len: 1.0 };
+    let p = SimParams { u: 0.08, re: 1e4, ..Default::default() };
+    let mut s = Solver::with_options(&g.device, &g.queue, d, p, Options { periodic: [true; 3], compact, ..Default::default() });
+    s.write_state(|_| (1.0, [0.0; 3]));
+    let disc = Disc { axis: turn.transform_vector3(disc.axis), aft: turn.transform_vector3(disc.aft), ..disc };
+    s.set_discs(&[disc]);
+    let l = s.run(20);
+    // Per step, over q dA.
+    let gained = read_state(&s).iter().fold(Vec3::ZERO, |a, v| a + (1.0 + v[0]) * vec3(v[1], v[2], v[3]));
+    (gained / 20.0 / (0.5 * 0.08 * 0.08) * d.dx * d.dx, l.discs[0].force)
+}
+
+/// The force is there, is what was asked for, points where it should, and does not depend on
+/// how the disc lies in the grid.
+#[test]
+fn a_disc_puts_its_thrust_into_the_air() {
+    let g = device();
+    let disc = Disc { hub: 0.1, load: DiscTable::uniform(1.0, 0.3), ..Disc::uniform(vec3(0.011, 0.007, -0.013), 0.4, 1.0) };
+    let [asked, torque] = disc.asked();
+    assert!((asked - std::f32::consts::PI * (0.16 - 0.01)).abs() < 1e-3 * asked);
+    assert!((torque - 0.3 * std::f32::consts::TAU / 3.0 * (0.064 - 0.001)).abs() < 1e-3 * torque);
+    for (compact, tilt) in [(true, 0.0f32), (false, 0.0), (true, 0.52), (false, 0.9)] {
+        let turn = Mat4::from_euler(glam::EulerRot::ZYX, tilt, 0.6 * tilt, 0.0);
+        let (gained, force) = push(&g, compact, turn, disc.clone());
+        let axis = turn.transform_vector3(disc.axis);
+        println!("compact {compact}, tilt {tilt}: gained {gained}, force on the rotor {force}, asked {asked}");
+        assert!((force - asked * axis).length() < 2e-3 * asked, "{force}");
+        assert!((gained + asked * axis).length() < 4e-3 * asked, "{gained}");
+    }
+}
+
+/// Taking the discs away brings back the very steps of a tunnel that never had one, and an
+/// empty or impossible disc does nothing.
+#[test]
+fn without_a_disc_nothing_changes() {
+    let g = device();
+    let run = |discs: Option<&[Disc]>, compact: bool| {
+        let d = domain([96, 48, 48], 16.0, false, false);
+        let mut s = Solver::with_options(&g.device, &g.queue, d, params(1e4), Options { compact, ..Default::default() });
+        s.set_parts(&[shapes::sphere(1.0, 1.0 / 32.0)]);
+        if let Some(discs) = discs {
+            s.set_discs(&[Disc::uniform(vec3(2.0, 0.0, 0.0), 0.5, 1.0)]);
+            s.set_discs(discs);
+        }
+        let l = (0..5).map(|_| s.run(40)).last().unwrap();
+        (read_state(&s), s.read_macro(), l.parts[0].force, l.discs.len())
+    };
+    for compact in [true, false] {
+        let plain = run(None, compact);
+        assert!(plain == run(Some(&[]), compact));
+        let broken = Disc { axis: Vec3::ZERO, ..Disc::uniform(Vec3::ZERO, 0.5, 1.0) };
+        let zero = run(Some(&[broken, Disc::uniform(vec3(f32::NAN, 0.0, 0.0), 0.5, 1.0)]), compact);
+        assert!(plain.0 == zero.0 && plain.1 == zero.1 && plain.2 == zero.2 && zero.3 == 2);
+    }
+}
+
+/// Swirl turns the way the blades do, the azimuth counts that way, and a disc that is too
+/// strong for the lattice is held back and says so.
+#[test]
+fn discs_turn_the_right_way_and_know_their_limit() {
+    let g = device();
+    let d = domain([96, 64, 64], 20.0, false, false);
+    for clockwise in [false, true] {
+        let mut s = Solver::new(&g.device, &g.queue, d, params(1e5));
+        // Load on one quarter only, around azimuth 90 degrees; up is azimuth 0.
+        let load = DiscTable::from_fn(8, 36, |_, a| if (45.0..=135.0).contains(&a) { [1.0, 1.0] } else { [0.0; 2] });
+        s.set_discs(&[Disc { aft: Vec3::Y, clockwise, load, ..Disc::uniform(Vec3::ZERO, 0.6, 1.0) }]);
+        let l = s.run(300);
+        // Seen from ahead, from -x, counter-clockwise from up is towards -z... as the cross product says.
+        let side = vec3(-1.0, 0.0, 0.0).cross(Vec3::Y).z * if clockwise { -1.0 } else { 1.0 };
+        let v = s.read_macro();
+        let at = |z: f32| {
+            let c = d.to_cell(vec3(0.1, 0.0, z)).round().as_uvec3();
+            v[(c.x + 96 * (c.y + 64 * c.z)) as usize]
+        };
+        let (here, there) = (at(0.35 * side), at(-0.35 * side));
+        assert!(here[0] > 1.1 && here[0] > there[0] + 0.1, "{here:?} {there:?}");
+        // The blades there move away from azimuth 0, that is down.
+        assert!(here[1] < -0.05, "{here:?}");
+        assert!(l.discs[0].torque > 0.0 && l.discs[0].around > 0.0 && l.discs[0].thrust > 0.0);
+    }
+    let strong = Disc::uniform(Vec3::ZERO, 0.6, 20.0);
+    assert!(strong.check(&d, 0.08).is_err() && strong.check(&d, 0.9 * strong.inlet_speed()).is_ok());
+    let mut s = Solver::new(&g.device, &g.queue, d, params(1e5));
+    s.set_discs(&[strong]);
+    let l = (0..20).map(|_| s.run(50)).last().unwrap();
+    let r = &l.discs[0];
+    assert!(!l.unstable && l.limited == 0 && r.share < 0.5 && (r.thrust - r.share * r.asked).abs() < 0.01 * r.thrust, "{r:?}");
+}
+
+/// The force of a disc is not in the loads of a body, only what its wind does to it.
+#[test]
+fn a_disc_is_not_a_load_on_bodies() {
+    let g = device();
+    let d = domain([128, 64, 64], 16.0, false, false);
+    let mut s = Solver::new(&g.device, &g.queue, d, params(1e4));
+    s.set_parts(&[shapes::sphere(0.5, 0.02)]);
+    let mut run = |discs: &[Disc]| {
+        s.set_discs(discs);
+        s.reset();
+        (0..15).map(|_| s.run(100)).last().unwrap().parts[0].force.x
+    };
+    // Blowing away from the sphere, two diameters behind it, a disc with ten times the drag
+    // of the sphere hardly touches it; before it, the slipstream doubles the drag.
+    let (alone, behind, ahead) = (run(&[]), run(&[Disc::uniform(vec3(3.0, 0.0, 0.0), 0.7, 1.5)]), run(&[Disc::uniform(vec3(-0.8, 0.0, 0.0), 0.7, 1.5)]));
+    println!("drag alone {alone}, disc behind {behind}, disc ahead {ahead}");
+    assert!((behind / alone - 1.0).abs() < 0.1 && ahead > 1.4 * alone);
+}
+
+/// The grid pulls a round slipstream into a star of four points; `Options::isotropic` does not
+/// let it.
+#[test]
+fn a_round_slipstream_stays_round() {
+    let g = device();
+    let d = Domain { n: [160, 64, 64], ..domain([160, 64, 64], 24.0, false, false) };
+    let uneven = |isotropic: bool| {
+        let mut s = Solver::with_options(&g.device, &g.queue, d, params(1e6), Options { isotropic, ..Default::default() });
+        s.set_discs(&[Disc::uniform(vec3(-0.5, 0.0, 0.0), 0.5, 2.0)]);
+        for _ in 0..60 {
+            assert!(!s.run(50).unstable);
+        }
+        // Speeds on a circle in the edge of the wake, 3 D behind the disc: on the axes of the
+        // grid against between them.
+        let v = s.read_macro();
+        let x = d.to_cell(vec3(2.5, 0.0, 0.0)).x as u32;
+        let mut sums = [[0f32; 2]; 2];
+        for (i, m) in v.iter().enumerate().filter(|(i, _)| *i as u32 % 160 == x) {
+            let (y, z) = ((i / 160 % 64) as f32 - 31.5, (i / 160 / 64) as f32 - 31.5);
+            let k = ((y.atan2(z) * 4.0).cos() < 0.0) as usize;
+            if (10.0..13.0).contains(&y.hypot(z)) {
+                sums[k][0] += m[0];
+                sums[k][1] += 1.0;
+            }
+        }
+        sums[0][0] / sums[0][1] - sums[1][0] / sums[1][1]
+    };
+    let (plain, round) = (uneven(false), uneven(true));
+    println!("axes less diagonals, over U: {plain:.3} as it is, {round:.3} isotropic");
+    // 0.30 and -0.03 when this was written.
+    assert!(plain > 0.15 && round.abs() < 0.2 * plain);
+}
+
+/// Another speed to measure in changes the numbers that come out, and nothing in the flow.
+#[test]
+fn the_measuring_speed_only_scales_the_outputs() {
+    let g = device();
+    let d = domain([96, 48, 48], 16.0, false, false);
+    let run = |unit: f32, laminar: bool| {
+        // The eddy model reads Q and the vorticity back from their texture, whose rounding differs.
+        let p = SimParams { unit, laminar, friction: true, shear: true, coherent: false, ..params(1e5) };
+        let mut s = Solver::with_options(&g.device, &g.queue, d, p, Options::default());
+        s.set_parts(&[shapes::sphere(1.0, 0.5 * d.dx)]);
+        s.set_discs(&[Disc { hub: 0.1, load: DiscTable::uniform(1.0, 0.2), ..Disc::uniform(vec3(-0.9, 0.0, 0.0), 0.6, 1.0) }]);
+        s.run(60);
+        let l = s.run(20);
+        (read_state(&s), s.read_macro(), k3d_sim::read_shear(&s), l)
+    };
+    for laminar in [false, true] {
+        let (state, field, shear, l) = run(0.0, laminar);
+        let (same, _, _, m) = run(0.08, laminar);
+        assert!(state == same && l.parts[0].force == m.parts[0].force);
+        let (state2, field2, shear2, m) = run(0.16, laminar);
+        assert!(state == state2, "the flow is another one, laminar {laminar}");
+        let near = |a: f32, b: f32, size: f32| (a - b).abs() <= 2e-3 * size;
+        for (a, b) in field.iter().zip(&field2) {
+            assert!((0..3).all(|k| near(a[k], 2.0 * b[k], 1.0)) && near(a[3], 4.0 * b[3], 2.0), "{a:?} {b:?}");
+        }
+        assert!(shear.iter().zip(&shear2).all(|(a, b)| (0..3).all(|k| near(a[k], 4.0 * b[k], 1.0))));
+        let (a, b) = (l.parts[0], m.parts[0]);
+        assert!(a.force.distance(4.0 * b.force) < 1e-5 && a.friction.distance(4.0 * b.friction) < 1e-4 && a.pressure.distance(4.0 * b.pressure) < 1e-5);
+        // Those of the disc stay with the wind.
+        assert!((l.discs[0].thrust / m.discs[0].thrust - 1.0).abs() < 1e-6);
+    }
 }

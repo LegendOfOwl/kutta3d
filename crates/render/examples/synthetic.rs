@@ -271,7 +271,7 @@ fn sphere(gpu: &Gpu, ground: bool) -> Flow {
 }
 
 fn still(camera: Camera, view: &ViewSettings) -> Frame<'_> {
-    Frame { camera, view, world: &[], visible: &[], selected: None, flow_cells: 1.2, time: 0.0, arrows: &[], friction_range: 0.015 }
+    Frame { camera, view, world: &[], visible: &[], selected: None, flow_cells: 1.2, time: 0.0, arrows: &[], friction_range: 0.015, drops: DropMotion::default(), wind: 1.0, spinners: &[] }
 }
 
 fn main() {

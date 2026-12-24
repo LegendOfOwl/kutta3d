@@ -7,7 +7,12 @@ use crate::{
     analysis,
     camera_path::CameraKey,
     engine::{DEFAULT_TURBULENCE, Engine},
+    i18n::Message,
     panels::analysis::Page,
+};
+use k3d_geom::{
+    presets,
+    scene::{Scene, Shape},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -91,8 +96,9 @@ impl Setup {
         fit(&mut self.inlet_speed, *SPEED_RANGE.start(), *SPEED_RANGE.end(), fresh.inlet_speed);
         fit(&mut self.turbulence, 0.0, 10.0, fresh.turbulence);
         fit(&mut self.clearance, 0.0, 3.0, fresh.clearance);
-        fit(&mut self.real_chord, 0.05, 10.0, fresh.real_chord);
-        fit(&mut self.real_speed, 2.0, 150.0, fresh.real_speed);
+        // The diameter where a rotor leads the scene, which may also stand still in the air.
+        fit(&mut self.real_chord, 0.02, 40.0, fresh.real_chord);
+        fit(&mut self.real_speed, 0.0, 150.0, fresh.real_speed);
         fit(&mut self.ncrit, 1.0, 14.0, fresh.ncrit);
         fit(&mut self.trip, 0.02, 1.0, fresh.trip);
         fit(&mut self.mass, 0.05, 5e4, fresh.mass);
@@ -108,12 +114,54 @@ impl Setup {
         (engine.alpha, engine.beta) = (self.alpha, self.beta);
         (engine.re, engine.speed, engine.turbulence) = (self.re, self.inlet_speed, self.turbulence);
         (engine.tunnel.margin, engine.tunnel.clearance) = (self.margin, self.clearance);
+        engine.real = [self.real_chord, self.real_speed];
+        engine.surface = [self.ncrit, self.trip];
     }
 
     pub fn put_into_analysis(&self, s: &mut analysis::Settings) {
         (s.chord_m, s.speed, s.ncrit, s.trip) = (self.real_chord, self.real_speed, self.ncrit, self.trip);
         (s.stability, s.mass, s.cg) = (self.stability, self.mass, self.cg);
     }
+}
+
+/// Size, speed and angle that suit a ready-made scene with a rotor or a known size; nothing for the others.
+pub fn of_preset(name: &str) -> Extras {
+    let (real_chord, real_speed, alpha) = match name {
+        "propeller" => (0.254, 10.0, 0.0),
+        "propeller_wing" => (0.15, 10.0, 5.0),
+        "helicopter" => (7.7, 0.0, 0.0),
+        // 15 m of span, 350 kg, about 100 km/h.
+        "sailplane" => {
+            let setup = Setup { real_chord: 0.704, real_speed: 28.0, re: 1.31e6, alpha: 3.0, mass: 350.0, ..Default::default() };
+            return Extras { setup: Some(setup), ..Default::default() };
+        }
+        _ => return Extras::default(),
+    };
+    Extras { setup: Some(Setup { real_chord, real_speed, alpha, ..Default::default() }), ..Default::default() }
+}
+
+/// For a scene that brings no conditions of its own: what a ready-made one brought goes, what the user chose stays.
+pub fn without_preset(now: Setup) -> Setup {
+    let fresh = Setup::default();
+    let brought = presets::NAMES.iter().filter_map(|name| of_preset(name).setup);
+    let Some(p) = brought.into_iter().find(|p| (p.real_chord, p.real_speed) == (now.real_chord, now.real_speed)) else { return now };
+    let back = |now: f32, brought: f32, fresh: f32| if now == brought { fresh } else { now };
+    Setup {
+        re: back(now.re, p.re, fresh.re),
+        mass: back(now.mass, p.mass, fresh.mass),
+        real_chord: fresh.real_chord,
+        real_speed: fresh.real_speed,
+        ..now
+    }
+}
+
+/// A scene as it was read or chosen, with rotations for the propellers of old files.
+pub fn complete(mut scene: Scene, extras: &Extras) -> Scene {
+    if scene.objects.iter().any(|o| matches!(&o.shape, Shape::Rotor(p) if p.is_unset())) {
+        let s = extras.setup.clone().unwrap_or_default();
+        crate::rotor::adopt(&mut scene, s.real_chord, s.real_speed);
+    }
+    scene
 }
 
 /// Everything in a scene file that is not the scene.
@@ -127,6 +175,9 @@ pub struct Extras {
     /// The page of the analysis window, if it was open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Page>,
+    /// What the user should know about a file that could not be taken over as it is.
+    #[serde(skip)]
+    pub note: Option<Message>,
 }
 
 impl Extras {
@@ -146,6 +197,7 @@ impl Extras {
             setup: serde_json::from_value(raw.setup).ok().map(Setup::within_limits),
             camera: serde_json::from_value(raw.camera).ok().filter(CameraKey::is_sane),
             analysis: serde_json::from_value(raw.analysis).ok(),
+            note: None,
         }
     }
 
@@ -162,6 +214,19 @@ impl Extras {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sailplane_leaves_nothing_behind() {
+        let brought = of_preset("sailplane").setup.unwrap();
+        let after = without_preset(brought.clone());
+        assert_eq!(after, Setup { alpha: brought.alpha, ..Default::default() });
+        // Choices of the user stay.
+        let own = Setup { re: 4e5, mass: 420.0, ..brought };
+        let after = without_preset(own);
+        assert_eq!((after.re, after.mass, after.real_speed), (4e5, 420.0, Setup::default().real_speed));
+        let own = Setup { re: 4e5, real_speed: 31.0, ..Default::default() };
+        assert_eq!(without_preset(own.clone()), own);
+    }
 
     #[test]
     fn values_from_a_file_stay_within_the_controls() {

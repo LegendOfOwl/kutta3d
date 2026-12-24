@@ -39,18 +39,30 @@ cargo run --release -p kutta3d
 
 ## What it does
 
-- **Wings:** NACA 4/5-digit sections, span, taper, sweep, twist, dihedral, winglets, flaps and ailerons. Each wing is a single
-  trapezoid from root to tip; wings of several panels along the span cannot be built.
+- **Wings:** NACA 4/5-digit sections, span, taper, sweep, twist, dihedral, winglets, flaps and ailerons. "Add break" splits a wing
+  into panels (up to seven), each with its own chord, sweep, dihedral, twist and section, in a table from root to tip; the breaks can also be
+  dragged along the span in the picture. The airliner and the sailplane are built that way.
 - **Your own models:** STL, OBJ and GLB/glTF with their material colours, SVG outlines and `.dat` sections. Drop the file on the
   window: a model takes the place of an unchanged preset, or else stands beside the other objects; a `.dat` becomes the section of
   the selected wing.
 - **Pictures of the flow:** shaded smoke shed from the surfaces, a bending grid of air, streamlines, surface dye, section planes,
   surface pressure, skin friction with friction lines (the "oil flow" picture) and force arrows, in three colour schemes (one is safe for colour-blind viewers).
+  Section planes show speed, pressure, vorticity, helicity (how much the air turns about its own way) or the Q-criterion (where rotation outweighs strain).
+- **Rain and dust (key P):** rain, cloud droplets, sand or snow that do not follow the air exactly, with real drag and gravity for the real size and
+  speed you enter. "Catch" on the surface shows where they strike (cloud droplets: where a wing would ice up), the measurement panel how many.
+  "Follow a particle" draws the way of one beside that of weightless air, with speed and pressure along it.
+- **Propellers and helicopter rotors:** diameter, blades, chord, pitch or twist, and rotation. Blade elements give thrust, power, efficiency
+  and, for a helicopter of the mass you enter, the power over speed; the program finds the blade angles by itself. The flow gets that thrust
+  and swirl as a disc, so you see the slipstream speed up, contract and turn, and what it does to a wing behind it.
+- **Compare two designs (key C):** freezes the present design as B and shows its flow beside the one you go on editing, with the same
+  wind, angle, camera and cells; the differences stand in the measurement panel, each from one source.
 - **Fast analysis (key A):** CL, CD, L/D, Cm, polars, span loading and stability of wings within seconds, from classical methods, shown
   as plots and in 3D on the wing. This is where to look for numbers. "Keep this curve" compares the polars of up to four wings.
 - **Section editor:** nodes and Bézier handles, flap, thickness, camber, trailing edge gap and blending with another section; saves `.dat`.
 - **Timeline:** key frames for objects and control surfaces; the motion is part of the simulation.
 - **Export:** polars and span loading as CSV, section polars also in the text format of XFOIL and XFLR5.
+  A wing goes out as a CSV table or as a plane of XFLR5 (XML with its `.dat` sections), and such a plane opens here; flaps are not part of that
+  format. We checked the files by reading them back and against a plane that XFLR5 had read, not by opening a wing with breaks in XFLR5 itself.
 - **Camera path and video** at 1080p60 (needs `ffmpeg`).
 - **Scene files (`.k3d`)** keep the angles, Reynolds number, real size and speed, mass, centre of gravity and camera path with the
   objects, and undo covers all of them.
@@ -63,6 +75,14 @@ cargo run --release -p kutta3d
 
 ![The fast analysis drawn on an airliner](docs/hizli-hesap.jpg)
 
+![A propeller in front of a wing, with the suction of the washed part in deeper blue, and a helicopter in forward flight](docs/rotor.jpg)
+
+![A sailplane of three panels, with the table of its stations](docs/planor.jpg)
+
+![Two designs side by side: the same wing without and with winglets](docs/karsilastirma.jpg)
+
+![Rain on a car; the bright places catch most of it](docs/yagmur.jpg)
+
 ![An imported aircraft model](docs/ucak.jpg)
 
 ## Keys
@@ -73,9 +93,9 @@ cargo run --release -p kutta3d
 | N | single step while paused | F | frame the model |
 | . | reset the flow | 1 / 3 / 7 | side / rear / top view |
 | Arrows | angle of attack | V | quantity on the section plane |
-| [ ] | wind speed | Q / H / S / B / D | smoke / air grid / streamlines / smoke lines / dye |
+| [ ] | wind speed | Q / H / P / S / B / D | smoke / air grid / rain and dust / streamlines / smoke lines / dye |
 | Tab | next NACA section | L | play the animation |
-| A | analysis window | F1 / F11 | help / full screen |
+| A / C | analysis window / compare two designs | F1 / F11 | help / full screen |
 
 Mouse: left button turns, right button pans, wheel zooms. Command line: `kutta3d --help`.
 
@@ -101,7 +121,21 @@ another program of the same kind and not an experiment:
 | Lifting line, six wings, using XFLR5's section polars | CL within 0.0035, CD within 0.00025 |
 | Vortex lattice, rectangular NACA 2412 wing, 5° | CL 0.526 / 0.524, CD 0.0219 / 0.0214 |
 
-Weakest at deep stall below Re 2e5. Not compared: aircraft with a tail, stability, the lattice on swept wings. Fuselages are not counted.
+Propellers and rotors: blade elements with momentum theory, forward flight after Glauert and Drees. Compared with measurements:
+
+| Case | Thrust | Power or torque |
+|---|---|---|
+| Propeller of NACA Report 640, 10 ft, entered with its few numbers here, advance ratio 0.2 to 0.6 | 12% high to 2% low | 4% high to 9% low |
+| Hover, slender blades (NACA TN 626, chord over radius 0.07) | 15-26% high | 1-20% high |
+| Hover, NACA TN 2474, solidity 0.05 | within 9% | |
+| Hover, short wide blades (Caradonna and Tung, chord over radius 1/6) | 30-44% high | |
+| H-34 rotor in fast forward flight (NASA TN D-4632), at the measured thrust | blade angle within 0.5° (rms) | |
+
+So take thrust as good to about 10% in forward flight, 15 to 25% too high in hover, and more than that for short wide blades; the program says so from a chord of 1/8 of the radius on. Near the end of
+the thrust curve the differences are larger. Weak: the vortex ring state, retreating blade stall (the warning comes late), blades below Re 50 000.
+Drag area, tail rotor power and engine power of a helicopter are assumptions that you can change. Ground effect is not in the numbers.
+
+Sections are weakest at deep stall below Re 2e5. Not compared: aircraft with a tail, stability, the lattice on swept wings. Fuselages are not counted.
 
 ### Flow simulation
 
@@ -109,16 +143,33 @@ A D3Q19 lattice-Boltzmann solver on the GPU. No constant was tuned to match a re
 
 | Case | Expected | Measured |
 |---|---|---|
-| Cylinder shedding frequency (Strouhal), Re 200 | 0.197 | 0.199 |
-| Rectangular wing, CL slope per radian, 24 / 32 / 44 cells per chord | 4.53 | 4.02 / 4.09 / 4.51 |
+| Cylinder shedding frequency (Strouhal), Re 200 | 0.197 | 0.198 |
+| Rectangular wing, CL slope per radian, 24 / 32 / 44 cells per chord | 4.53 | 4.02 / 4.08 / 4.49 |
 | Same wing, drag other than induced | 0.013-0.019 | 0.043 / 0.038 / 0.035 |
-| Sphere drag, Re 1e5, laminar boundary layer | 0.47 | 0.46-0.51 |
+| Sphere drag, Re 1e5, laminar boundary layer, 24 / 32 cells across, mean of six places on the grid | 0.47 | 0.44 / 0.48 |
 | Sphere drag, Re 1e6, turbulent boundary layer | 0.15 | 0.08-0.10 |
-| Cube drag, Re 1e5 | 1.05 | 0.90 |
-| Skin friction of a plate, 1000 Cf at Re_x 6e5, turbulent (Schultz-Grunow), 48 / 96 cells | 3.98 | 3.92 / 4.13 |
-| The same at Re_x 600, laminar and resolved (Blasius), 48 / 96 cells | 27.1 | 28.1 / 29.8 |
-| The same at Re_x 6e4 with the laminar option, 48 / 96 cells | 2.71 | 0.72 / -0.08 |
+| Cube drag, Re 1e5 | 1.05 | 0.89 |
+| Skin friction of a plate, 1000 Cf at Re_x 6e5, turbulent (Schultz-Grunow), 48 / 96 cells | 3.98 | 3.92 / 4.12 |
+| The same at Re_x 600, laminar and resolved (Blasius), 48 / 96 cells | 27.1 | 28.1 / 29.7 |
+| The same at Re_x 6e4 with the laminar option, 48 / 96 cells | 2.71 | 0.73 / -0.07 |
+| Air behind a propeller disc, speed over the wind, for a thrust of 0.2 / 1 / 3 times the dynamic pressure on the disc (momentum theory) | 1.10 / 1.41 / 2.00 | 1.09 / 1.40 / 1.99 |
 
+Rain and dust: share of the particles flying towards a body that strikes it, for K = Stokes number on the radius. The reference is the exact
+potential flow with the same drag law, integrated separately on the processor with the inlet as near as in the tunnel; beside it the usual fits to the curves of Langmuir and
+Blodgett (1946). Measured with 26 cells across the cylinder and 32 across the sphere, in the simulated flow at Re 1e5:
+
+| K | 0.35 | 0.6 | 1 | 2 | 5 | 20 |
+|---|---|---|---|---|---|---|
+| Cylinder, reference | 0.103 | 0.243 | 0.395 | 0.595 | 0.796 | 0.941 |
+| Cylinder, Langmuir-Blodgett | 0.093 | 0.216 | 0.380 | 0.560 | 0.761 | 0.927 |
+| Cylinder, measured | 0.097 | 0.240 | 0.397 | 0.601 | 0.800 | 0.942 |
+| Sphere, reference | 0.144 | 0.298 | 0.458 | 0.655 | 0.834 | 0.954 |
+| Sphere, Langmuir-Blodgett | 0.170 | 0.298 | 0.444 | 0.640 | 0.826 | 0.952 |
+| Sphere, measured | 0.125 | 0.280 | 0.443 | 0.644 | 0.829 | 0.953 |
+
+- **Rain and dust:** a drop of 1 mm falls at 3.82 m/s in still air (measured in nature: 4.03). Near K = 0.2, where hardly anything strikes, the catch is a
+  guess (cylinder 0.026 instead of 0.014). Thin noses are coarser: the default wing at 4° catches 20-22% of cloud droplets with 20 to 47 cells per chord,
+  with no experiment to compare. Particles count as points, do not splash off or freeze, and the ice does not change the shape.
 - **Lift** is a fair estimate from about 32 cells per chord.
 - **Drag** of wings comes out about twice too high, because the thin nose is not resolved. For wings in attached flow the program
   therefore shows the drag of the fast analysis.
@@ -127,16 +178,19 @@ A D3Q19 lattice-Boltzmann solver on the GPU. No constant was tuned to match a re
   its layer separates by mistake. On wings the friction of the fast analysis is the better one.
 - The laminar sphere agrees partly because two errors cancel: too little pressure drag, too much friction. The table was measured in
   a wide tunnel. In the program the walls are nearer and raise the value, so scenes without a wing get twice the free space of a wing:
-  the sphere then reads 0.62-0.68 (0.73 with the space of a wing) and the preset cylinder 1.07-1.14 (1.48). The number of cells and the
+  the sphere then reads 0.62-0.68 (0.74 with the space of a wing) and the preset cylinder 1.07-1.14 (1.45). The number of cells and the
   speed stay the same, with fewer cells along the body (37 instead of 65 for the sphere).
 - **Stall** is qualitative. At 40° the lift goes on falling for about 20 chord passages, and "Measurement settled" waits for that; a flow
   that sways by itself gets an average with its spread instead.
 - **Coarse models:** a whole airliner has 16 cells per chord at 8 million cells. Below 32 cells per chord (24 along other bodies) the
   program does not show the simulated CD and L/D and says why.
-- **Propeller:** the solver allows a tip speed of about 1.35 times the wind. At that pace no blade angle from 22° to 60° gave thrust, so
-  the preset is a windmilling propeller.
+- **Propellers and rotors:** the blades are drawn, not simulated. The flow gets the calculated thrust and swirl spread over the disc, so there are no
+  single blades or tip vortices in it (the spirals of smoke leave the drawn blade tips), and what a body does to the inflow of the rotor is not
+  given back to the blades. In the program the slipstream was within 2% of the speed that belongs to the thrust on screen. The rotor needs a
+  radius of 6 cells, better 12. In hover the tunnel keeps a light wind of a tenth of the induced speed, because the solver needs one; colours and
+  coefficients then refer to the speed of the air that the rotor moves. A rotor that nearly stops the wind acts with a part of its drag only.
 
-Repeat the checks with `cargo run --release -p k3d-sim --example validate` and `cargo run --release -p k3d-aero --example foil_compare`.
+Repeat the checks with `cargo run --release -p k3d-sim --example validate`, `cargo run --release -p k3d-render --example catch` and `cargo run --release -p k3d-aero --example foil_compare` (`rotor_compare` for rotors).
 
 ## Tested on
 
@@ -165,4 +219,5 @@ Details are in [DESIGN.md](DESIGN.md). Tests: `cargo test --release` (some need 
 [MIT](LICENSE). The original kutta is MIT licensed as well (Copyright (c) 2026 Cesar Gimenes, [LICENSE-kutta](LICENSE-kutta)).
 The aircraft in the pictures is the NASA Common Research Model with a fin added by us; the car is
 [DrivAerML](https://huggingface.co/datasets/neashton/drivaerml) (Ashton et al., CC BY-SA 4.0, simplified). Neither is part of this
-repository. The numbers in `validation/xflr5` were produced with XFLR5 6.61; no code was taken from it.
+repository. The numbers in `validation/xflr5` were produced with XFLR5 6.61; no code was taken from it. The measured rotors in
+`crates/aero/examples/rotor_data` are from reports of NACA and NASA, named there.

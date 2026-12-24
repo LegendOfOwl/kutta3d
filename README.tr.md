@@ -37,22 +37,26 @@ cargo run --release -p kutta3d
 
 ## Neler yapar
 
-- **Parametrik kanat:** NACA 4/5 haneli kesit, açıklık, sivrilme, ok açısı, burulma, dihedral, uç kanatçığı, flap ve kanatçık. Her kanat tek bir trapezdir (kök ve uç); açıklık boyunca birkaç parçadan oluşan kanat kurulamaz.
+- **Parametrik kanat:** NACA 4/5 haneli kesit, açıklık, sivrilme, ok açısı, burulma, dihedral, uç kanatçığı, flap ve kanatçık. "Ara kesit ekle" kanadı bölümlere ayırır (en çok yedi). Kökten uca bir tabloda her kesitin yeri, veteri, ok açısı, dihedrali, burulması ve kesiti ayrı girilir; ara kesitler görüntüde de açıklık boyunca sürüklenir. Yolcu uçağı ve planör böyle kuruldu.
 - **Model yükleme:** STL, OBJ, GLB/glTF; SVG çizimi ve `.dat` kesiti; orijinal projenin `.afoil` sahneleri. Dosyayı pencereye sürüklemek yeterli: model, değiştirilmemiş hazır sahnenin yerine geçer, yoksa öteki nesnelerin yanına konur; kanat seçiliyken bırakılan `.dat` onun kesiti olur. GLB ve OBJ modelleri malzeme renkleriyle gelir (cam, lastik, gövde); "Kendi renkleri" kapatılırsa tek renk olur. Dokular saklanmaz, yerlerine ortalama renkleri kullanılır.
-- **Hazır sahneler:** kanat, delta kanat, uç kanatçıklı kanat, yolcu uçağı, otomobil, küre, silindir, rüzgârla dönen pervane, hareketli flap ve kedi.
+- **Hazır sahneler:** kanat, delta kanat, uç kanatçıklı kanat, yolcu uçağı, planör, otomobil, küre, silindir, rüzgârla dönen pervane, hareketli flap ve kedi.
 - **Görüntü:** yüzeylerden salınıp akışla taşınan gölgeli duman (opaklığı ayarlanır), girdap buharı, yüzey boyası (bir milyon tanecik), duman çizgileri, akım çizgileri, kesit düzlemleri, yüzey basıncı, yüzey sürtünmesi ve sürtünme çizgileri (tüneldeki yağ boyası görüntüsü), kuvvet okları.
 - **Hava ızgarası (H tuşu):** havaya çizilmiş kare ızgara akışla taşınır ve bükülür. Üstten geçen parça arka kenara daha erken varır: hava "iki yanda aynı anda buluşmaz". Dikey, yatay (uç girdaplarını gösterir) veya ikisi birden. Film planı örneği: [docs/film-hava-izgarasi.json](docs/film-hava-izgarasi.json).
+- **Kesit düzlemleri:** hız, basınç, girdaplılık, helisellik (hava kendi yolu çevresinde ne kadar dönüyor) veya Q ölçütü (dönmenin ezilmeye baskın olduğu yer). V tuşu sırayla gezer.
+- **Yağmur ve toz (P tuşu):** havaya tam uymayan yağmur, bulut damlacığı, kum veya kar. Sürüklenmeleri ve düşüşleri, girilen gerçek boyut ve hızdan hesaplanır. Yüzeyde "Birikme" nereye çarptıklarını (bulut damlacığında kanadın buzlanacağı yeri), ölçüm paneli ne kadarının çarptığını gösterir. "Bir parçacığı izle" bir parçacığın yolunu, onunla bırakılan ağırlıksız havanınkiyle birlikte çizer; hız ve basınç grafiği ölçüm panelinde çıkar.
 - **Kamera ve video:** Görünüm > Kamera bölümünde sayısal konum, anahtar kareli kamera yolu ve 1080p60 video kaydı (bilgisayarda `ffmpeg` gerekir).
 - **Renkler:** Görünüm sekmesinde tek seçim. Standart, kırmızı-mavi veya eşit adımlı (renk körlüğünde de ayırt edilir). Yüzeye, kesit düzlemlerine, akım çizgilerine, dumana, boyaya ve panel yüklerine birlikte uygulanır.
 - **Kesit düzenleyici:** düğüm ve Bézier tutamaçları, kalemle çizim, kesiti iki parçaya ayırma. "Kesiti değiştir": flap, kalınlık, kamburluk, firar kenarı ve başka bir NACA kesitiyle karışım. Kesit `.dat` olarak kaydedilir.
 - **Zaman çizelgesi:** nesnelere ve kumanda yüzeylerine anahtar kare; hareket akış sürerken hesaplanır.
 - **Türbülans:** gelen havanın dalgalanması ayarlanır (varsayılan %1). 0 seçilirse akış düşük açılarda tamamen durulabilir.
 - **Yüzey akışı (Tünel sekmesi):** otomatik, türbülanslı veya laminer. Otomatik seçim yalnız küre, elipsoit ve silindirden oluşan sahnelerde, Re 300 000'in altında laminerdir. Sahneyle birlikte saklanır.
+- **Pervane ve helikopter rotoru:** çap, pal sayısı, veter, hatve ya da burulma ve devir girilir. Pal elemanı hesabı itkiyi, gücü ve verimi verir; helikopterde kütleyi girince hıza göre güç eğrisi çıkar, pal açılarını program bulur. Akışa bu itki ve dönme bir disk olarak verilir: izin hızlandığı, daraldığı, döndüğü ve arkasındaki kanada etkisi görülür.
+- **İki tasarımı karşılaştır (C tuşu):** tasarımın şimdiki hâlini B olarak dondurur, akışını düzenlemeye devam ettiğin A'nın yanında gösterir. Rüzgâr, açı, kamera ve hücre boyu ikisinde aynıdır. Farklar ölçüm panelinde durur, her satır tek bir kaynaktandır.
 - **Hızlı hesap (Analiz penceresi, A tuşu):** kanat ve kesit için saniyeler içinde CL, CD, L/D, Cm, açıklık dağılımı, polarlar ve stabilite. Akış simülasyonundan ayrı, klasik yöntemlerle hesaplanır; kanatlarda sayı gerekiyorsa buna bak. "Bu eğriyi sakla" ile dört kanada kadar polar üst üste karşılaştırılır.
 - **Sahne dosyası (`.k3d`):** nesnelerle birlikte açıyı, yan kaymayı, Re'yi, gerçek boyut ve hızı, kütleyi, ağırlık merkezini ve kamera yolunu saklar. Geri al hepsini kapsar.
 - **Hızlı hesap kanadın üzerinde:** panel yükleri, toplam kuvvetler, açıklık boyunca kaldırma ve sürükleme, aşağı akım, türbülansa geçiş ve denge noktaları 3B görüntüde; her biri Analiz penceresinden veya Görünüm sekmesinden açılır.
 - **Ölçümler:** CL, CD, moment, basınç merkezi, açıklık boyunca yük, otomatik polar taraması, CSV. Her sayının kaynağı yanında yazar: yalnız kanattan oluşan bir modelde ve tutunmuş akışta büyük CD ve L/D hızlı hesaptan, diğer her şey simülasyondan gelir.
-- **Dışa aktarma:** Analiz penceresinden kanat poları, açıklık dağılımı ve kesit polarları CSV olarak; kesit polarları ayrıca XFOIL ve XFLR5'in metin biçiminde.
+- **Dışa aktarma:** Analiz penceresinden kanat poları, açıklık dağılımı ve kesit polarları CSV olarak; kesit polarları ayrıca XFOIL ve XFLR5'in metin biçiminde. Seçili kanat, Dosya menüsünden CSV tablosu ya da XFLR5 uçağı (XML ve `.dat` kesitleri) olarak yazılır; XFLR5'ten alınan uçak XML'i de burada açılır. Kumanda yüzeyleri bu biçime girmez. Dosyalar geri okunarak ve XFLR5'in daha önce okuduğu bir uçakla karşılaştırılarak sınandı; ara kesitli bir kanat XFLR5'in kendisinde açılıp denenmedi.
 
 ![Kürenin çevresinde bükülen hava](docs/kure.jpg)
 
@@ -61,6 +65,14 @@ cargo run --release -p kutta3d
 ![Analiz penceresinde kanat karşılaştırma](docs/analiz.jpg)
 
 ![Hızlı hesabın kanat üzerinde gösterimi](docs/hizli-hesap.jpg)
+
+![Kanat önünde pervane, izin yıkadığı yer daha koyu mavi; ileri uçan helikopter](docs/rotor.jpg)
+
+![Üç bölümlü kanadıyla planör ve kesit tablosu](docs/planor.jpg)
+
+![İki tasarım yan yana: aynı kanat, uç kanatçıksız ve kanatçıklı](docs/karsilastirma.jpg)
+
+![Otomobile yağan yağmur; parlak yerler en çok damla alan yerler](docs/yagmur.jpg)
 
 ![Yüklenmiş bir uçak modeli](docs/ucak.jpg)
 
@@ -76,7 +88,7 @@ cargo run --release -p kutta3d
 | Oklar | hücum açısı | V | kesit düzleminin alanı |
 | [ ] | rüzgâr hızı | D / S / B / Q | boya / akım çizgileri / duman çizgileri / duman |
 | Tab | sıradaki NACA kesiti | L | animasyonu oynat |
-| A | analiz penceresi | H | hava ızgarası |
+| A / C | analiz penceresi / iki tasarımı karşılaştır | H / P | hava ızgarası / yağmur ve toz |
 | Ctrl+Z / Ctrl+Y | geri al / yinele | F1 / F11 | yardım / tam ekran |
 
 Fare: sol tuşla döndür, sağ tuşla kaydır, tekerlekle yaklaş.
@@ -99,19 +111,36 @@ büyük sayıların yanında Re yazar ve bir tuş tüneli gerçek Re'ye, ızgara
 
 | Durum | Beklenen | Ölçülen |
 |---|---|---|
-| Küre sürüklemesi, Re 100 | 1,09 | %2-5 yüksek |
-| Küre sürüklemesi, Re 300 | 0,66 | %2-6 yüksek |
-| Silindirin girdap frekansı (Strouhal), Re 200 | 0,197 | 0,199 |
-| Dikdörtgen kanat, CL eğimi (radyan başına), veterde 24 / 32 / 44 hücre | 4,53 | 4,02 / 4,09 / 4,51 |
+| Küre sürüklemesi, Re 100 | 1,09 | %3-5 yüksek |
+| Küre sürüklemesi, Re 300 | 0,66 | %1-4 yüksek |
+| Silindirin girdap frekansı (Strouhal), Re 200 | 0,197 | 0,198 |
+| Dikdörtgen kanat, CL eğimi (radyan başına), veterde 24 / 32 / 44 hücre | 4,53 | 4,02 / 4,08 / 4,49 |
 | Aynı kanat, indüklenen dışındaki sürükleme, 24 / 32 / 44 hücre | 0,013-0,019 | 0,043 / 0,038 / 0,035 |
 | NACA 2412 sıfır kaldırma açısı | -2,07° | -1,96° |
-| Küp sürüklemesi, Re 1e5 | 1,05 | 0,90 |
-| Levhada yüzey sürtünmesi, 1000 Cf, Re_x 6e5, türbülanslı (Schultz-Grunow), 48 / 96 hücre | 3,98 | 3,92 / 4,13 |
-| Aynısı, Re_x 600, laminer ve çözünürlük yeterli (Blasius), 48 / 96 hücre | 27,1 | 28,1 / 29,8 |
-| Aynısı, Re_x 6e4, laminer seçenekle, 48 / 96 hücre | 2,71 | 0,72 / -0,08 |
-| Küre sürüklemesi, Re 1e5, laminer sınır tabaka, çapta 24 / 32 hücre | 0,47 | 0,46 / 0,51 |
+| Küp sürüklemesi, Re 1e5 | 1,05 | 0,89 |
+| Levhada yüzey sürtünmesi, 1000 Cf, Re_x 6e5, türbülanslı (Schultz-Grunow), 48 / 96 hücre | 3,98 | 3,92 / 4,12 |
+| Aynısı, Re_x 600, laminer ve çözünürlük yeterli (Blasius), 48 / 96 hücre | 27,1 | 28,1 / 29,7 |
+| Aynısı, Re_x 6e4, laminer seçenekle, 48 / 96 hücre | 2,71 | 0,73 / -0,07 |
+| Küre sürüklemesi, Re 1e5, laminer sınır tabaka, çapta 24 / 32 hücre, ızgarada altı konumun ortalaması | 0,47 | 0,44 / 0,48 |
 | Küre sürüklemesi, Re 1e6, türbülanslı sınır tabaka, 24 / 32 hücre | 0,15 | 0,10 / 0,08 |
+| Pervane diskinin arkasında hız / rüzgâr, itki diskteki dinamik basıncın 0,2 / 1 / 3 katıyken (momentum kuramı) | 1,10 / 1,41 / 2,00 | 1,09 / 1,40 / 1,99 |
 
+Yağmur ve toz: cisme doğru gelen parçacıkların çarpan payı. K, yarıçapa göre Stokes sayısı. Başvuru, aynı sürükleme yasasıyla tam potansiyel akışta
+işlemcide ayrıca hesaplandı, giriş tüneldeki kadar yakın; yanında Langmuir ve Blodgett'in (1946) eğrilerine yaygın kullanılan uyarlama var. Ölçülen,
+simülasyonun akışında, Re 1e5'te, silindirde çapta 26, kürede 32 hücreyle:
+
+| K | 0,35 | 0,6 | 1 | 2 | 5 | 20 |
+|---|---|---|---|---|---|---|
+| Silindir, başvuru | 0,103 | 0,243 | 0,395 | 0,595 | 0,796 | 0,941 |
+| Silindir, Langmuir-Blodgett | 0,093 | 0,216 | 0,380 | 0,560 | 0,761 | 0,927 |
+| Silindir, ölçülen | 0,097 | 0,240 | 0,397 | 0,601 | 0,800 | 0,942 |
+| Küre, başvuru | 0,144 | 0,298 | 0,458 | 0,655 | 0,834 | 0,954 |
+| Küre, Langmuir-Blodgett | 0,170 | 0,298 | 0,444 | 0,640 | 0,826 | 0,952 |
+| Küre, ölçülen | 0,125 | 0,280 | 0,443 | 0,644 | 0,829 | 0,953 |
+
+- **Yağmur ve toz:** 1 mm'lik damla durgun havada 3,82 m/s ile düşer (doğada ölçülen 4,03). Neredeyse hiçbir şeyin çarpmadığı K = 0,2 civarında sonuç
+  güvenilmez (silindirde 0,014 yerine 0,026). İnce burunlar daha kabadır: varsayılan kanat 4°'de, veterde 20 ile 47 hücre arasında bulut damlacıklarının
+  %20-22'sini tutar; karşılaştıracak deney yok. Parçacıklar nokta sayılır, sıçramaz ve donmaz, buz kanadın biçimini değiştirmez.
 - **Kaldırma:** veter boyunca 32 hücreden sonra kullanılabilir bir tahmin. Eğim yaklaşık %10 düşük kalır, tek bir açıdaki
   değer ±0,06 oynayabilir. Tünel duvarları kaldırmayı bir miktar artırır.
 - **Simülasyonun sürüklemesi ve L/D'si:** değer olarak kullanılmaz; kanatta bu yüzden hızlı hesabınki öne çıkar. Kanatta yaklaşık iki kat yüksek çıkar; fazlalık
@@ -123,16 +152,19 @@ büyük sayıların yanında Re yazar ve bir tuş tüneli gerçek Re'ye, ızgara
   Kendiliğinden dalgalanan akışta onun yerine ortalama ve oynama payı yazar.
 - **Karmaşık modeller:** yolcu uçağının veterine 8 milyon hücrede yalnızca 16 hücre düşer. Veterde 32 hücrenin (kanat dışı cisimlerde boyda 24)
   altında program simülasyonun CD ve L/D'sini göstermez, nedenini yazar.
-- **Pervane:** çözücü kanat ucunun rüzgârın yaklaşık 1,35 katından hızlı dönmesine izin vermez. Bu hızda 22° ile 60° arasındaki hiçbir
-  hatve itki vermedi; hazır sahne bu yüzden rüzgârla dönen bir pervanedir.
+- **Pervane ve rotor:** pallar çizilir, simüle edilmez. Akış, hesaplanan itki ve dönmeyi diske yayılmış olarak alır; tek tek pallar ve uç girdapları
+  içinde yoktur (duman sarmalları çizilen pal uçlarından çıkar). Bir cismin rotora gelen havada yaptığı değişiklik pallara geri verilmez. Programda
+  iz hızı, ekrandaki itkiye karşılık gelen hızın %2'si içinde çıktı. Rotorun yarıçapı en az 6, iyisi 12 hücre olmalı. Askıda tünelde indüklenen
+  hızın onda biri kadar hafif bir rüzgâr kalır, çünkü çözücü bunu ister; renkler ve katsayılar o zaman rotorun ürettiği akımın hızına göredir.
+  Rüzgârı neredeyse durduran bir rotorun freninin yalnız bir kısmı akışa verilir.
 - **Yüzey sürtünmesi:** simülasyonunki duvar yasasından gelir ve ilk hücrenin yüzeyden yüksekliğine bağlıdır: tek konumda %30 sapabilir, dört
   konumun ortalaması %10 içinde kalır. Laminer seçenek yalnız yuvarlak cisimler içindir; düz levhada sınır tabaka yanlışlıkla ayrılır. Kanatlarda hızlı hesabın sürtünmesi daha doğrudur.
 - **Yuvarlak cisimler:** tablodaki küre değerleri geniş bir tünelde ölçüldü. Programda duvarlar yakındır ve değeri büyütür. Çevre payı bu yüzden
-  kanatsız sahnelerde kendiliğinden 2'dir: laminer kürede Re 1e5'te 0,62-0,68 okunur (pay 1 iken 0,73), hazır silindirde 1,07-1,14
-  (pay 1 iken 1,48). Hücre sayısı ve hız aynı kalır, boya düşen hücre azalır (kürede 65 yerine 37). Türbülanslı seçenekte kürenin arkasındaki iz dar ve sakindir.
+  kanatsız sahnelerde kendiliğinden 2'dir: laminer kürede Re 1e5'te 0,62-0,68 okunur (pay 1 iken 0,74), hazır silindirde 1,07-1,14
+  (pay 1 iken 1,45). Hücre sayısı ve hız aynı kalır, boya düşen hücre azalır (kürede 65 yerine 37). Türbülanslı seçenekte kürenin arkasındaki iz dar ve sakindir.
 
 Tabloyu kendin üretmek için: `cargo run --release -p k3d-sim --example validate` (tamamı birkaç dakika sürer).
-Tek bir örnek için sonuna adını ekle: `-- cylinder`, `-- wing32`, `-- sphere`.
+Tek bir örnek için sonuna adını ekle: `-- cylinder`, `-- wing32`, `-- sphere`. Yağmur ve toz tablosu: `cargo run --release -p k3d-render --example catch`.
 
 ### Hızlı hesap
 
@@ -147,12 +179,26 @@ işi yapan XFLR5 6.61 ile karşılaştırıldı. Bu, deneyle değil başka bir p
 | Girdap ağı, dikdörtgen NACA 2412 kanat, 5° | CL 0,526 / 0,524, CD 0,0219 / 0,0214 |
 | Aynı kanat, 14°'ye kadar | CL en çok 0,011, CD en çok 0,0046 |
 
-- **En zayıf yeri:** düşük Reynolds sayısında (1e5-2e5) derin perdövites.
+Pervane ve rotor: momentum kuramıyla pal elemanları, ileri uçuşta Glauert ve Drees. Ölçümlerle karşılaştırma:
+
+| Durum | İtki | Güç veya tork |
+|---|---|---|
+| NACA Report 640 pervanesi, 10 ft, buradaki birkaç sayıyla girildi, ilerleme oranı 0,2-0,6 | %12 yüksek ile %2 düşük arası | %4 yüksek ile %9 düşük arası |
+| Askı, ince uzun pal (NACA TN 626, veter/yarıçap 0,07) | %15-26 yüksek | %1-20 yüksek |
+| Askı, NACA TN 2474, doluluk 0,05 | %9 içinde | |
+| Askı, kısa ve geniş pal (Caradonna ve Tung, veter/yarıçap 1/6) | %30-44 yüksek | |
+| H-34 rotoru, hızlı ileri uçuş (NASA TN D-4632), ölçülen itkide | pal açısı 0,5° içinde (rms) | |
+
+Yani itkiyi ileri uçuşta yaklaşık %10 doğru, dururken %15-25, kısa ve geniş palda daha da fazla say; veter yarıçapın 1/8'ini geçince program bunu yazar. Eğrinin ucunda, itki biterken fark büyür.
+Zayıf yerler: girdap halkası, geri giden palda kopma (uyarı geç gelir), Re 50 000'in altındaki pallar. Helikopterin sürükleme alanı, kuyruk rotoru payı
+ve motor gücü değiştirilebilen varsayımlardır. Zemin etkisi bu sayılarda yoktur.
+
+- **En zayıf yeri:** kesitte düşük Reynolds sayısında (1e5-2e5) derin perdövites.
 - **Kaldırma çizgisi karşılaştırması:** XFLR5'in kendi kesit polarları kullanılarak yapıldı, yalnızca kanat yöntemini sınar.
 - **Ok açılı kanat:** Cm yaklaşık %5 farklı, nedeni bulunamadı. Girdap ağı ok açılı kanatta karşılaştırılmadı.
 - **Karşılaştırılmayanlar:** kuyruklu uçak, stabilite değerleri, gövdenin etkisi.
 
-Kendin üretmek için `cargo run --release -p k3d-aero --example foil_compare` (kanatlar için `wing_compare`). XFLR5 verisi `validation/xflr5` klasöründedir.
+Kendin üretmek için `cargo run --release -p k3d-aero --example foil_compare` (kanatlar için `wing_compare`, rotorlar için `rotor_compare`). XFLR5 verisi `validation/xflr5` klasöründedir.
 
 ## Nasıl çalışır
 
@@ -160,7 +206,7 @@ Kendin üretmek için `cargo run --release -p k3d-aero --example foil_compare` (
 |---|---|
 | `crates/geom` | kesitler, kanat örme, model yükleme, işaretli mesafe alanı, sahne dosyaları |
 | `crates/sim` | GPU'da D3Q19 Lattice-Boltzmann çözücü: özyinelemeli düzenlileştirme, LES, duvar modeli, ara değerli duvarlar |
-| `crates/aero` | hızlı hesap: kesit çözücüsü, kaldırma çizgisi, girdap ağı, stabilite |
+| `crates/aero` | hızlı hesap: kesit çözücüsü, kaldırma çizgisi, girdap ağı, stabilite, pervane ve rotor |
 | `crates/render` | ekran dışı 3B görüntüleme |
 | `crates/app` | pencere, düzenleyici, zaman çizelgesi |
 
@@ -181,3 +227,4 @@ Program ilk açılışta kartı ölçüp uygun çözünürlüğü seçer; Tünel
 dosyasındadır. Resimlerdeki uçak NASA Common Research Model'dir (dikey kuyruk eklendi), otomobil
 [DrivAerML](https://huggingface.co/datasets/neashton/drivaerml) (Ashton ve ark., CC BY-SA 4.0, sadeleştirildi). İkisi de bu
 depoda değildir. `validation/xflr5` içindeki sayılar XFLR5 6.61 ile üretildi; XFLR5'ten kod alınmadı.
+`crates/aero/examples/rotor_data` içindeki rotor ölçümleri NACA ve NASA raporlarındandır, kaynakları orada yazar.

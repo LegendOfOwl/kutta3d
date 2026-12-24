@@ -1,6 +1,7 @@
 use glam::{Mat4, Vec3, vec3};
 use k3d_geom::mesh::{Material, TriMesh};
 use k3d_geom::scene::{BakeCache, DomainParams, EmbeddedMesh, Key, Object, Pose, Scene, Shape, SurfaceFlow};
+use k3d_geom::rotor::RotorParams;
 use k3d_geom::wing::{Control, WingParams};
 use k3d_geom::{afoil, mesh, presets, profile::Profile, svg, wing};
 use std::path::Path;
@@ -77,14 +78,18 @@ fn every_preset_builds_and_round_trips() {
         // A thin control has no interior on a grid coarser than itself.
         let parts = s.build(if name == "delta" { 0.015 } else { 0.04 }, &mut BakeCache::default());
         assert_eq!(parts.len(), s.part_count());
-        assert!(parts.iter().all(|p| p.sdf.data.iter().any(|d| *d < 0.0)), "{name}: a part has no inside");
+        let solid = |p: &&k3d_geom::types::Part| s.objects[p.object].shape.is_solid();
+        assert!(parts.iter().filter(solid).all(|p| p.sdf.data.iter().any(|d| *d < 0.0)), "{name}: a part has no inside");
         assert_eq!(Scene::from_json(&s.to_json()).unwrap(), s, "{name}");
     }
     assert!(presets::get("nope").is_none());
     for name in ["wing", "delta", "winglet", "airliner", "car", "sphere", "cylinder", "neko", "flap_demo"] {
         assert!(presets::get(name).unwrap().is_symmetric(0.0), "{name}");
     }
-    assert!(!presets::get("propeller").unwrap().is_symmetric(0.0));
+    for name in ["propeller", "propeller_wing", "helicopter"] {
+        // The swirl has no mirror image.
+        assert!(!presets::get(name).unwrap().is_symmetric(0.0), "{name}");
+    }
 }
 
 #[test]
@@ -554,7 +559,7 @@ fn non_finite_shape_inputs_and_overflowing_model_bounds() {
     for shape in [
         Shape::Prism { profile: Profile::default(), chord: 1.0, width: 1.0, round: f32::NAN },
         Shape::Fuselage { length: 1.0, diameter: 1.0, nose: f32::NAN, tail: f32::NAN },
-        Shape::Propeller { diameter: 1.0, blades: 2, chord: 0.2, pitch_deg: f32::NAN, hub: 0.1 },
+        Shape::Rotor(RotorParams { pitch: f32::NAN, chord: f32::INFINITY, taper: f32::NAN, ..Default::default() }),
     ] {
         let pieces = Object::new("shape", shape).build_meshes();
         assert!(!pieces[0].mesh.tri.is_empty());
@@ -652,4 +657,43 @@ fn wing_scene_timings() {
         black_box(black_box(&s).auto_domain(&p));
     }
     println!("wing transforms {transforms:?}, auto_domain {:?}", start.elapsed() / 100);
+}
+
+#[test]
+fn a_rotor_gives_the_scene_its_size_and_is_no_wall() {
+    let s = presets::get("propeller").unwrap();
+    let r = s.reference();
+    assert!(s.is_led_by_rotor() && !r.is_wing && r.chord == 2.0 && (r.area - std::f32::consts::PI).abs() < 1e-5);
+    let parts = s.build(0.04, &mut BakeCache::default());
+    assert!(parts.len() == 1 && parts[0].sdf.data.iter().all(|d| *d > 0.0) && !parts[0].mesh.tri.is_empty());
+    // Two blades span a line, but the box has room for the disc.
+    let d = s.auto_domain(&DomainParams::default());
+    let (lo, hi) = d.bounds();
+    assert!(lo.z < -1.5 && hi.z > 1.5 && d.ref_len == 2.0, "{lo} {hi}");
+    let (lo, hi) = s.bounds().unwrap();
+    assert!((hi - lo).z > 1.99 && (hi - lo).y > 1.99);
+    // A wing leads where there is one; a helicopter counts the area of its bodies.
+    assert!(!presets::get("propeller_wing").unwrap().is_led_by_rotor());
+    let h = presets::get("helicopter").unwrap();
+    let r = h.reference();
+    assert!(h.is_led_by_rotor() && (r.chord - 7.7).abs() < 1e-5 && (0.8..4.0).contains(&r.area), "{r:?}");
+    let (lo, hi) = h.auto_domain(&DomainParams::default()).bounds();
+    assert!(-lo.y > 1.2 * hi.y, "room for the wake below: {lo} {hi}");
+}
+
+#[test]
+fn a_scene_with_the_old_propeller_opens() {
+    let old = r#"{"version":1,"name":"propeller","objects":[{"name":"propeller","shape":{"Propeller":{"diameter":2.0,"blades":3,"chord":0.22,"pitch_deg":22.0,"hub":0.32}},"color":[0.7,0.7,0.7],"visible":true,"base":{"pos":[0.0,0.0,0.0],"rot":[0.0,0.0,0.0],"scale":1.0},"keys":[],"ctl":[],"spin":0.5}],"loop_len":2.0,"ground":false}"#;
+    let s = Scene::from_json(old).unwrap();
+    let Shape::Rotor(p) = &s.objects[0].shape else { panic!() };
+    assert!(p.is_unset() && p.blades == 3 && (p.pitch / p.diameter - 0.95).abs() < 0.01, "{p:?}");
+    assert_eq!(Scene::from_json(&s.to_json()).unwrap(), s);
+    // Rotation and weight change no geometry, the chord does.
+    let key = |f: &dyn Fn(&mut RotorParams)| {
+        let mut o = s.objects[0].clone();
+        let Shape::Rotor(p) = &mut o.shape else { panic!() };
+        f(p);
+        o.geometry_key()
+    };
+    assert!(key(&|p| p.rpm = 900.0) == key(&|p| p.mass = 7.0) && key(&|p| p.chord *= 1.1) != key(&|_| ()));
 }

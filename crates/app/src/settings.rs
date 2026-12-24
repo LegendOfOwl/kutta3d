@@ -140,6 +140,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<ViewSettings>(old.clone()).unwrap().palette, k3d_render::Palette::RedBlue);
         old.as_object_mut().unwrap().remove("palette").unwrap();
         old.as_object_mut().unwrap().remove("air_grid").unwrap();
+        old.as_object_mut().unwrap().remove("drops").unwrap();
         assert_eq!(serde_json::from_value::<ViewSettings>(old).unwrap(), ViewSettings::default());
     }
 }

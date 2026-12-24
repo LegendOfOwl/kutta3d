@@ -6,6 +6,7 @@
 
 use crate::{
     analysis::{FRICTION_POINTS, Report, friction_x},
+    rotor::{BladePoint, RotorReport},
     theme,
 };
 use eframe::egui::Color32;
@@ -108,6 +109,8 @@ struct Built {
     trust: Trust,
     world: Vec<Mat4>,
     visible: Vec<bool>,
+    /// Address of `LatticeView::beside`.
+    beside: usize,
 }
 
 /// Wing of every surface, where the scene still has the wings the report is about.
@@ -121,6 +124,8 @@ struct Fit {
 #[derive(Default)]
 pub struct LatticeView {
     pub report: Option<Arc<Report>>,
+    /// Of the design that this one is compared with: colours and heights have one scale for both.
+    pub beside: Option<Arc<Report>>,
     /// Reynolds number of the real airplane as it is set now.
     pub re: f32,
     pub notes: Notes,
@@ -145,11 +150,11 @@ impl LatticeView {
         }
         let trust = self.judge(seen, &report);
         let Some(Fit { skins: Some(skins), same_scene, .. }) = &self.fit else { return self.clear() };
-        let now = Built { layers: seen.layers, palette: seen.palette, trust, world: seen.world.to_vec(), visible: seen.visible.to_vec() };
+        let now = Built { layers: seen.layers, palette: seen.palette, trust, world: seen.world.to_vec(), visible: seen.visible.to_vec(), beside: self.beside.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize) };
         if known && self.built.as_ref() == Some(&now) {
             return None;
         }
-        let Some((overlay, notes)) = draw(&report, skins, seen, trust, *same_scene) else { return self.clear() };
+        let Some((overlay, notes)) = draw(&report, self.beside.as_deref(), skins, seen, trust, *same_scene) else { return self.clear() };
         self.notes = notes;
         self.built = Some(now);
         self.version += 1;
@@ -238,8 +243,20 @@ fn ink(c: Color32, alpha: f32) -> [f32; 4] {
     [r, g, b, alpha]
 }
 
+/// Strips of every surface.
+fn surfaces(r: &Report) -> Vec<std::ops::Range<usize>> {
+    let count = r.now.as_ref().map_or(0, |n| n.strips.len());
+    (0..r.objects.len())
+        .filter_map(|i| {
+            let own = |k: &usize| r.now.as_ref().is_some_and(|n| n.strips[*k].surface == i);
+            let first = (0..count).find(own)?;
+            Some(first..first + (first..count).take_while(own).count())
+        })
+        .collect()
+}
+
 /// None when the parts on screen are not those of the report.
-fn draw(r: &Report, skins: &[Skin], seen: &Seen, trust: Trust, same_scene: bool) -> Option<(Overlay, Notes)> {
+fn draw(r: &Report, beside: Option<&Report>, skins: &[Skin], seen: &Seen, trust: Trust, same_scene: bool) -> Option<(Overlay, Notes)> {
     let mut out = Overlay::default();
     let mut notes = Notes { trust, re: r.request.settings.re(), tilted: r.tilted, ..Default::default() };
     let strips = strips(r, skins, seen)?;
@@ -257,17 +274,11 @@ fn draw(r: &Report, skins: &[Skin], seen: &Seen, trust: Trust, same_scene: bool)
     if on.loads && !on.friction {
         out.glass = seen.parts.iter().map(|p| r.objects.contains(&p.object)).collect();
         notes.all_glass = out.glass.iter().zip(seen.visible).all(|(glass, visible)| *glass || !visible);
-        notes.load_range = Some(sheet(r, &strips, seen.palette, strength, &mut out));
+        notes.load_range = Some(sheet(r, beside, &strips, seen.palette, strength, &mut out));
     }
-    let surfaces: Vec<std::ops::Range<usize>> = (0..r.objects.len())
-        .filter_map(|i| {
-            let own = |k: &usize| r.now.as_ref().is_some_and(|n| n.strips[*k].surface == i);
-            let first = (0..strips.len()).find(own)?;
-            Some(first..first + (first..strips.len()).take_while(own).count())
-        })
-        .collect();
+    let surfaces = surfaces(r);
     if on.span {
-        notes.span_peaks = Some(span_loads(r, &strips, &surfaces, seen.chord, strength, &mut out));
+        notes.span_peaks = Some(span_loads(r, beside, &strips, &surfaces, seen.chord, strength, &mut out));
     }
     if on.downwash {
         notes.downwash = Some(downwash(r, &strips, &surfaces, seen.chord, strength, &mut out));
@@ -312,11 +323,14 @@ const SHEET_LIFT: f32 = 0.005;
 
 /// Coloured panels on the mean surface. The colours are those of the pressure legend for the
 /// upper minus the lower side, so suction that lifts has the colour of suction in both. Returns the scale's end.
-fn sheet(r: &Report, strips: &[Strip], palette: Palette, strength: f32, out: &mut Overlay) -> f32 {
+fn sheet(r: &Report, beside: Option<&Report>, strips: &[Strip], palette: Palette, strength: f32, out: &mut Overlay) -> f32 {
     let Some(now) = &r.now else { return LOAD_RANGES[0] };
-    let mut sizes: Vec<f32> = now.panels.iter().map(|p| p.dcp.abs() as f32).collect();
-    sizes.sort_by(f32::total_cmp);
-    let high = sizes.get(sizes.len() * 9 / 10).copied().unwrap_or(0.0);
+    let high = |r: &Report| {
+        let mut sizes: Vec<f32> = r.now.iter().flat_map(|n| &n.panels).map(|p| p.dcp.abs() as f32).collect();
+        sizes.sort_by(f32::total_cmp);
+        sizes.get(sizes.len() * 9 / 10).copied().unwrap_or(0.0)
+    };
+    let high = high(r).max(beside.map_or(0.0, high));
     let range = LOAD_RANGES.into_iter().find(|r| *r >= high).unwrap_or(LOAD_RANGES[3]);
     out.sheet.reserve(now.panels.len() * 6);
     for (strip, panels) in strips.iter().zip(now.panels.chunks(r.rows)) {
@@ -383,6 +397,37 @@ fn ribbon(base: &[Vec3], curve: &[Vec3], color: Color32, strength: f32, out: &mu
     }
 }
 
+/// Height of the largest load over a blade, in radii.
+const BLADE_LOAD_HEIGHT: f32 = 0.22;
+
+/// The thrust along every blade as a strip that stands on it, red where the section is stalled.
+/// `world` is the rotor without the turning of its blades.
+pub fn blade_loads(r: &RotorReport, world: Mat4, radius: f32, turned: f32, out: &mut Overlay) {
+    let p = &r.job.params;
+    let (axis, first) = (world.transform_vector3(p.axis()).normalize_or_zero(), world.transform_vector3(p.first_blade()).normalize_or_zero());
+    let aft = Vec3::X.reject_from(axis).try_normalize().unwrap_or(first);
+    let blades = r.rotor.blades;
+    let lines: Vec<(Vec3, Vec<BladePoint>)> = (0..blades)
+        .map(|i| {
+            let along = Mat4::from_axis_angle(axis, turned + std::f32::consts::TAU * i as f32 / blades as f32).transform_vector3(first);
+            let azimuth = along.dot(axis.cross(aft)).atan2(along.dot(aft)).to_degrees();
+            (along, r.along_blade(f64::from(azimuth)))
+        })
+        .collect();
+    let most = lines.iter().flat_map(|l| &l.1).map(|p| p.thrust.abs()).fold(1e-9, f64::max);
+    let hub = world.w_axis.truncate();
+    for (along, points) in lines {
+        let at = |p: &BladePoint| {
+            let foot = hub + along * (p.r as f32 * radius);
+            (foot, foot + axis * (p.thrust / most) as f32 * BLADE_LOAD_HEIGHT * radius)
+        };
+        for w in points.windows(2) {
+            let color = if w[0].stalled || w[1].stalled { theme::STALLED } else { theme::LATTICE_LIFT };
+            ribbon(&[at(&w[0]).0, at(&w[1]).0], &[at(&w[0]).1, at(&w[1]).1], color, 1.0, out);
+        }
+    }
+}
+
 /// Indices of points about `gap` apart, always with room to the ends.
 fn spaced(points: &[Vec3], gap: f32) -> Vec<usize> {
     let mut out: Vec<usize> = vec![];
@@ -401,9 +446,9 @@ fn stretch(peak: f32, limit: f32) -> f32 {
     [100.0, 50.0, 20.0, 10.0, 5.0, 2.0].into_iter().find(|k| k * peak <= limit).unwrap_or(1.0)
 }
 
-/// Lift above the wing, induced and on top of it profile drag behind it. Returns the peaks.
-fn span_loads(r: &Report, strips: &[Strip], surfaces: &[std::ops::Range<usize>], chord: f32, strength: f32, out: &mut Overlay) -> [f32; 3] {
-    let Some(now) = &r.now else { return [0.0; 3] };
+/// Lift, induced and profile drag of every strip, times its chord over the mean chord.
+fn loads(r: &Report, surfaces: &[std::ops::Range<usize>]) -> Vec<[f32; 3]> {
+    let Some(now) = &r.now else { return vec![] };
     let mut loads: Vec<[f32; 3]> = now
         .strips
         .iter()
@@ -419,13 +464,20 @@ fn span_loads(r: &Report, strips: &[Strip], surfaces: &[std::ops::Range<usize>],
     // For the same reason that strip is given the profile drag of a section it does not have.
     for range in surfaces.iter().filter(|s| s.len() > 3) {
         for (end, next) in [(range.start, range.start + 1), (range.end - 1, range.end - 2)] {
-            if strips[end].edge.iter().any(|e| *e > 0.999) {
+            if r.edges[end].iter().any(|e| *e > 0.999) {
                 loads[end][2] = loads[next][2];
             }
         }
     }
+    loads
+}
+
+/// Lift above the wing, induced and on top of it profile drag behind it. Returns the peaks.
+fn span_loads(r: &Report, beside: Option<&Report>, strips: &[Strip], surfaces: &[std::ops::Range<usize>], chord: f32, strength: f32, out: &mut Overlay) -> [f32; 3] {
+    let loads = loads(r, surfaces);
     let peak = |i: usize| loads.iter().map(|l| l[i]).fold(0.0f32, |a, b| if b.abs() > a.abs() { b } else { a });
-    let whole = loads.iter().map(|l| l[1].abs() + l[2]).fold(0.0, f32::max);
+    let whole = |loads: &[[f32; 3]]| loads.iter().map(|l| l[1].abs() + l[2]).fold(0.0, f32::max);
+    let whole = whole(&loads).max(beside.map_or(0.0, |b| whole(&self::loads(b, &self::surfaces(b)))));
     let (up, back) = (LIFT_HEIGHT * chord, stretch(whole, 1.2) * chord);
     for range in surfaces {
         let (first, last) = (range.start, range.end - 1);
@@ -515,7 +567,7 @@ fn transition(r: &Report, strips: &[Strip], surfaces: &[std::ops::Range<usize>],
 mod tests {
     use super::*;
     use crate::analysis::{Request, Settings, report_for};
-    use k3d_geom::{presets, profile::Profile, scene::Pose, types::Sdf};
+    use k3d_geom::{presets, profile::Profile, scene::Pose, types::Sdf, wing::Break};
 
     struct Model {
         scene: Arc<Scene>,
@@ -603,8 +655,13 @@ mod tests {
 
     #[test]
     fn panels_lie_in_the_wing_at_every_attitude() {
-        for (winglet, alpha, beta) in [(0.0, 0.0, 0.0), (0.0, 12.0, 6.0), (0.5, 7.0, -8.0)] {
-            let model = Model::new(bent(winglet), alpha, beta);
+        for (winglet, alpha, beta, cranked) in [(0.0, 0.0, 0.0, false), (0.0, 12.0, 6.0, false), (0.5, 7.0, -8.0, false), (0.3, 6.0, 5.0, true)] {
+            let mut scene = bent(winglet);
+            if let (true, Shape::Wing(p)) = (cranked, &mut scene.objects[0].shape) {
+                let first = Break { at: 0.3, chord: 0.75, sweep_deg: 10.0, dihedral_deg: 15.0, twist_deg: 1.0, section: Some(Profile::Naca("4412".into())) };
+                p.breaks = vec![first, Break { at: 0.75, chord: 0.7, sweep_deg: 40.0, ..Default::default() }];
+            }
+            let model = Model::new(scene, alpha, beta);
             let r = model.report();
             let mut view = LatticeView { report: Some(r.clone()), ..Default::default() };
             let sheet = model.follow(&mut view, LOADS).unwrap().unwrap().sheet;
@@ -631,9 +688,10 @@ mod tests {
                     }
                 }
             }
-            println!("winglet {winglet} alpha {alpha} beta {beta}: rim {:.4}, inside {:.4}, lattice {:.4}", worst[0], worst[1], worst[2]);
+            println!("winglet {winglet} alpha {alpha} beta {beta} cranked {cranked}: rim {:.4}, inside {:.4}, lattice {:.4}", worst[0], worst[1], worst[2]);
             // The rim is on the surface, the rest no deeper than half the thickest section.
-            assert!(worst[0] < 0.006 && worst[1] < 0.075, "{worst:?}");
+            // Twist that changes quickly bends the lines that the loft draws straight from ring to ring.
+            assert!(worst[0] < if cranked { 0.008 } else { 0.006 } && worst[1] < 0.075, "{worst:?}");
         }
     }
 

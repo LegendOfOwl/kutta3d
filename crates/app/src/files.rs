@@ -2,10 +2,11 @@
 
 use crate::{i18n::Message, metrics::Metrics, setup::Extras};
 use k3d_geom::{
-    afoil,
+    afoil, exchange,
     profile::{self, Node, Profile},
     scene::{Object, Scene, Shape},
     svg,
+    wing::WingParams,
 };
 use std::{
     fs,
@@ -13,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const OPEN_EXTENSIONS: [&str; 8] = ["k3d", "afoil", "svg", "dat", "stl", "obj", "glb", "gltf"];
+pub const OPEN_EXTENSIONS: [&str; 9] = ["k3d", "afoil", "svg", "dat", "stl", "obj", "glb", "gltf", "xml"];
 
 pub fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
@@ -56,6 +57,28 @@ fn cause(path: &Path, detail: &str) -> (String, String) {
         "not a valid STL file" => known("STL biçiminde değil ya da yarım kalmış.", "it is not an STL file, or it was cut short."),
         "glTF: no scene" => known("içinde sahne yok.", "it holds no scene."),
         "SVG has no drawable outlines" => known("içinde çizilebilir bir dış hat yok.", "it holds no outline that can be drawn."),
+        "wing: panel without length" => known(
+            "bir kanadın iki kesiti aynı yerde. Kesitler kökten uca sırayla durmalı, aralarında en az yarım açıklığın %1'i olmalı.",
+            "two stations of a wing lie at the same place. They have to follow each other from root to tip, at least 1% of the half span apart.",
+        ),
+        "wing: station without chord" => known("kanadın bir kesitinde veter sıfır ya da geçersiz.", "a station of a wing has no chord or an invalid number."),
+        "wing: too many breaks" => known("bir kanatta 6'dan çok ara kesit var.", "a wing has more than 6 breaks."),
+        "plane: no wing" => known("içinde kanat yok. XFLR5'ten dışa aktarılmış bir uçak XML'i gerekir.", "it holds no wing. The XML of a plane as exported by XFLR5 is needed."),
+        "plane: section without chord" => known("bir kesitte veter sıfır.", "one of the sections has no chord."),
+        "plane: steep panel" => known(
+            "bir bölümün dihedrali 45 dereceden büyük. Yalnız en dıştaki bölüm bu kadar dik olabilir, uç kanatçığı olarak.",
+            "a panel has more than 45 degrees of dihedral. Only the outermost one may be that steep, as a winglet.",
+        ),
+        "plane: steep sweep" => known("bir bölümün ok açısı 75 dereceden büyük.", "a panel is swept by more than 75 degrees."),
+        "plane: root away from the middle" => known("kanat ortadan (y = 0) başlamıyor.", "the wing does not begin in the middle (y = 0)."),
+        _ if detail.starts_with("plane: section ") => {
+            let name = &detail["plane: section ".len()..];
+            known(
+                &format!("“{name}” kesiti bulunamadı. {name}.dat dosyasını bu dosyanın yanına koyun."),
+                &format!("the section “{name}” is not known. Put {name}.dat beside this file."),
+            )
+        }
+        _ if detail.starts_with("plane: no number") => known(&format!("bir sayı eksik ({detail})."), &format!("a number is missing ({detail}).")),
         _ if detail.starts_with("scene version") => known("daha yeni bir Kutta 3D sürümüyle kaydedilmiş.", "it was saved by a newer version of Kutta 3D."),
         // glTF keeps its numbers in a file of its own.
         _ if extension == "gltf" && detail.contains("os error") => known(
@@ -69,6 +92,7 @@ fn cause(path: &Path, detail: &str) -> (String, String) {
                 "svg" => ("bozuk ya da SVG değil", "it is damaged or not an SVG"),
                 "glb" | "gltf" => ("bozuk ya da glTF değil", "it is damaged or not glTF"),
                 "obj" => ("bozuk ya da OBJ değil", "it is damaged or not an OBJ"),
+                "xml" => ("bozuk ya da bir uçak XML'i değil", "it is damaged or not the XML of a plane"),
                 _ => ("bozuk ya da bu türde değil", "it is damaged or of another kind"),
             };
             (format!("{tr} ({detail})."), format!("{en} ({detail})."))
@@ -111,9 +135,17 @@ pub fn cannot_save(detail: impl std::fmt::Display) -> Message {
 
 /// Any supported file as a scene, with what else a scene file holds.
 pub fn open(path: &Path) -> Result<(Scene, Extras), Message> {
+    if extension(path) == "xml" {
+        let (scene, metres, note) = load_plane(path)?;
+        // The size comes with the file.
+        let real_chord = scene.reference().chord * metres;
+        let setup = crate::setup::Setup { real_chord, alpha: crate::engine::default_alpha(&scene), ..Default::default() };
+        return Ok((scene, Extras { setup: Some(setup), note, ..Default::default() }));
+    }
     let scene = load(path)?;
     let text = (extension(path) == OPEN_EXTENSIONS[0]).then(|| fs::read_to_string(path).ok()).flatten();
-    Ok((scene, text.map_or_else(Extras::default, |t| Extras::from_json(&t))))
+    let extras = text.map_or_else(Extras::default, |t| Extras::from_json(&t));
+    Ok((crate::setup::complete(scene, &extras), extras))
 }
 
 /// Any supported file as a scene.
@@ -128,6 +160,7 @@ pub fn load(path: &Path) -> Result<Scene, Message> {
             let shape = Shape::Prism { profile: load_profile(path)?, chord: 1.0, width: 1.0, round: 0.0 };
             vec![Object::new(&name, shape)]
         }
+        "xml" => return Ok(load_plane(path)?.0),
         "stl" | "obj" | "glb" | "gltf" => vec![Object::import_model(&name, path).map_err(fail)?],
         other => {
             return Err(Message::new(
@@ -137,6 +170,58 @@ pub fn load(path: &Path) -> Result<Scene, Message> {
         }
     };
     Ok(Scene { name, objects, ..Default::default() })
+}
+
+/// A plane of XFLR5, the metres of one unit and what was left out. Its sections are NACA codes or `.dat` files beside it.
+fn load_plane(path: &Path) -> Result<(Scene, f32, Option<Message>), Message> {
+    let text = fs::read(path).map_err(|e| cannot_read(path, e))?;
+    let find = |name: &str| {
+        exchange::section_by_name(name).or_else(|| {
+            let files = fs::read_dir(path.parent()?).ok()?.flatten().map(|f| f.path()).filter(|p| extension(p) == "dat");
+            // By the name in the file, which is the one that XFLR5 uses, or that of the file.
+            let same = |p: &PathBuf| {
+                let stem = p.file_stem().unwrap_or_default().to_string_lossy() == name;
+                stem || fs::read(p).is_ok_and(|b| String::from_utf8_lossy(&b).lines().next().is_some_and(|l| l.trim() == name))
+            };
+            load_profile(&files.into_iter().find(same)?).ok()
+        })
+    };
+    let plane = exchange::from_xml(&String::from_utf8_lossy(&text), &find).map_err(|e| cannot_read(path, e))?;
+    let note = (plane.dropped > 0).then(|| {
+        Message::new(
+            format!("Bir kanat en çok 6 ara kesit alır; biçimi en az değiştiren {} kesit atlandı.", plane.dropped),
+            format!("A wing takes at most 6 breaks; the {} stations that shape it least were left out.", plane.dropped),
+        )
+    });
+    Ok((Scene { name: plane.name, objects: plane.objects, ..Default::default() }, plane.metres, note))
+}
+
+/// The wing as a table (`.csv`) or as a plane of XFLR5 (`.xml`), whose sections go beside it as `.dat` files
+/// under names that are still free. `metres` is the length of one unit.
+pub fn save_wing(path: &Path, name: &str, wing: &WingParams, metres: f32) -> Result<Message, Message> {
+    if extension(path) != "xml" {
+        write_atomically(path, exchange::to_csv(name, wing, metres).as_bytes()).map_err(cannot_save)?;
+        return Ok(Message::new("Kanat tablosu yazıldı.", "The table of the wing was written."));
+    }
+    let rows = exchange::rows(wing, metres);
+    let sections = exchange::section_names(&rows, path.file_stem().unwrap_or_default().to_string_lossy().as_ref());
+    write_atomically(path, exchange::to_xml(name, wing, metres, &sections).as_bytes()).map_err(cannot_save)?;
+    let folder = path.parent().unwrap_or(Path::new("."));
+    for (i, (row, section)) in rows.iter().zip(&sections).enumerate() {
+        if sections[..i].contains(section) {
+            continue;
+        }
+        let content = profile::to_dat(&row.section, section);
+        let file = folder.join(format!("{section}.dat"));
+        if fs::read_to_string(&file).is_ok_and(|old| old == content) {
+            continue;
+        }
+        write_atomically(&crate::export::free_path(folder, &format!("{section}.dat")), content.as_bytes()).map_err(cannot_save)?;
+    }
+    Ok(Message::new(
+        "XFLR5 dosyası yazıldı. XFLR5'te önce yanındaki .dat kesitlerini açın, sonra XML'i içe aktarın. Kumanda yüzeyleri bu biçime girmez.",
+        "The XFLR5 file was written. In XFLR5 open the .dat sections beside it first, then import the XML. Control surfaces have no place in this format.",
+    ))
 }
 
 /// One closed outline from a `.dat` or `.svg` file.
@@ -203,7 +288,7 @@ mod tests {
             real_chord: 1.2, real_speed: 33.3, ncrit: 11.0, trip: 0.3, stability: true, mass: 412.5, cg: 31.0,
             camera_path: vec![camera, CameraKey { t: 2.5, yaw: 40.1, ..camera }],
         };
-        let extras = Extras { setup: Some(setup), camera: Some(camera), analysis: Some(crate::panels::analysis::Page::Span) };
+        let extras = Extras { setup: Some(setup), camera: Some(camera), analysis: Some(crate::panels::analysis::Page::Span), note: None };
         let save = |scene: &Scene, path: &Path| super::save(scene, &extras, path);
         save(&scene, &path).unwrap();
         save(&scene, &path).unwrap(); // overwrites
@@ -212,7 +297,7 @@ mod tests {
         let mut broken = scene.clone();
         broken.objects[0].base.pos.x = f32::INFINITY;
         assert!(save(&broken, &path).is_err());
-        let wild = Extras { setup: Some(Setup { re: f32::NAN, ..Default::default() }), camera: None, analysis: None };
+        let wild = Extras { setup: Some(Setup { re: f32::NAN, ..Default::default() }), ..Default::default() };
         assert!(super::save(&scene, &wild, &path).is_err());
         assert_eq!(load(&path).unwrap(), scene);
         // So does a target that cannot be replaced, and no temporary file stays behind.
@@ -223,6 +308,37 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
         fs::remove_file(&path).unwrap();
         assert!(save(&scene, Path::new("no/such/folder/x.k3d")).is_err());
+    }
+
+    /// To a folder and back: the airplane file with its drawn section, and the table.
+    #[test]
+    fn wings_go_to_xflr5_and_come_back() {
+        let folder = std::env::temp_dir().join(format!("kutta3d-plane-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let Shape::Wing(mut p) = presets::get("airliner").unwrap().objects.remove(1).shape else { panic!() };
+        let drawn = Profile::Custom(Profile::Naca("4410".into()).nodes());
+        p.breaks[0].section = Some(drawn.clone());
+        let path = folder.join("jet.xml");
+        save_wing(&path, "wing", &p, 6.0).unwrap();
+        save_wing(&path, "wing", &p, 6.0).unwrap(); // the sections are there already
+        let mut names: Vec<String> = fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into()).collect();
+        names.sort();
+        assert_eq!(names, ["NACA 2410.dat", "NACA 2414.dat", "jet 2.dat", "jet.xml"]);
+        let (scene, extras) = open(&path).unwrap();
+        let mac = k3d_geom::wing::planform(&p).mac * 6.0;
+        assert!((extras.setup.unwrap().real_chord / mac - 1.0).abs() < 1e-3);
+        let Shape::Wing(q) = &scene.objects[0].shape else { panic!() };
+        assert!((q.span * q.span / k3d_geom::wing::planform(q).area - 9.26).abs() < 0.05 && q.breaks.len() == 1);
+        // The drawn section comes back as the line through its points.
+        let Some(Profile::Custom(nodes)) = &q.breaks[0].section else { panic!() };
+        assert!(nodes.len() > 20 && Some(&drawn) != q.breaks[0].section.as_ref());
+        fs::remove_file(folder.join("jet 2.dat")).unwrap();
+        let e = open(&path).unwrap_err();
+        assert!(e.text(Lang::Turkish).contains("jet 2.dat") && e.text(Lang::English).contains("jet 2.dat"), "{e:?}");
+        let table = folder.join("jet.csv");
+        save_wing(&table, "wing", &p, 6.0).unwrap();
+        assert!(fs::read_to_string(&table).unwrap().lines().count() == 5 + 4);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -245,10 +361,24 @@ mod tests {
         fs::write(&path, &old).unwrap();
         assert_eq!(open(&path).unwrap(), (scene.clone(), Extras::default()));
         // The other way round: the old program reads `Scene` alone and skips what it does not know.
-        let new = Extras { setup: Some(Setup::default()), camera: None, analysis: None }.append_to(old.clone());
+        let new = Extras { setup: Some(Setup::default()), ..Default::default() }.append_to(old.clone());
         assert_eq!(Scene::from_json(&new).unwrap(), scene);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&new).unwrap()["version"], 1);
         assert_eq!(Extras::default().append_to(old.clone()), old);
+        fs::remove_file(&path).unwrap();
+    }
+
+    /// The propeller that the wind turned in versions 0.1 to 0.3 opens as one that pulls, and is saved as such.
+    #[test]
+    fn the_old_propeller_opens_as_one_that_pulls() {
+        let path = std::env::temp_dir().join(format!("kutta3d-propeller-{}.k3d", std::process::id()));
+        let old = r#"{"version":1,"name":"propeller","objects":[{"name":"propeller","shape":{"Propeller":{"diameter":2.0,"blades":3,"chord":0.22,"pitch_deg":22.0,"hub":0.32}},"spin":0.5}],"loop_len":2.0,"setup":{"real_chord":0.3,"real_speed":12.0}}"#;
+        fs::write(&path, old).unwrap();
+        let (scene, extras) = open(&path).unwrap();
+        let Shape::Rotor(p) = &scene.objects[0].shape else { panic!() };
+        assert!(p.rpm > 500.0 && scene.objects[0].spin == 0.0 && scene.loop_len == 0.0 && scene.is_led_by_rotor());
+        save(&scene, &extras, &path).unwrap();
+        assert_eq!(open(&path).unwrap(), (scene, extras));
         fs::remove_file(&path).unwrap();
     }
 
@@ -265,6 +395,8 @@ mod tests {
             ("no_bin.gltf", gltf, ".bin", ".bin"),
             ("scene.k3d", "{\"objects\": 3}", "Kutta 3D sahnesi değil", "not a Kutta 3D scene"),
             ("newer.k3d", "{\"version\": 7}", "daha yeni", "newer version"),
+            ("wing.k3d", r#"{"objects":[{"shape":{"Wing":{"breaks":[{"at":0.5},{"at":0.5}]}}}]}"#, "aynı yerde", "same place"),
+            ("plane.xml", "<explane><Plane></Plane></explane>", "kanat yok", "no wing"),
             ("text.dat", "no numbers here\n", "en az üç nokta", "at least three"),
             ("missing.obj", "", "bulunamadı", "no such file"),
         ] {

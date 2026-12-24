@@ -1,8 +1,10 @@
 //! Geometry and scene model. No GPU or window dependency; tested headlessly.
 pub mod afoil;
+pub mod exchange;
 pub mod mesh;
 pub mod presets;
 pub mod profile;
+pub mod rotor;
 pub mod scene;
 pub mod sdf;
 pub mod svg;

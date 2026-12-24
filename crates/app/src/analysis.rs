@@ -124,7 +124,7 @@ pub type Friction = [[f32; FRICTION_POINTS]; 2];
 
 pub struct Report {
     pub request: Request,
-    /// Root and, where it differs, tip of the main wing.
+    /// The different sections of the main wing, from the root outward.
     pub sections: Vec<SectionReport>,
     /// Root section at the present angle of attack.
     pub detail: Option<Solution>,
@@ -178,12 +178,17 @@ impl Report {
         self.polar.iter().filter(|p| self.first_stall.is_none_or(|a| p.flight.alpha as f32 <= a))
     }
 
-    /// Section, span and Reynolds number: enough to tell kept curves apart.
+    /// Sections, span, panels and Reynolds number: enough to tell kept curves apart.
     pub fn title(&self, l: Lang) -> String {
         let name = |s: &SectionReport| if s.foil_is_custom() { l.t("özel kesit", "own section").to_string() } else { s.name.clone() };
-        let sections: Vec<String> = self.sections.iter().map(name).collect();
+        let sections: Vec<String> = match &self.sections[..] {
+            [first, .., last] if self.sections.len() > 2 => vec![name(first), "…".into(), name(last)],
+            all => all.iter().map(name).collect(),
+        };
         let span = l.digits(format!("{:.2} m", self.plane.reference.span));
-        format!("{}, {span}, Re {}", sections.join(" / "), l.short_re(self.request.settings.re()))
+        let panels = 1 + self.plane.surfaces[0].stations.iter().filter(|s| s.kink).count();
+        let panels = if panels > 1 { format!(", {panels} {}", l.t("bölüm", "panels")) } else { String::new() };
+        format!("{}, {span}{panels}, Re {}", sections.join(" / "), l.short_re(self.request.settings.re()))
     }
 
     /// A point of the airplane, before turning to the wind, in the scene.
@@ -192,9 +197,17 @@ impl Report {
     }
 }
 
-/// Section polars of one surface at several Reynolds numbers, root and tip.
+/// Section polars of one surface at several Reynolds numbers, for each of the sections that are given.
+/// Between them the wing blends its outline, and this the polars.
 struct Table {
-    ends: [Arc<Vec<Polar>>; 2],
+    places: Vec<(f64, Arc<Vec<Polar>>)>,
+}
+
+/// The two places around `eta`, and the share of the outer one.
+fn around<T>(places: &[(f64, T)], eta: f64) -> (&T, &T, f64) {
+    let k = places.partition_point(|p| p.0 < eta).clamp(1, places.len() - 1);
+    let (a, b) = (&places[k - 1], &places[k]);
+    (&a.1, &b.1, ((eta - a.0) / (b.0 - a.0)).clamp(0.0, 1.0))
 }
 
 fn mix(a: &Point, b: &Point, t: f64) -> Point {
@@ -236,16 +249,17 @@ impl Sections for Table {
                 _ => None,
             }
         };
-        match (end(&self.ends[0]), end(&self.ends[1])) {
-            (Some(a), Some(b)) => Some(mix(&a, &b, eta.clamp(0.0, 1.0))),
-            (Some(a), None) if eta < 0.5 => Some(a),
-            (None, Some(b)) if eta >= 0.5 => Some(b),
+        let (inner, outer, share) = around(&self.places, eta);
+        match (end(inner), end(outer)) {
+            (Some(a), Some(b)) => Some(mix(&a, &b, share)),
+            (Some(a), None) if share < 0.5 => Some(a),
+            (None, Some(b)) if share >= 0.5 => Some(b),
             _ => None,
         }
     }
 }
 
-fn outline(profile: &Profile) -> Vec<[f64; 2]> {
+pub fn outline(profile: &Profile) -> Vec<[f64; 2]> {
     let points = match profile {
         Profile::Naca(_) => profile.outline(),
         // Its trailing edge may be blunt, and its last point far from it.
@@ -283,6 +297,8 @@ fn camber(foil: &Foil) -> Vec<[f64; 2]> {
 struct Lifting<'a> {
     object: usize,
     params: &'a WingParams,
+    /// As `k3d_geom::wing::sections` gives them.
+    sections: Vec<(f64, Profile)>,
     surface: Surface,
     area: f64,
 }
@@ -317,12 +333,22 @@ fn lifting(object: usize, o: &Object, playhead: f32, scale: f64) -> Option<Lifti
     let Shape::Wing(params) = &o.shape else { return None };
     let (pose, deflections) = o.pose_at(playhead);
     let m: Mat4 = pose.matrix();
-    let (list, wing_share) = stations(params);
-    let ends = [&params.root, params.tip.as_ref().unwrap_or(&params.root)];
-    let lines: Vec<_> = ends.iter().map(|p| Foil::new(&outline(p)).map(|f| camber(&f)).unwrap_or_default()).collect();
-    let out: Vec<Station> = list
+    let way = stations(params);
+    let sections: Vec<(f64, Profile)> = k3d_geom::wing::sections(params).into_iter().map(|(at, p)| (f64::from(at), p)).collect();
+    let lines: Vec<_> = sections.iter().map(|(at, p)| (*at, Foil::new(&outline(p)).map(|f| camber(&f)).unwrap_or_default())).collect();
+    // The mean line of a blended section; all tables have the same places along the chord.
+    let mean_line = |eta: f64| -> Vec<[f64; 2]> {
+        let (a, b, t) = around(&lines, eta);
+        if a.len() != b.len() {
+            return if t < 0.5 { a.clone() } else { b.clone() };
+        }
+        a.iter().zip(b).map(|(p, q)| [p[0], p[1] * (1.0 - t) + q[1] * t]).collect()
+    };
+    let out: Vec<Station> = way
+        .list
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(i, s)| {
             let (sin, cos) = s.twist_deg.to_radians().sin_cos();
             // From the quarter point to the leading edge.
             let forward = Vec3::new(-cos, sin, 0.0) * 0.25 * s.chord;
@@ -333,7 +359,8 @@ fn lifting(object: usize, o: &Object, playhead: f32, scale: f64) -> Option<Lifti
                 chord: f64::from(chord.length()) * scale,
                 twist_deg: f64::from((-chord.y).atan2(chord.x).to_degrees()),
                 eta: f64::from(s.eta),
-                camber: lines[usize::from(s.eta >= 0.5)].clone(),
+                camber: mean_line(f64::from(s.eta)),
+                kink: i > 0 && i + 1 < way.wing,
                 ..Default::default()
             }
         })
@@ -343,8 +370,8 @@ fn lifting(object: usize, o: &Object, playhead: f32, scale: f64) -> Option<Lifti
         .iter()
         .enumerate()
         .map(|(i, c)| ControlRange {
-            s0: f64::from(c.s0 * wing_share),
-            s1: f64::from(c.s1 * wing_share),
+            s0: f64::from(way.share(c.s0)),
+            s1: f64::from(way.share(c.s1)),
             hinge: f64::from(c.hinge),
             deflection: f64::from(deflections.get(i).copied().unwrap_or(0.0)),
             anti: c.anti,
@@ -364,7 +391,7 @@ fn lifting(object: usize, o: &Object, playhead: f32, scale: f64) -> Option<Lifti
         section: 0,
         control,
     };
-    Some(Lifting { object, params, surface, area })
+    Some(Lifting { object, params, sections, surface, area })
 }
 
 /// Inertias from the usual radii of gyration of light airplanes: a first guess.
@@ -378,17 +405,53 @@ fn mass(s: &Settings, plane: &Airplane, lead: f64) -> Mass {
     Mass { mass: m, cg, ixx: square(0.25, r.span), iyy: square(0.38, length), izz: square(0.39, 0.5 * (r.span + length)), ixz: 0.0 }
 }
 
+/// Enough for an airplane whose wing has a section at every break, and a few steps of undo.
+const MOST_CACHED: usize = 32;
+
 /// Kept between requests: section polars are the slow part and rarely change.
 type Cache = Vec<((Profile, [u64; 3]), Arc<Vec<Polar>>)>;
 
+fn cache_key(profile: &Profile, re: [f64; 2], s: &Settings) -> (Profile, [u64; 3]) {
+    (profile.clone(), [re[0].to_bits(), re[1].to_bits(), (u64::from(s.ncrit.to_bits()) << 32) | u64::from(s.trip.to_bits())])
+}
+
+/// Calculate at the same time what several sections still need. Troubles are left to `section_polars`.
+fn prepare_polars<'a>(cache: &mut Cache, wanted: impl Iterator<Item = (&'a Profile, [f64; 2])>, s: &Settings) {
+    let mut missing: Vec<((Profile, [u64; 3]), [f64; 2])> = vec![];
+    for (profile, re) in wanted {
+        let key = cache_key(profile, re, s);
+        if !cache.iter().any(|c| c.0 == key) && !missing.iter().any(|m| m.0 == key) {
+            missing.push((key, re));
+        }
+    }
+    let done: Vec<_> = std::thread::scope(|scope| {
+        let work: Vec<_> = missing.iter().map(|(key, re)| scope.spawn(move || calculate_polars(&key.0, *re, s))).collect();
+        work.into_iter().map(|w| w.join()).collect()
+    });
+    for ((key, _), polars) in missing.into_iter().zip(done) {
+        if let Ok(Ok(polars)) = polars {
+            cache.push((key, Arc::new(polars)));
+        }
+    }
+}
+
 fn section_polars(cache: &mut Cache, profile: &Profile, re: [f64; 2], s: &Settings) -> Result<Arc<Vec<Polar>>, Problem> {
-    let key = (profile.clone(), [re[0].to_bits(), re[1].to_bits(), (u64::from(s.ncrit.to_bits()) << 32) | u64::from(s.trip.to_bits())]);
+    let key = cache_key(profile, re, s);
     if let Some(i) = cache.iter().position(|c| c.0 == key) {
         let hit = cache.remove(i);
         let polars = hit.1.clone();
         cache.push(hit);
         return Ok(polars);
     }
+    let polars = Arc::new(calculate_polars(profile, re, s)?);
+    cache.push((key, polars.clone()));
+    if cache.len() > MOST_CACHED {
+        cache.remove(0);
+    }
+    Ok(polars)
+}
+
+fn calculate_polars(profile: &Profile, re: [f64; 2], s: &Settings) -> Result<Vec<Polar>, Problem> {
     let foil = Foil::new(&outline(profile)).map_err(|_| Problem::Section(profile.label(), re))?;
     let conditions: Vec<Conditions> = (0..RE_POINTS)
         .map(|i| Conditions {
@@ -399,16 +462,8 @@ fn section_polars(cache: &mut Cache, profile: &Profile, re: [f64; 2], s: &Settin
         })
         .collect();
     let alphas: Vec<f64> = (-24..=40).map(|i| f64::from(i) * 0.5).collect();
-    let polars = Arc::new(foil::polars(&foil, &conditions, &alphas));
-    if polars.iter().all(|p| p.points.is_empty()) {
-        return Err(Problem::Section(profile.label(), re));
-    }
-    cache.push((key, polars.clone()));
-    // Enough for an airplane and a few steps of undo.
-    if cache.len() > 24 {
-        cache.remove(0);
-    }
-    Ok(polars)
+    let polars = foil::polars(&foil, &conditions, &alphas);
+    if polars.iter().all(|p| p.points.is_empty()) { Err(Problem::Section(profile.label(), re)) } else { Ok(polars) }
 }
 
 /// Friction on the outline of a section. Each side of the solution starts at the stagnation
@@ -434,13 +489,8 @@ const FRICTION_STATIONS: usize = 9;
 
 /// Friction of every strip from section solutions at its own Reynolds number and lift.
 fn friction(parts: &[Lifting], now: &VlmResult, s: &Settings) -> Vec<Option<Friction>> {
-    let foils: Vec<[Option<Foil>; 2]> = parts
-        .iter()
-        .map(|p| {
-            let tip = p.params.tip.as_ref().filter(|t| **t != p.params.root);
-            [Some(&p.params.root), tip].map(|e| Foil::new(&outline(e?)).ok())
-        })
-        .collect();
+    let foils: Vec<Vec<(f64, Option<Foil>)>> =
+        parts.iter().map(|p| p.sections.iter().map(|(at, s)| (*at, Foil::new(&outline(s)).ok())).collect()).collect();
     let strips = &now.strips;
     // Runs of strips of one half, and in each the ones to solve.
     let mut runs: Vec<(std::ops::Range<usize>, Vec<usize>)> = vec![];
@@ -459,10 +509,15 @@ fn friction(parts: &[Lifting], now: &VlmResult, s: &Settings) -> Vec<Option<Fric
         let strip = &strips[k];
         let c = Conditions { re: strip.re, ncrit: f64::from(s.ncrit), trip: [f64::from(s.trip); 2], ..Default::default() };
         let at = |f: &Foil| foil::at_cl(f, strip.cl, &c).map(|s| section_friction(&s));
-        let [root, tip] = &foils[strip.surface];
-        let root = at(root.as_ref()?)?;
-        let Some(tip) = tip else { return Some(root) };
-        Some(blend(&root, &at(tip)?, strip.eta as f32))
+        let (inner, outer, share) = around(&foils[strip.surface], strip.eta);
+        let own = &parts[strip.surface].sections;
+        let same = own.windows(2).all(|w| w[0].1 == w[1].1);
+        // A strip at the root needs no other section, one at the tip only that.
+        match share {
+            _ if same || share == 0.0 => at(inner.as_ref()?),
+            1.0 => at(outer.as_ref()?),
+            _ => Some(blend(&at(inner.as_ref()?)?, &at(outer.as_ref()?)?, share as f32)),
+        }
     };
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len().max(1));
     let solved: Vec<(usize, Option<Friction>)> = std::thread::scope(|scope| {
@@ -534,18 +589,25 @@ fn run(q: Request, cache: &mut Cache) -> Result<Report, Problem> {
 
     let mut tables = vec![];
     let mut sections = vec![];
-    for (i, p) in parts.iter().enumerate() {
+    let range = |p: &Lifting| {
         let chords = || p.surface.stations.iter().map(|t| t.chord * base.speed / nu);
-        let re = re_range(chords().fold(f64::MAX, f64::min), chords().fold(0.0, f64::max));
-        let ends = [&p.params.root, p.params.tip.as_ref().unwrap_or(&p.params.root)];
-        let polars = [section_polars(cache, ends[0], re, s)?, section_polars(cache, ends[1], re, s)?];
+        re_range(chords().fold(f64::MAX, f64::min), chords().fold(0.0, f64::max))
+    };
+    prepare_polars(cache, parts.iter().flat_map(|p| p.sections.iter().map(move |(_, profile)| (profile, range(p)))), s);
+    // The oldest go. One that this airplane still needs is calculated again, which is rare.
+    let surplus = cache.len().saturating_sub(MOST_CACHED);
+    cache.drain(..surplus);
+    for (i, p) in parts.iter().enumerate() {
+        let re = range(p);
+        let places: Vec<_> = p.sections.iter().map(|(at, profile)| Ok((*at, section_polars(cache, profile, re, s)?))).collect::<Result<_, Problem>>()?;
         if i == 0 {
-            let different = usize::from(ends[0] != ends[1]) + 1;
-            for (profile, polars) in ends.iter().zip(&polars).take(different) {
-                sections.push(SectionReport { name: profile.label(), foil: Foil::new(&outline(profile))?, polars: polars.to_vec() });
+            for (k, ((_, profile), (_, polars))) in p.sections.iter().zip(&places).enumerate() {
+                if !p.sections[..k].iter().any(|(_, earlier)| earlier == profile) {
+                    sections.push(SectionReport { name: profile.label(), foil: Foil::new(&outline(profile))?, polars: polars.to_vec() });
+                }
             }
         }
-        tables.push(Table { ends: polars });
+        tables.push(Table { places });
     }
     let sources: Vec<&dyn Sections> = tables.iter().map(|t| t as &dyn Sections).collect();
     let options = Options { wake_follows_flow: false, ..Default::default() };
@@ -561,7 +623,7 @@ fn run(q: Request, cache: &mut Cache) -> Result<Report, Problem> {
         // Without its winglet, which a lifting line cannot carry.
         let mut alone = plane.clone();
         alone.surfaces.truncate(1);
-        alone.surfaces[0].stations.truncate(2);
+        alone.surfaces[0].stations.truncate(stations(parts[0].params).wing);
         alphas.iter().filter_map(|&alpha| wing::lifting_line(&alone, sources[0], &Flight { alpha, ..straight }).ok()).collect()
     } else {
         vec![]
@@ -629,6 +691,8 @@ pub struct Analysis {
     pub report: Option<Arc<Report>>,
     /// Curves to compare with, oldest first.
     pub kept: Vec<Arc<Report>>,
+    /// Of the design B, while two are compared.
+    pub beside: Option<Arc<Report>>,
     pub error: Option<Problem>,
 }
 
@@ -650,7 +714,7 @@ impl Analysis {
                 }
             }
         });
-        Analysis { requests, results, asked: None, busy: false, settings: Settings::default(), report: None, kept: vec![], error: None }
+        Analysis { requests, results, asked: None, busy: false, settings: Settings::default(), report: None, kept: vec![], beside: None, error: None }
     }
 
     /// Keep the curves shown now. The same ones only once.
@@ -810,10 +874,26 @@ mod tests {
         assert_eq!(kinds, [Kind::Main, Kind::Tail, Kind::Fin]);
         // The tail moves the neutral point well behind the quarter chord of the wing.
         assert!(r.neutral.unwrap().0 > 40.0, "{:?}", r.neutral);
-        assert!(r.ignores_bodies && r.sections.len() == 2);
+        assert!(r.ignores_bodies && r.sections.len() == 3);
         let (trim, stability) = r.stability.unwrap().unwrap();
         println!("{:?} {:?}", trim.flight, stability.modes);
         assert!(stability.modes.len() >= 4);
+    }
+
+    /// The ready-made glider at its real size: close to the efficiency of an ellipse, and it glides far.
+    #[test]
+    fn the_sailplane_soars() {
+        let extras = crate::setup::of_preset("sailplane");
+        let mut settings = Settings::default();
+        extras.setup.unwrap().put_into_analysis(&mut settings);
+        settings.stability = true;
+        let r = report("sailplane", 3.0, settings).unwrap();
+        let (c, a) = (r.now.as_ref().unwrap().coef, r.plane.reference);
+        let e = c.cl * c.cl / (std::f64::consts::PI * a.span * a.span / a.area * c.cdi);
+        let best = r.attached().map(|p| p.coef.cl / p.coef.cd).fold(0.0, f64::max);
+        println!("{c:?}, span {:.2} m, area {:.2} m2, e {e:.3}, best L/D of the wings {best:.1}, first stall {:?}, neutral {:?}, {} ms", a.span, a.area, r.first_stall, r.neutral, r.milliseconds);
+        assert!((a.span - 15.0).abs() < 0.1 && (0.93..1.1).contains(&e) && best > 30.0 && r.neutral.unwrap().1 > 5.0);
+        assert!(r.stability.unwrap().is_ok());
     }
 
     #[test]
@@ -838,6 +918,63 @@ mod tests {
         let r = report_for(q).unwrap();
         assert!(r.now.as_ref().unwrap().strips.iter().any(|s| s.beyond_clmax) && !r.is_stalled());
         assert!((13.0..=15.0).contains(&r.first_stall.unwrap()), "{:?}", r.first_stall);
+    }
+
+    /// Breaks that leave the shape as it is change no number, wherever they are; one that only just bends the wing
+    /// gives the lattice another edge, which changes little.
+    #[test]
+    fn a_new_break_changes_no_number() {
+        let get = |scene: &Scene| {
+            let q = Request { scene: Arc::new(scene.clone()), playhead: 0.0, alpha: 4.0, beta: 0.0, settings: Settings { friction: true, ..Settings::at_re(1e6) } };
+            report_for(q).unwrap()
+        };
+        for preset in ["wing", "winglet", "airliner"] {
+            let mut scene = presets::get(preset).unwrap();
+            let i = scene.objects.iter().position(|o| matches!(o.shape, Shape::Wing(_))).unwrap();
+            let plain = get(&scene);
+            let with = |scene: &mut Scene, change: &dyn Fn(&mut WingParams)| {
+                let Shape::Wing(p) = &mut scene.objects[i].shape else { panic!() };
+                change(p);
+            };
+            let numbers = |r: &Report| {
+                let (c, line) = (r.now.as_ref().unwrap().coef, &r.line[8]);
+                [c.cl, c.cd, c.cdi, c.cm, line.cl, line.cd, line.cm, f64::from(r.neutral.unwrap().0) * 0.01, r.plane.reference.area]
+            };
+            let worst = |r: &Report| numbers(r).iter().zip(numbers(&plain)).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            with(&mut scene, &|p| while p.add_break().is_some() {});
+            let split = get(&scene);
+            println!("{preset}: {} strips, worst change {:.1e}", split.edges.len(), worst(&split));
+            assert!(worst(&split) < 1e-6 && split.edges.len() == plain.edges.len() && split.sections.len() == plain.sections.len());
+            with(&mut scene, &|p| p.breaks.iter_mut().for_each(|b| b.chord += 1e-4));
+            let bent = get(&scene);
+            println!("{preset}: {} strips with edges at every break, {:?} against {:?}", bent.edges.len(), numbers(&bent), numbers(&plain));
+            let (a, b) = (numbers(&bent), numbers(&plain));
+            assert!((a[0] / b[0] - 1.0).abs() < 0.004 && (a[1] / b[1] - 1.0).abs() < 0.01 && (a[3] - b[3]).abs() < 0.004);
+        }
+    }
+
+    /// Each station flies with its own section: a cambered middle panel lifts there and nowhere else.
+    #[test]
+    fn sections_belong_to_their_stations() {
+        let mut scene = presets::get("wing").unwrap();
+        let Shape::Wing(p) = &mut scene.objects[0].shape else { panic!() };
+        (p.root, p.taper, p.sweep_deg) = (Profile::Naca("0012".into()), 1.0, 0.0);
+        let plain = p.clone();
+        p.breaks = [(0.4, "0012"), (0.5, "4412"), (0.6, "0012")]
+            .map(|(at, code)| k3d_geom::wing::Break { at, section: Some(Profile::Naca(code.into())), ..Default::default() })
+            .to_vec();
+        let q = |scene: &Scene| report_for(Request { scene: Arc::new(scene.clone()), playhead: 0.0, alpha: 0.0, beta: 0.0, settings: Settings::at_re(1e6) }).unwrap();
+        let r = q(&scene);
+        assert_eq!(r.sections.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["NACA 0012", "NACA 4412"]);
+        let strips = &r.now.as_ref().unwrap().strips;
+        let most = strips.iter().max_by(|a, b| a.cl.total_cmp(&b.cl)).unwrap();
+        println!("most lift {:.3} at {:.2} of the half span", most.cl, most.eta);
+        assert!((most.eta - 0.5).abs() < 0.06 && most.cl > 0.05);
+        let line = &r.line[6].stations;
+        let at = line.iter().max_by(|a, b| a.cl.total_cmp(&b.cl)).unwrap();
+        assert!((at.z.abs() / (0.5 * r.plane.reference.span) - 0.5).abs() < 0.06, "{}", at.z);
+        scene.objects[0].shape = Shape::Wing(plain);
+        assert!(q(&scene).now.unwrap().coef.cl.abs() < 1e-3);
     }
 
     #[test]

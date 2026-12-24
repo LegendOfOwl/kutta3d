@@ -13,11 +13,15 @@ use k3d_sim::{Options, SimParams, Solver, gpu, gpu::Gpu, half, read_geo, read_sh
 use std::f32::consts::PI;
 use std::sync::Arc;
 
-const CASES: [(&str, fn(&Gpu)); 19] = [
+#[path = "validate/disc.rs"]
+mod disc;
+
+const CASES: &[(&str, fn(&Gpu))] = &[
     ("taylor", taylor),
     ("sphere", sphere),
     ("sphere300", sphere300),
     ("bluff", bluff),
+    ("position", position),
     ("cylinder", cylinder),
     ("friction", friction),
     ("plate", plate),
@@ -33,6 +37,16 @@ const CASES: [(&str, fn(&Gpu)); 19] = [
     ("robust", robust),
     ("robust2", robust2),
     ("mlups", mlups),
+    ("disc", disc::momentum),
+    ("discgrid", disc::grid),
+    ("discwalls", disc::walls),
+    ("discmach", disc::mach),
+    ("discswirl", disc::swirl),
+    ("disctilt", disc::tilt),
+    ("dischover", disc::hover),
+    ("disclevel", disc::level),
+    ("discwing", disc::wing),
+    ("disccouple", disc::couple),
 ];
 
 fn main() {
@@ -173,6 +187,29 @@ fn bluff(g: &Gpu) {
         let layer = if laminar { "laminar" } else { "turbulent" };
         let note = format!("{layer} layer, D = {cells} cells, side 6 D, cs 0.12; {}", second(q.x / area, r.x / area));
         row(&format!("{name} Cd, Re {re:.0e}"), expected, f.x / area, &note);
+    }
+}
+
+/// How far chance decides about the laminar sphere: at six places within a cell, with the
+/// equilibrium that prefers no direction of the grid (the default) and with the plain one.
+fn position(g: &Gpu) {
+    for cells in [24.0f32, 32.0] {
+        for isotropic in [false, true] {
+            let d = tunnel(cells, 3.0, 6.0, 6.0, 3.0, true);
+            let p = SimParams { u: 0.08, re: 1e5, laminar: true, ..Default::default() };
+            let mut s = Solver::with_options(&g.device, &g.queue, d, p, Options { isotropic, ..Default::default() });
+            s.set_parts(&[shapes::sphere(1.0, 0.5 * d.dx)]);
+            let cd: Vec<f32> = (0..6).map(|k| {
+                let at = vec3((k as f32 * 0.618).fract(), k as f32 / 6.0, 0.0) * d.dx;
+                s.set_transforms(&[Mat4::from_translation(at)], &[true], true);
+                s.reset();
+                average(&mut s, 40.0, 0.5).0.x / (0.25 * PI)
+            }).collect();
+            let m = mean(cd.iter().copied());
+            let scatter = mean(cd.iter().map(|c| (c - m).powi(2))).sqrt();
+            let list: Vec<String> = cd.iter().map(|c| format!("{c:.3}")).collect();
+            row(&format!("sphere Cd, Re 1e5, laminar, D = {cells} cells"), 0.47, m, &format!("isotropic {isotropic}, mean of 6 places in a cell, scatter {scatter:.3}: {}", list.join(" ")));
+        }
     }
 }
 

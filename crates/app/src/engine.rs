@@ -6,18 +6,23 @@ use crate::{
     i18n::{Lang, Message},
     metrics::{Metrics, StepController},
     overlay::{LatticeView, Seen},
+    rotor::{self, Job, Pace, RotorReport, Rotors},
     setup::Setup,
 };
 use glam::{Mat4, Vec3, Vec4};
 use k3d_geom::{
-    scene::{RefValues, Scene},
+    scene::{RefValues, Scene, Shape, attitude},
     types::{Domain, Part},
 };
-use k3d_render::{Arrow, BodyColor, Camera, Field, Fields, Frame, Prepared, Renderer, SmokeTint, ViewSettings, friction_range};
-use k3d_sim::{Loads, SimParams, Solver};
+use k3d_render::{Arrow, BodyColor, Camera, DropMotion, Field, Fields, Frame, Overlay, Prepared, Renderer, SmokeTint, Spinner, ViewSettings, friction_range};
+use k3d_sim::{Disc, Loads, SimParams, Solver};
 use std::{
     collections::VecDeque,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -41,6 +46,14 @@ const NEW_BOX_DELAY: Duration = Duration::from_millis(250);
 const ARROW_SCALE: f32 = 2.2;
 pub const LIFT_COLOR: [f32; 3] = [0.30, 0.78, 1.0];
 pub const DRAG_COLOR: [f32; 3] = [0.86, 0.56, 0.24];
+pub const THRUST_COLOR: [f32; 3] = [0.52, 0.82, 0.52];
+/// Most that a blade turns between two pictures, as a share of the way to the next blade: more, and it
+/// would seem to stand or to run backwards.
+const TURN_LIMIT: f32 = 0.11;
+/// The flow starts anew when its speed changes by more than this factor.
+const OTHER_PACE: f32 = 1.3;
+/// Rain is only shown while the wind has this share of the measuring speed.
+const RAIN_WIND: f32 = 0.6;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum LiftTrust {
@@ -69,9 +82,10 @@ struct Picture {
     visible: Vec<bool>,
     selected: Option<usize>,
     /// None while they are hidden: the averages behind them go on changing for a moment.
-    arrows: Option<[Arrow; 2]>,
+    arrows: Option<Vec<Arrow>>,
     lattice: u64,
     params: SimParams,
+    drops: DropMotion,
     size: (u32, u32),
 }
 
@@ -108,6 +122,8 @@ pub struct Engine {
     pub turbulence: f32,
     /// Requested Reynolds number on the mean chord.
     pub re: f32,
+    /// Mean chord in metres and speed in m/s of the real thing: they decide how rain and dust move.
+    pub real: [f32; 2],
     /// The walls have a laminar boundary layer, as `Scene::surface` asks at this Reynolds number.
     pub laminar: bool,
     /// Let the bodies wander within one cell, see `SimParams::wander`. Loads are then averaged
@@ -130,6 +146,32 @@ pub struct Engine {
     shown_lead: f32,
     /// Deflection in degrees that replaces the first control surface (demo mode, UDP).
     pub control_override: Option<f32>,
+    /// Blade elements of the rotors in the scene.
+    pub rotors: Rotors,
+    /// Ncrit and trip of the fast analysis, which the blades share with the wings.
+    pub surface: [f32; 2],
+    /// Inlet speed and measuring speed with these rotors.
+    pub pace: Pace,
+    /// Wind in the tunnel of the real thing, m/s; in hover a light one that is not there in reality.
+    pub wind: f32,
+    /// Wind and fastest slipstream over it that suit both of two flows.
+    pub shared_wind: Option<[f32; 2]>,
+    /// How far the blades of every object are drawn turned, and by how much since the last picture.
+    blade_turns: Vec<[f32; 2]>,
+    /// Object of every rotor on screen with its matrix, without that turn.
+    rotor_places: Vec<(usize, Mat4)>,
+    /// Places and wind of the discs in the flow; None: there are new loads.
+    discs_from: Option<(Vec<(usize, Mat4)>, f32)>,
+    /// Fastest slipstream over the wind, for these reports in this wind.
+    wake: (Vec<usize>, f32, f32),
+    /// What keeps a rotor from acting on the air.
+    pub rotor_problem: Option<Message>,
+    /// What the discs did in the last batch, for checks.
+    #[cfg(test)]
+    pub last_discs: Vec<k3d_sim::DiscLoad>,
+    /// The graphics on the wings alone, to which those of the blades are added.
+    wing_overlay: Option<Overlay>,
+    blades_drawn: bool,
     /// Something outside the scene moves the model, so forces never settle (demo mode).
     pub driven: bool,
 
@@ -146,6 +188,30 @@ pub struct Engine {
     pub editing: bool,
     /// The GPU device is gone; only the scene can still be saved.
     pub lost: bool,
+    /// The graphics memory was full; the owner decides what to do about it.
+    pub out_of_memory: bool,
+    /// The last tunnel asked for could not be made.
+    pub tunnel_refused: bool,
+
+    /// The scene last asked for or shown, which may still be on its way.
+    newest: Arc<Scene>,
+
+    /// The design in the second flow, on the first of two that are compared.
+    pub beside: Option<Arc<Scene>>,
+    /// The box of the first flow, on the second one.
+    pub follows: Option<Domain>,
+    /// The second one asks the first for a box that suits both.
+    pub wants_box: bool,
+    /// Moves the model of the second flow by less than a cell, so that its nose lies between the
+    /// cells as that of the first does, and puts it on the same ground.
+    pub shift: Vec3,
+    nose: Option<Vec3>,
+    /// End of the colour scale of the friction, on the second flow that of the first.
+    friction_end: Option<f32>,
+    /// Playhead of the first flow after its last frame.
+    seen_playhead: f32,
+    /// Set by the device at once, for both flows.
+    gone: Arc<AtomicBool>,
     /// Pictures drawn so far.
     pub draws: u64,
 
@@ -202,7 +268,10 @@ impl Engine {
         }
         let (events, gpu_events) = mpsc::channel();
         let losses = events.clone();
+        let gone = Arc::new(AtomicBool::new(false));
+        let noticed = gone.clone();
         dev.set_device_lost_callback(move |_, reason| {
+            noticed.store(true, Ordering::Relaxed);
             let _ = losses.send(GpuEvent::Lost(reason));
         });
         dev.on_uncaptured_error(Arc::new(move |e| {
@@ -211,13 +280,36 @@ impl Engine {
                 other => GpuEvent::Error(other.to_string()),
             });
         }));
+        let mut engine = Engine::assemble((dev, queue), Renderer::new(dev, queue), tunnel, scene.clone(), gpu_events, gone);
+        if let Some(setup) = setup {
+            setup.put_into(&mut engine);
+        }
+        engine.request(scene, Change::Scene);
+        engine
+    }
+
+    /// A second flow on the same card, for another design. Errors of the card are reported by the
+    /// first one. It starts when `follow_box` gives it a box.
+    pub fn twin(&self, scene: Arc<Scene>) -> Self {
+        let silent = mpsc::channel().1;
+        Engine::assemble((&self.dev, &self.queue), self.render.twin(), self.tunnel, scene, silent, self.gone.clone())
+    }
+
+    fn assemble(
+        (dev, queue): (&wgpu::Device, &wgpu::Queue),
+        render: Renderer,
+        tunnel: Tunnel,
+        scene: Arc<Scene>,
+        gpu_events: mpsc::Receiver<GpuEvent>,
+        gone: Arc<AtomicBool>,
+    ) -> Self {
         let mut view = ViewSettings::default();
         view.arrows.show = false;
         view.studio.tunnel = false;
-        let mut engine = Engine {
+        Engine {
             dev: dev.clone(),
             queue: queue.clone(),
-            render: Renderer::new(dev, queue),
+            render,
             sim: None,
             scene: scene.clone(),
             parts: vec![],
@@ -233,6 +325,7 @@ impl Engine {
             speed: 0.08,
             turbulence: DEFAULT_TURBULENCE,
             re: 1.0e5,
+            real: [0.15, 10.0],
             laminar: false,
             wander: 0.0,
             split_drag: true,
@@ -244,6 +337,20 @@ impl Engine {
             shown_lead: 0.0,
             control_override: None,
             driven: false,
+            rotors: Rotors::default(),
+            surface: [9.0, 1.0],
+            pace: Pace::new(0.08, 1.0),
+            wind: 10.0,
+            shared_wind: None,
+            blade_turns: vec![],
+            rotor_places: vec![],
+            wake: Default::default(),
+            discs_from: None,
+            rotor_problem: None,
+            #[cfg(test)]
+            last_discs: vec![],
+            wing_overlay: None,
+            blades_drawn: false,
             lattice: LatticeView::default(),
             metrics: Metrics::default(),
             controller: StepController::default(),
@@ -252,6 +359,17 @@ impl Engine {
             error: None,
             editing: false,
             lost: false,
+            out_of_memory: false,
+            tunnel_refused: false,
+            newest: scene.clone(),
+            beside: None,
+            follows: None,
+            wants_box: false,
+            shift: Vec3::ZERO,
+            nose: None,
+            friction_end: None,
+            seen_playhead: 0.0,
+            gone,
             draws: 0,
             builder: Builder::spawn(dev.clone(), queue.clone()),
             in_flight: None,
@@ -276,12 +394,7 @@ impl Engine {
             look: None,
             flowed_at: None,
             gpu_events,
-        };
-        if let Some(setup) = setup {
-            setup.put_into(&mut engine);
         }
-        engine.request(scene, Change::Scene);
-        engine
     }
 
     // ---- building ----
@@ -294,9 +407,15 @@ impl Engine {
         self.generation += 1;
         let change = if self.scene_failed { Change::Scene } else { change };
         let change = self.waiting.take().map_or(change, |(_, earlier)| earlier.max(change));
+        self.newest = scene.clone();
         self.waiting = Some((scene, change));
         self.invalidate();
         self.dispatch();
+    }
+
+    /// The same scene once more, for something else that has changed.
+    pub fn request_again(&mut self, change: Change) {
+        self.request(self.newest.clone(), change);
     }
 
     pub fn is_building(&self) -> bool {
@@ -304,7 +423,7 @@ impl Engine {
     }
 
     /// Another scene is on its way. Its angle and time are set already, so the old model would jump.
-    fn is_loading_scene(&self) -> bool {
+    pub fn is_loading_scene(&self) -> bool {
         self.in_flight == Some(Change::Scene) || self.waiting.as_ref().is_some_and(|(_, c)| *c == Change::Scene)
     }
 
@@ -323,9 +442,12 @@ impl Engine {
                 scene,
                 change,
                 current: self.sim.as_ref().map(|s| *s.domain()),
+                lacks_discs: self.sim.as_ref().is_some_and(|s| !s.has_disc_shaders()),
                 tunnel: self.tunnel,
                 alpha: self.alpha,
                 beta: self.beta,
+                beside: self.beside.clone(),
+                follow: self.follows,
             });
             self.in_flight = Some(change);
             self.sent_at = Instant::now();
@@ -335,6 +457,14 @@ impl Engine {
     /// Take over finished geometry. Returns true when another scene was loaded.
     pub fn update(&mut self) -> bool {
         self.take_gpu_events();
+        let jobs = self.rotor_jobs();
+        if let Some(others) = self.rotors.follow(jobs) {
+            self.discs_from = None;
+            // Whoever turned the model has said so already, and one that moves by itself never comes to rest.
+            if others {
+                self.invalidate();
+            }
+        }
         let mut loaded = false;
         while let Some(result) = self.builder.try_recv() {
             self.in_flight = None;
@@ -354,6 +484,7 @@ impl Engine {
                 }
                 Err(Failed { change, message }) => {
                     self.scene_failed |= change == Change::Scene;
+                    self.tunnel_refused |= change > Change::Geometry;
                     self.error = Some(message);
                 }
             }
@@ -368,7 +499,11 @@ impl Engine {
             self.new_box_at = self.new_box_at.map(|_| Instant::now() + NEW_BOX_DELAY);
         } else if self.new_box_at.is_some_and(|t| Instant::now() >= t) && !self.is_building() {
             self.new_box_at = None;
-            self.request(self.scene.clone(), Change::Tunnel);
+            if self.follows.is_some() {
+                self.wants_box = true;
+            } else {
+                self.request(self.scene.clone(), Change::Tunnel);
+            }
         }
         loaded
     }
@@ -390,6 +525,7 @@ impl Engine {
             GpuEvent::OutOfMemory => {
                 // Buffers are missing now, so the solver cannot go on. Fewer cells build a new one.
                 self.sim = None;
+                self.out_of_memory = true;
                 self.error = Some(Message::new(
                     "Ekran kartı belleği doldu ve akış durdu. Tünel sekmesinde daha küçük bir hücre sayısı seçin.",
                     "The graphics card ran out of memory and the flow stopped. Choose fewer cells in the Tunnel tab.",
@@ -427,6 +563,9 @@ impl Engine {
 
     fn install(&mut self, b: Built) {
         let new_solver = b.solver.is_some();
+        if new_solver {
+            self.discs_from = None;
+        }
         if let Some(sim) = b.solver {
             self.render.bind_fields(&fields(&sim));
             self.sim = Some(sim);
@@ -441,7 +580,7 @@ impl Engine {
             if !same_parts {
                 sim.set_parts(&b.parts.iter().map(|p| p.sdf.clone()).collect::<Vec<_>>());
             }
-            sim.set_moment_ref(b.pivot);
+            sim.set_moment_ref(b.pivot + self.shift);
         }
         if self.shown <= b.generation {
             self.scene = b.scene;
@@ -452,6 +591,7 @@ impl Engine {
         self.outermost = b.outermost;
         self.reference = Some(b.reference);
         self.pivot = b.pivot;
+        self.nose = b.nose;
         self.new_box_at = b.needs_new_box.then(|| Instant::now() + NEW_BOX_DELAY);
         self.teleport = true;
         self.invalidate();
@@ -470,6 +610,7 @@ impl Engine {
         if let Some((waiting, _)) = &mut self.waiting {
             *waiting = scene.clone();
         }
+        self.newest = scene.clone();
         self.scene = scene;
         self.color_parts(vec![]);
     }
@@ -488,13 +629,16 @@ impl Engine {
     fn slowest_spin_rate(&self) -> f32 {
         let turns_times_radius = |part: &Part| {
             let object = &self.scene.objects[part.object];
+            if !object.shape.is_solid() {
+                return 0.0;
+            }
             let (lo, hi) = part.mesh.bounds();
             let far = lo.abs().max(hi.abs());
             object.spin.abs() * object.base.scale * far.y.max(far.z)
         };
         let fastest = self.parts.iter().map(turns_times_radius).fold(0.0, f32::max);
         // Wall speed / wind speed = 2 pi * turns * radius / (chord * rate). Keep 10 % in reserve.
-        std::f32::consts::TAU * fastest * self.speed / (0.9 * MAX_WALL_SPEED * self.chord())
+        std::f32::consts::TAU * fastest * self.pace.unit / (0.9 * MAX_WALL_SPEED * self.chord())
     }
 
     /// Rake, slices and layers that suit a newly loaded model, and the camera. The palette is one
@@ -548,7 +692,17 @@ impl Engine {
 
     /// Point the camera at the model and the start of its wake.
     pub fn frame_model(&mut self) {
-        if let Some((lo, hi)) = self.render.bounds(&self.world, &self.visible) {
+        self.frame_beside(None);
+    }
+
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.render.bounds(&self.world, &self.visible)
+    }
+
+    /// The same, with room for a second model that is seen with the same camera.
+    pub fn frame_beside(&mut self, other: Option<(Vec3, Vec3)>) {
+        if let Some((lo, hi)) = self.bounds() {
+            let (lo, hi) = other.map_or((lo, hi), |o| (lo.min(o.0), hi.max(o.1)));
             let chord = self.chord();
             let (w, h) = self.render.size();
             self.camera.frame(lo - Vec3::X * 0.3 * chord, hi + Vec3::X * 1.4 * chord, w as f32 / h as f32);
@@ -560,6 +714,7 @@ impl Engine {
     /// The flow is about to change: throw away the averages.
     pub fn invalidate(&mut self) {
         self.metrics.invalidate();
+        self.render.recount_catch();
         self.stale_until = self.sim.as_ref().map_or(0, |s| s.steps_done());
         self.last_sample_time = self.flow_time;
     }
@@ -578,6 +733,7 @@ impl Engine {
         self.stale_until = 0;
         self.teleport = true;
         self.picture = None;
+        self.blade_turns.clear();
     }
 
     /// The model turns from one frame to the next, and its walls push the air along. For slow,
@@ -634,13 +790,110 @@ impl Engine {
     /// Reynolds number of the flow in the tunnel, after the solver's viscosity limit: the one
     /// asked for, or the highest that the grid resolves.
     pub fn effective_re(&self) -> f32 {
-        let solved = self.sim.as_ref().map_or(self.re, |s| s.effective_re() * self.chord() / s.domain().ref_len);
+        let solved = self.sim.as_ref().map_or(self.re, |s| solved_re(s) * self.chord() / s.domain().ref_len);
         if solved < self.re * 0.98 { solved } else { self.re }
     }
 
     /// The grid cannot resolve the Reynolds number asked for.
     pub fn re_limited(&self) -> bool {
         self.effective_re() < self.re
+    }
+
+    // ---- two flows ----
+
+    /// One of two flows that are compared.
+    pub fn is_paired(&self) -> bool {
+        self.beside.is_some() || self.follows.is_some()
+    }
+
+    /// The first flow is about to get another box, or has none yet.
+    pub fn is_box_due(&self) -> bool {
+        let larger = |c: Change| c > Change::Geometry;
+        self.sim.is_none() || self.in_flight.is_some_and(larger) || self.waiting.as_ref().is_some_and(|(_, c)| larger(*c))
+    }
+
+    /// Another design for the second flow. Before it has a box there is nothing to build yet.
+    pub fn show_other(&mut self, scene: Arc<Scene>) {
+        if self.follows.is_some() {
+            self.request(scene, Change::Geometry);
+        } else {
+            (self.newest, self.scene) = (scene.clone(), scene);
+        }
+    }
+
+    /// Build the tunnel of the second flow with the box of the first.
+    pub fn follow_box(&mut self, box_: Domain) {
+        self.follows = Some(box_);
+        self.request_again(Change::Tunnel);
+    }
+
+    /// Take over camera, layers and the state of the air from the first flow, so that the two
+    /// differ in the model alone. Call it before the frames of both.
+    pub fn mirror(&mut self, first: &Engine) {
+        self.camera = first.camera;
+        if self.view != first.view {
+            self.view = first.view.clone();
+        }
+        self.render.economy = first.render.economy;
+        self.friction_end = first.sim.as_ref().map(|s| friction_range(solved_re(s)));
+        (self.tunnel, self.lead, self.surface) = (first.tunnel, first.lead, first.surface);
+        self.real = first.real;
+        if self.chord() != first.chord() && self.scene.is_led_by_rotor() && first.scene.is_led_by_rotor() {
+            // Rotors differ in size, and that is what one compares.
+            self.real[0] = first.metres() * self.chord();
+        }
+        (self.wander, self.split_drag, self.playing) = (first.wander, first.split_drag, first.playing);
+        // The same seconds of animation in the same wind.
+        self.anim_rate = first.anim_rate * first.chord() / self.chord();
+
+        let air = |e: &Engine| (e.re, e.speed, e.turbulence, e.control_override, e.driven, e.beta);
+        if air(self) != air(first) {
+            (self.re, self.speed, self.turbulence) = (first.re, first.speed, first.turbulence);
+            (self.control_override, self.driven) = (first.control_override, first.driven);
+            self.metrics.polar.clear();
+            // The demo glides from the first frame on, without a jump and with running averages.
+            if !first.driven {
+                self.invalidate();
+            }
+            self.teleport |= first.teleport;
+        }
+        if (self.alpha, self.beta) != (first.alpha, first.beta) {
+            (self.alpha, self.beta) = (first.alpha, first.beta);
+            if first.teleport { self.attitude_changed() } else { self.check_box = true }
+        }
+        let jumped = first.playhead != self.seen_playhead;
+        if jumped || first.scene.loop_len == self.scene.loop_len {
+            self.playhead = first.playhead;
+        }
+        if jumped && moves_by_itself(&self.scene) {
+            self.pose_jumped();
+        }
+        let shift = self.aligned_with(first);
+        if shift.distance(self.shift) > 0.02 * first.sim.as_ref().map_or(0.0, |s| s.domain().dx) && !first.editing && !first.driven {
+            self.shift = shift;
+            self.attitude_changed();
+        }
+    }
+
+    /// Call after the frame of the first flow.
+    pub fn note_playhead(&mut self, first: &Engine) {
+        self.seen_playhead = first.playhead;
+    }
+
+    /// The drag of thin noses depends on where they lie between the cells: see `shift`.
+    fn aligned_with(&self, first: &Engine) -> Vec3 {
+        let (Some(a), Some(b), Some(sim)) = (first.nose, self.nose, &first.sim) else { return self.shift };
+        let place = |e: &Engine, p: Vec3| attitude(e.alpha, e.beta, e.pivot).transform_point3(p);
+        let (d, dx) = (place(first, a) - place(self, b), sim.domain().dx);
+        let part = d - (d / dx).round() * dx;
+        let y = if sim.domain().ground { first.lowest() - self.lowest() } else { part.y };
+        Vec3::new(part.x, y, 0.0)
+    }
+
+    /// Lowest point of the model at rest, without `shift`.
+    fn lowest(&self) -> f32 {
+        let world = self.scene.transforms(0.0, self.alpha, self.beta, self.pivot);
+        self.render.bounds(&world, &self.visible).map_or(0.0, |b| b.0.y)
     }
 
     // ---- one frame ----
@@ -652,13 +905,21 @@ impl Engine {
             self.ran_last_frame = false;
             return;
         }
+        // Without its rotor the flow would begin as another one.
+        let steps = if self.waits_for_rotors() { 0 } else { steps };
+        self.set_pace();
         self.update_solver_params();
         self.read_loads(frame_ms);
         self.ran_last_frame = steps > 0;
         // Reading results is where a lost device shows first; encoding on it would panic.
         self.take_gpu_events();
+        if self.gone.load(Ordering::Relaxed) {
+            return;
+        }
         self.advance_animation(steps);
+        self.turn_blades(steps);
         self.place_model();
+        self.place_discs();
         self.place_lattice();
         self.check_box_after_turn();
         self.check_wall_speed(steps);
@@ -685,9 +946,22 @@ impl Engine {
             chord,
             overridden: self.control_override.is_some(),
         };
-        if let Some(overlay) = self.lattice.follow(&seen) {
-            self.render.set_overlay(overlay);
+        let news = self.lattice.follow(&seen);
+        let blades = self.view.arrows.show && self.rotors.good().next().is_some();
+        if let Some(overlay) = &news {
+            self.wing_overlay.clone_from(overlay);
         }
+        if blades {
+            // The strips turn with the blades, so they are made for every picture.
+            let mut all = self.wing_overlay.clone().unwrap_or_default();
+            for (report, world, radius) in self.placed_rotors() {
+                crate::overlay::blade_loads(report, world, radius, self.turn_of(report.job.object), &mut all);
+            }
+            self.render.set_overlay(Some(all));
+        } else if news.is_some() || self.blades_drawn {
+            self.render.set_overlay(self.wing_overlay.clone());
+        }
+        self.blades_drawn = blades;
     }
 
     fn describe_picture(&self, selected: Option<usize>) -> Option<Picture> {
@@ -700,18 +974,41 @@ impl Engine {
             arrows: self.view.arrows.show.then(|| self.force_arrows()),
             lattice: self.lattice.version,
             params: self.sim.as_ref()?.params(),
+            drops: self.drop_motion(),
             size: self.render.size(),
         })
     }
 
+    /// How the particles of the layer "rain and dust" answer the air.
+    pub fn drop_motion(&self) -> DropMotion {
+        let d = &self.view.drops;
+        DropMotion::of(d.kind, d.size, self.real[0] / self.chord(), self.unit_speed().max(0.1))
+    }
+
+    /// Stokes number on the mean chord.
+    pub fn stokes_number(&self) -> f32 {
+        self.drop_motion().stop / self.chord()
+    }
+
+    /// Follow a particle that would fly to `aim` if nothing disturbed it: released where it still
+    /// flies like that, a chord before the model.
+    /// Returns that point.
+    pub fn follow_drop(&mut self, aim: Vec3) -> Option<Vec3> {
+        let (low, _) = self.render.bounds(&self.world, &self.visible)?;
+        let way = Vec3::new(1.0, -self.drop_motion().fall, 0.0);
+        let from = aim - way * (aim.x - (low.x - self.chord())).max(0.0);
+        self.render.follow(from);
+        Some(from)
+    }
+
     /// Flow time of `steps`, in chord passages.
     fn passages(&self, steps: u32) -> f32 {
-        steps as f32 * self.speed / self.cells_per_chord().max(1e-3)
+        steps as f32 * self.pace.unit / self.cells_per_chord().max(1e-3)
     }
 
     /// Steps needed for a number of chord passages.
     pub fn steps_for(&self, passages: f32) -> u64 {
-        (passages * self.cells_per_chord() / self.speed).round() as u64
+        (passages * self.cells_per_chord() / self.pace.unit).round() as u64
     }
 
     fn update_solver_params(&mut self) {
@@ -719,15 +1016,17 @@ impl Engine {
         let Some(sim) = self.sim.as_mut() else { return };
         // The box keeps its reference length while the chord is edited.
         let ref_len = sim.domain().ref_len;
-        let re = self.re * ref_len / chord;
+        // Counted with the measuring speed; the solver wants it for the wind.
+        let re = self.re * ref_len / chord * self.pace.wind();
         let mut params =
-            SimParams { u: self.speed, re, turbulence: 0.01 * self.turbulence, wander: self.wander, friction: self.split_drag, ..sim.params() };
+            SimParams { u: self.pace.inlet, unit: self.pace.unit, re, turbulence: 0.01 * self.turbulence, wander: self.wander, friction: self.split_drag, ..sim.params() };
         if sim.params() != params {
             sim.set_params(params);
         }
         // The grid may not reach the Reynolds number asked for; what counts is the one it has.
-        params.laminar = self.scene.is_laminar(sim.effective_re() * chord / ref_len) && laminar_fits(sim, &self.tunnel);
+        params.laminar = self.scene.is_laminar(solved_re(sim) * chord / ref_len) && laminar_fits(sim, &self.tunnel);
         params.shear = self.view.body.needs_shear() && shear_fits(sim, &self.tunnel, params.laminar);
+        self.render.allow_catch = catch_fits(sim, &self.tunnel, params.laminar);
         let rebind = sim.params().shear != params.shear;
         if sim.params() != params {
             sim.set_params(params);
@@ -757,8 +1056,15 @@ impl Engine {
         self.view.body.needs_shear() && self.sim.as_ref().is_some_and(|s| !shear_fits(s, &self.tunnel, self.laminar))
     }
 
+    /// And for what the surface catches.
+    pub fn catch_too_large(&self) -> bool {
+        self.view.drops.on && self.view.body.color == BodyColor::Catch && !self.render.allow_catch
+    }
+
     fn read_loads(&mut self, frame_ms: f32) {
         let Some(loads) = self.sim.as_mut().and_then(|s| s.poll()) else { return };
+        #[cfg(test)]
+        self.last_discs.clone_from(&loads.discs);
         if loads.unstable {
             self.reset();
             self.error = Some(Message::new(
@@ -773,7 +1079,9 @@ impl Engine {
         // Taken out, because a paused solver keeps reporting the same step.
         let Some(batch) = self.batches.pop_front_if(|b| b.last_step == loads.step) else { return };
         if self.ran_last_frame {
-            self.controller.observe(loads.gpu_ms, frame_ms, batch.steps);
+            // The other flow takes as long, and both have to fit in the frame.
+            let flows = if self.is_paired() { 2.0 } else { 1.0 };
+            self.controller.observe(loads.gpu_ms.map(|ms| ms * flows), frame_ms, batch.steps);
         }
         if loads.step > self.stale_until {
             let dt = batch.time - self.last_sample_time;
@@ -834,6 +1142,21 @@ impl Engine {
             }
             None => self.scene.transforms(self.playhead, self.alpha, self.beta, self.pivot),
         };
+        if self.shift != Vec3::ZERO {
+            let shift = Mat4::from_translation(self.shift);
+            self.world.iter_mut().for_each(|m| *m = shift * *m);
+        }
+        self.rotor_places.clear();
+        for (part, m) in self.parts.iter().zip(&mut self.world) {
+            if let Some(Shape::Rotor(p)) = self.scene.objects.get(part.object).map(|o| &o.shape) {
+                self.rotor_places.push((part.object, *m));
+                let turn = self.blade_turns.get(part.object).map_or(0.0, |t| t[0]);
+                *m *= Mat4::from_axis_angle(p.axis(), turn);
+            }
+        }
+        if let Some(sim) = &mut self.sim {
+            sim.set_moment_ref(self.pivot + self.shift);
+        }
         self.visible = self.parts.iter().map(|p| self.scene.objects.get(p.object).is_some_and(|o| o.visible)).collect();
     }
 
@@ -855,7 +1178,7 @@ impl Engine {
             self.wall_limited = self.outermost.iter().enumerate().any(|(i, points)| {
                 let (new, old) = (self.world[i], self.last_world[i]);
                 let too_fast = |p: &Vec3| new.transform_point3(*p).distance(old.transform_point3(*p)) > limit;
-                self.visible[i] && new != old && points.iter().any(too_fast)
+                self.visible[i] && new != old && self.is_wall(i) && points.iter().any(too_fast)
             });
         }
         self.last_world.clone_from(&self.world);
@@ -863,11 +1186,27 @@ impl Engine {
 
     fn submit(&mut self, steps: u32, selected: Option<usize>) {
         let arrows = self.force_arrows();
+        let spinners = self.spinners();
+        let drops = self.drop_motion();
+        let friction_end = self.friction_end;
+        // The solver does not see the blades.
+        let walls: Vec<bool> = (0..self.parts.len()).map(|i| self.visible.get(i).copied().unwrap_or(false) && self.is_wall(i)).collect();
+        let still: Vec<Mat4> = self.world.iter().enumerate().map(|(i, m)| if self.is_wall(i) { *m } else { Mat4::IDENTITY }).collect();
         let passages = self.passages(steps);
         let moved = (steps as f32 + self.lead - self.shown_lead).max(0.0);
         self.shown_lead = self.lead;
+        // Two pictures of half the width: half of the points in each for the same density and cost.
+        let mut thinned = None;
+        if self.is_paired() {
+            let view = thinned.insert(self.view.clone());
+            view.dye.grains /= 2;
+            view.smoke.particles /= 2;
+        }
+        if self.is_rain_off() {
+            thinned.get_or_insert_with(|| self.view.clone()).drops.on = false;
+        }
         let Some(sim) = self.sim.as_mut() else { return };
-        sim.set_transforms(&self.world, &self.visible, self.teleport || steps == 0);
+        sim.set_transforms(&still, &walls, self.teleport || steps == 0);
         self.teleport = false;
         let mut encoder = self.dev.create_command_encoder(&Default::default());
         sim.encode(&mut encoder, steps);
@@ -875,14 +1214,17 @@ impl Engine {
             &mut encoder,
             &Frame {
                 camera: self.camera,
-                view: &self.view,
+                view: thinned.as_ref().unwrap_or(&self.view),
                 world: &self.world,
                 visible: &self.visible,
                 selected,
-                flow_cells: moved * self.speed,
+                flow_cells: moved * self.pace.unit,
                 time: self.playhead,
                 arrows: &arrows,
-                friction_range: friction_range(sim.effective_re()),
+                friction_range: friction_end.unwrap_or_else(|| friction_range(solved_re(sim))),
+                drops,
+                wind: self.pace.wind(),
+                spinners: &spinners,
             },
         );
         self.queue.submit([encoder.finish()]);
@@ -899,14 +1241,279 @@ impl Engine {
         }
     }
 
-    fn force_arrows(&self) -> [Arrow; 2] {
-        let length = ARROW_SCALE * self.chord();
-        let m = self.metrics.mean;
-        [
-            Arrow { from: self.pivot, to: self.pivot + Vec3::Y * m.x * length, color: LIFT_COLOR },
-            Arrow { from: self.pivot, to: self.pivot + Vec3::X * m.y * length, color: DRAG_COLOR },
-        ]
+    fn force_arrows(&self) -> Vec<Arrow> {
+        // Beside a rotor all arrows have the scale of its thrust.
+        let length = self.arrow_length() * self.coefficient_force();
+        let (m, from) = (self.metrics.mean, self.pivot + self.shift);
+        let mut arrows = vec![];
+        if self.has_walls() {
+            arrows.push(Arrow { from, to: from + Vec3::Y * m.x * length, color: LIFT_COLOR });
+            arrows.push(Arrow { from, to: from + Vec3::X * m.y * length, color: DRAG_COLOR });
+        }
+        arrows.extend(self.thrust_arrows().map(|(from, to, _)| Arrow { from, to, color: THRUST_COLOR }));
+        arrows
     }
+
+    // ---- rotors ----
+
+    /// Whether the flow sees this part.
+    fn is_wall(&self, part: usize) -> bool {
+        self.parts.get(part).and_then(|p| self.scene.objects.get(p.object)).is_some_and(|o| o.shape.is_solid())
+    }
+
+    /// A body whose forces the simulation measures.
+    pub fn has_walls(&self) -> bool {
+        self.scene.objects.iter().any(|o| o.visible && o.shape.is_solid())
+    }
+
+    /// Metres per scene unit.
+    pub fn metres(&self) -> f32 {
+        rotor::metres(self.real[0], self.chord())
+    }
+
+    /// The rotors of the scene as they stand in the wind now.
+    pub fn rotor_jobs(&self) -> Vec<Job> {
+        let objects = self.scene.objects.iter().enumerate().filter(|(_, o)| o.visible);
+        let rotors = objects.filter_map(|(i, o)| if let Shape::Rotor(p) = &o.shape { Some((i, o, p)) } else { None });
+        let mut rotors = rotors.take(rotor::MOST).peekable();
+        if rotors.peek().is_none() || self.reference.is_none() {
+            return vec![];
+        }
+        let (turn, metres) = (attitude(self.alpha, self.beta, self.pivot), f64::from(self.metres()));
+        rotors
+            .map(|(object, o, p)| {
+                let pose = o.pose_at(self.playhead).0;
+                let axis = (turn * pose.matrix()).transform_vector3(p.axis()).normalize_or_zero();
+                Job {
+                    object,
+                    params: p.clone(),
+                    metres: metres * f64::from(pose.scale.max(1e-3)),
+                    speed: f64::from(self.real[1].max(0.0)),
+                    // Turning about the wind changes nothing, and neither does the last digit.
+                    lean: (f64::from(axis.x) * 1e4).round() * 1e-4,
+                    ncrit: self.surface[0],
+                    trip: self.surface[1],
+                }
+            })
+            .collect()
+    }
+
+    /// The loads on screen are those of the scene as it is, and the flow can take them.
+    pub fn rotors_ready(&self) -> bool {
+        let jobs = self.rotor_jobs();
+        jobs.is_empty() || self.rotors.is_current(&jobs) && self.sim.as_ref().is_none_or(Solver::has_disc_shaders)
+    }
+
+    /// There are loads of these very rotors, although perhaps of a moment ago, when they stood a little differently.
+    pub fn rotors_known(&self) -> bool {
+        let jobs = self.rotor_jobs();
+        jobs.is_empty() || self.rotors.is_about(&jobs) && self.sim.as_ref().is_none_or(Solver::has_disc_shaders)
+    }
+
+    /// A flow does not begin before the first loads are there. Later ones come while it runs.
+    fn waits_for_rotors(&self) -> bool {
+        let first = self.rotors.reports.is_empty() || self.sim.as_ref().is_some_and(|s| s.steps_done() == 0);
+        first && !self.rotors_known()
+    }
+
+    /// Wait for the loads, for pictures without a window.
+    pub fn finish_rotors(&mut self) {
+        let jobs = self.rotor_jobs();
+        if !jobs.is_empty() && !self.rotors.is_current(&jobs) {
+            self.rotors.finish(jobs);
+            self.discs_from = None;
+        }
+    }
+
+    /// Lightest wind that the rotors of this scene need, m/s.
+    pub fn least_wind(&self) -> f32 {
+        self.rotors.good().map(|r| r.least_wind()).fold(0.0, f64::max) as f32
+    }
+
+    /// Fastest slipstream in this wind (m/s), over the wind.
+    pub fn wake_in(&mut self, wind: f32) -> f32 {
+        let from: Vec<usize> = self.rotors.good().map(|r| Arc::as_ptr(r) as usize).collect();
+        if (&self.wake.0, self.wake.1) != (&from, wind) {
+            let wake = |r: &Arc<RotorReport>| {
+                let lean = r.job.lean as f32;
+                Disc { axis: Vec3::new(lean, (1.0 - lean * lean).max(0.0).sqrt(), 0.0), load: r.table(f64::from(wind)), ..Disc::uniform(Vec3::ZERO, 1.0, 0.0) }.wake_speed()
+            };
+            self.wake = (from, wind, self.rotors.good().map(wake).fold(1.0, f32::max));
+        }
+        self.wake.2
+    }
+
+    /// The real speed over which fields and coefficients are taken, m/s.
+    pub fn unit_speed(&self) -> f32 {
+        self.wind / self.pace.wind()
+    }
+
+    /// Nothing blows in reality; the tunnel keeps a breath of wind because the solver needs one.
+    pub fn is_hovering(&self) -> bool {
+        self.rotors.good().next().is_some() && self.wind > 1.001 * self.real[1]
+    }
+
+    /// Rain falls along the wind, and there is hardly any near hover.
+    pub fn is_rain_off(&self) -> bool {
+        self.view.drops.on && self.pace.wind() < RAIN_WIND
+    }
+
+    /// Choose the speeds of the tunnel for the rotors in it.
+    fn set_pace(&mut self) {
+        if self.rotors.reports.is_empty() && self.shared_wind.is_none() {
+            (self.wind, self.rotor_problem) = (self.real[1], None);
+            self.use_pace(Pace::new(self.speed, 1.0));
+            return;
+        }
+        let [wind, wake] = self.shared_wind.unwrap_or_else(|| {
+            let wind = self.real[1].max(self.least_wind()).max(0.01);
+            [wind, self.wake_in(wind)]
+        });
+        self.wind = wind;
+        self.use_pace(Pace::new(self.speed, wake));
+    }
+
+    fn use_pace(&mut self, new: Pace) {
+        let old = std::mem::replace(&mut self.pace, new);
+        if old == new {
+            return;
+        }
+        let far = |a: f32, b: f32| !(b / OTHER_PACE..=b * OTHER_PACE).contains(&a);
+        // A user who moves the slider of the inlet speed sees the flow follow; another rotor or hover is another flow.
+        if far(old.wind(), new.wind()) { self.reset() } else { self.invalidate() }
+    }
+
+    /// The grid takes only a part of the load of the rotors.
+    pub fn is_load_held_back(&self) -> bool {
+        !self.wake.0.is_empty() && self.pace.is_short_of(self.wake.2)
+    }
+
+    /// Reports with the world matrices of their objects, without the turning of the blades, and radii in the world.
+    fn placed_rotors(&self) -> impl Iterator<Item = (&Arc<RotorReport>, Mat4, f32)> {
+        self.rotors.good().filter_map(|r| {
+            let Shape::Rotor(p) = &self.scene.objects.get(r.job.object)?.shape else { return None };
+            let world = self.rotor_places.iter().find(|w| w.0 == r.job.object)?.1;
+            Some((r, world, p.radius() * world.x_axis.truncate().length()))
+        })
+    }
+
+    /// What the rotors do to the air in a wind of the real thing.
+    fn discs(&self, wind: f32) -> Vec<Disc> {
+        self.placed_rotors()
+            .map(|(r, world, radius)| Disc {
+                centre: world.w_axis.truncate(),
+                axis: world.transform_vector3(r.job.params.axis()).normalize_or_zero(),
+                aft: Vec3::X,
+                clockwise: false,
+                radius,
+                hub: r.rotor.root as f32 * radius,
+                thickness: 3.0,
+                load: r.table(f64::from(wind)),
+            })
+            .collect()
+    }
+
+    fn place_discs(&mut self) {
+        let now = Some((self.rotor_places.clone(), self.wind));
+        let Some(sim) = &self.sim else { return };
+        if !sim.has_disc_shaders() || (sim.discs().is_empty() && self.rotors.reports.is_empty()) || self.discs_from == now {
+            return;
+        }
+        let mut discs = self.discs(self.wind);
+        let domain = *sim.domain();
+        self.rotor_problem = discs.iter().find_map(|d| {
+            let cells = d.radius / domain.dx;
+            (cells < 6.0).then(|| {
+                Message::new(
+                    format!("Pervanenin yarıçapı bu ızgarada yalnız {cells:.0} hücre; akışa etki etmesi için en az 6 gerekir. Tünel sekmesinde daha çok hücre seçin."),
+                    format!("The rotor has a radius of only {cells:.0} cells on this grid and needs 6 to act on the air. Choose more cells in the Tunnel tab."),
+                )
+            })
+        });
+        // The box of a scene that was symmetric until now is on its way out.
+        discs.retain(|d| d.radius / domain.dx >= 6.0 && !(domain.symmetric && d.centre.z.abs() < d.radius));
+        if let Some(sim) = &mut self.sim {
+            sim.set_discs(&discs);
+        }
+        self.discs_from = now;
+    }
+
+    fn turn_of(&self, object: usize) -> f32 {
+        self.blade_turns.get(object).map_or(0.0, |t| t[0])
+    }
+
+    /// The blades turn in the slow motion of the flow, so that they and the air keep their real proportion, but never
+    /// so fast that the eye loses them.
+    fn turn_blades(&mut self, steps: u32) {
+        let Some(sim) = &self.sim else { return };
+        // Metres that the air of the measuring speed moves in one step, over that speed.
+        let seconds = steps as f32 * self.pace.inlet * sim.domain().dx * self.metres() / self.wind.max(1e-3);
+        let turns: Vec<(usize, f32)> = self
+            .rotors
+            .good()
+            .map(|r| {
+                let real = std::f32::consts::TAU * r.job.params.rpm / 60.0 * seconds;
+                (r.job.object, real.min(TURN_LIMIT * std::f32::consts::TAU / r.rotor.blades as f32))
+            })
+            .collect();
+        if !turns.is_empty() {
+            self.blade_turns.resize(self.scene.objects.len(), [0.0; 2]);
+        }
+        for (object, by) in turns {
+            if let Some(t) = self.blade_turns.get_mut(object) {
+                *t = [(t[0] + by).rem_euclid(std::f32::consts::TAU), by];
+            }
+        }
+    }
+
+    fn spinners(&self) -> Vec<Spinner> {
+        let rotors = self.scene.objects.iter().enumerate().filter(|(_, o)| o.visible && !o.shape.is_solid());
+        rotors
+            .filter_map(|(object, o)| {
+                let part = self.parts.iter().position(|p| p.object == object)?;
+                let (Shape::Rotor(p), world) = (&o.shape, self.world.get(part)?) else { return None };
+                Some(Spinner {
+                    part,
+                    centre: world.w_axis.truncate(),
+                    axis: world.transform_vector3(p.axis()).normalize_or_zero(),
+                    blade: world.transform_vector3(p.first_blade()).normalize_or_zero(),
+                    radius: p.radius() * world.x_axis.truncate().length(),
+                    blades: p.blades.clamp(1, 12),
+                    turned: self.blade_turns.get(object).map_or(0.0, |t| t[1]),
+                })
+            })
+            .take(k3d_render::MAX_SPINNERS)
+            .collect()
+    }
+
+    /// Newtons of a force coefficient of 1.
+    pub fn coefficient_force(&self) -> f32 {
+        let area = self.reference.map_or(0.0, |r| r.area) * self.metres().powi(2);
+        0.5 * 1.225 * self.unit_speed().powi(2) * area
+    }
+
+    /// Length of an arrow per newton. A wing keeps the usual scale of its coefficients; where a rotor leads, its thrust
+    /// grows with the load of the disc but stays within its size.
+    fn arrow_length(&self) -> f32 {
+        let led = self.placed_rotors().max_by(|a, b| a.2.total_cmp(&b.2)).filter(|_| self.scene.is_led_by_rotor());
+        let Some((r, _, radius)) = led else { return ARROW_SCALE * self.chord() / self.coefficient_force().max(1e-9) };
+        let c = r.thrust().abs() / (0.5 * 1.225 * f64::from(self.unit_speed()).powi(2) * r.rotor.disc_area());
+        1.8 * radius * (c / (1.0 + c) / r.thrust().abs().max(1e-9)) as f32
+    }
+
+    /// Thrust at every hub: from, to, newtons.
+    pub fn thrust_arrows(&self) -> impl Iterator<Item = (Vec3, Vec3, f64)> {
+        let length = self.arrow_length();
+        self.placed_rotors().map(move |(r, world, _)| {
+            let from = world.w_axis.truncate();
+            (from, from + world.transform_vector3(r.job.params.axis()).normalize_or_zero() * (r.thrust() as f32 * length), r.thrust())
+        })
+    }
+}
+
+/// Reynolds number that is simulated, with the measuring speed.
+fn solved_re(sim: &Solver) -> f32 {
+    sim.effective_re() * sim.params().measure() / sim.params().u
 }
 
 fn fields(sim: &Solver) -> Fields<'_> {
@@ -926,6 +1533,11 @@ fn laminar_fits(sim: &Solver, tunnel: &Tunnel) -> bool {
 /// What is painted comes after what the flow needs.
 fn shear_fits(sim: &Solver, tunnel: &Tunnel, laminar: bool) -> bool {
     fits(sim, tunnel, Solver::SHEAR_BYTES + if laminar { Solver::LAMINAR_BYTES } else { 0 })
+}
+
+/// Eight bytes per cell as well, beside the friction that the lines on the surface may ask for.
+fn catch_fits(sim: &Solver, tunnel: &Tunnel, laminar: bool) -> bool {
+    fits(sim, tunnel, 8 + if sim.params().shear { Solver::SHEAR_BYTES } else { 0 } + if laminar { Solver::LAMINAR_BYTES } else { 0 })
 }
 
 fn fits(sim: &Solver, tunnel: &Tunnel, extra_per_cell: u64) -> bool {
@@ -993,7 +1605,8 @@ mod tests {
     #[test]
     fn only_differing_keys_or_spin_count_as_motion() {
         assert!(moves_by_itself(&presets::get("flap_demo").unwrap()));
-        assert!(moves_by_itself(&presets::get("propeller").unwrap()));
+        // The blades of a rotor do not count: they are no walls.
+        assert!(!moves_by_itself(&presets::get("propeller").unwrap()));
         let mut scene = presets::get("wing").unwrap();
         scene.loop_len = 4.0;
         assert!(!moves_by_itself(&scene));

@@ -2,14 +2,16 @@
 
 use crate::{
     app::Studio,
+    compare,
+    engine::Engine,
     gizmo::{self, Projection, Tool},
-    i18n::Lang,
+    i18n::{Lang, Message},
     overlay::{DRAG_STRETCH, Notes, Point as Balance, Trust},
     theme,
 };
 use eframe::egui::*;
 use glam::{Vec2 as Point, Vec3};
-use k3d_render::{BodyColor, Field, field_color, field_range, friction_color, friction_range};
+use k3d_render::{BodyColor, Field, catch_color, field_color, field_range, friction_color, friction_range};
 
 const ORBIT_SPEED: f32 = 0.008;
 const ZOOM_SPEED: f32 = 0.002;
@@ -18,39 +20,128 @@ const OVERLAY_FILL: Color32 = Color32::from_rgba_premultiplied(18, 23, 29, 214);
 pub fn show(app: &mut Studio, ui: &mut Ui) {
     let (rect, response) = ui.allocate_exact_size(ui.available_size().max(Vec2::splat(1.0)), Sense::click_and_drag());
     let scale = ui.ctx().pixels_per_point();
-    app.viewport_pixels = [rect.width(), rect.height()].map(|n| (n * scale).round().max(1.0) as u32);
+    let compared = app.compare.is_some();
+    // A on the left, B on the right, with one camera.
+    let [left, right] = if compared { halves(rect) } else { [rect; 2] };
+    app.viewport_pixels = [left.width(), left.height()].map(|n| (n * scale).round().max(1.0) as u32);
     let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
     if app.engine.sim.is_none() && app.engine.is_building() {
         // Nothing was drawn yet, and slow cards take their time.
         ui.painter_at(rect).rect_filled(rect, 0.0, theme::CANVAS);
     } else {
-        ui.painter_at(rect).image(app.viewport_texture, rect, whole, Color32::WHITE);
+        ui.painter_at(rect).image(app.viewport_texture, left, whole, Color32::WHITE);
     }
-    ui.set_clip_rect(rect);
-
-    let view = Projection { camera: app.engine.camera, rect };
-    mark_model(app, ui, view);
+    let view = Projection { camera: app.engine.camera, rect: left };
     let labelled = app.panels.overlay && !app.panels.hidden;
-    lattice_notes(app, ui, view, labelled);
-    let gizmo_has_pointer = gizmo::show(app, ui, &response, view);
+    if let Some(c) = &app.compare {
+        ui.painter_at(rect).rect_filled(rect.with_min_x(left.right()), 0.0, theme::RULE);
+        if c.pair.engine.draws == 0 {
+            ui.painter_at(rect).rect_filled(right, 0.0, theme::CANVAS);
+        } else {
+            ui.painter_at(rect).image(c.texture, right, whole, Color32::WHITE);
+        }
+        ui.set_clip_rect(right);
+        lattice_notes(&c.pair.engine, app.lang, ui, Projection { rect: right, ..view }, labelled);
+    }
+    ui.set_clip_rect(left);
+    mark_model(app, ui, view);
+    lattice_notes(&app.engine, app.lang, ui, view, labelled);
+    let gizmo_has_pointer = gizmo::show(app, ui, &response, view) || crate::panels::stations::mark(app, ui, &response, view);
+    ui.set_clip_rect(rect);
     move_camera(app, ui, &response, rect);
     if response.clicked()
         && !gizmo_has_pointer
         && let Some(at) = response.interact_pointer_pos()
     {
-        app.select(object_under(app, view.ray(at)));
+        let other = app.compare.as_ref().filter(|_| at.x > left.right());
+        let (eye, dir) = if other.is_some() { Projection { rect: right, ..view }.ray(at) } else { view.ray(at) };
+        let hit = nearest_hit(other.map_or(&app.engine, |c| &c.pair.engine), (eye, dir));
+        let in_b = other.is_some();
+        if std::mem::take(&mut app.aiming) {
+            let aim = hit.map_or_else(|| point_in_the_air(app, eye, dir), |(t, _)| eye + dir * t);
+            app.follow_drop(aim);
+            app.plot = crate::app::Plot::Way;
+        } else if in_b {
+            if hit.is_some() {
+                app.show_message(Message::new(
+                    "B saklanan tasarımdır, düzenlenmez. Düzenlemek için Yer değiştir'e basın.",
+                    "B is the kept design and cannot be edited. Press Swap to edit it.",
+                ));
+            }
+        } else {
+            app.select(hit.map(|(_, object)| object));
+        }
     }
     if !app.panels.hidden {
         tool_bar(app, ui, rect);
         layer_bar(app, ui, rect);
     }
+    if compared {
+        name_designs(app, ui, [left, right]);
+    }
     if app.panels.overlay && !app.panels.hidden {
         axis_triad(app, ui, rect);
-        legends(app, ui, rect);
+        rotor_notes(app, ui, rect, view);
+        legends(app, ui, rect, left);
         hint(app, ui, rect);
     }
     if app.welcome && !app.panels.hidden {
         welcome(app.lang, ui, rect);
+    }
+}
+
+/// Two pictures with a thin line between them.
+fn halves(rect: Rect) -> [Rect; 2] {
+    const LINE: f32 = 2.0;
+    let width = ((rect.width() - LINE) * 0.5).floor().max(1.0);
+    let size = vec2(width, rect.height());
+    [Rect::from_min_size(rect.min, size), Rect::from_min_size(pos2(rect.right() - width, rect.top()), size)]
+}
+
+/// Which side is which, and what one can do with the two.
+fn name_designs(app: &mut Studio, ui: &mut Ui, sides: [Rect; 2]) {
+    let Some(c) = &app.compare else { return };
+    let l = app.lang;
+    let texts = compare::descriptions(app.scene(), c.pair.design(), l);
+    let names = [l.t("A, düzenlenen", "A, edited"), l.t("B, saklanan", "B, kept")];
+    let waiting = !c.running;
+    // Below the bars at the top, which reach over both pictures.
+    let top = if app.panels.hidden { 12.0 } else { 58.0 };
+    for (i, side) in sides.into_iter().enumerate() {
+        let place = Rect::from_min_size(side.min + vec2(12.0, top), vec2(side.width() - 24.0, 60.0));
+        ui.scope_builder(UiBuilder::new().id_salt(("design", i)).max_rect(place), |ui| {
+            Frame::new().fill(OVERLAY_FILL).corner_radius(5.0).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(names[i]).size(13.0).strong().color([theme::ACCENT, theme::DESIGN_B][i]));
+                    ui.add(Label::new(RichText::new(&texts[i]).size(12.0).color(theme::MUTED)).truncate());
+                });
+                if i == 1 && !app.panels.hidden {
+                    ui.horizontal(|ui| design_buttons(app, ui));
+                }
+            });
+        });
+    }
+    if waiting {
+        let text = l.t("B hazırlanıyor…", "Preparing B…");
+        ui.painter().text(sides[1].center_bottom() - vec2(0.0, 40.0), Align2::CENTER_CENTER, text, FontId::proportional(14.0), theme::TEXT);
+    }
+}
+
+fn design_buttons(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    ui.spacing_mut().item_spacing.x = 4.0;
+    let swap = l.t("A ile B yer değiştirir: şimdiki B düzenlenir, A saklanır.", "A and B change places: B can then be edited, and A is kept.");
+    if theme::button(ui, l.t("Yer değiştir", "Swap")).on_hover_text(swap).clicked() {
+        app.swap_designs();
+    }
+    let update = l.t("A'nın şimdiki hâli B olarak saklanır, önceki B gider.", "Keeps A as it is now as B, in place of the old one.");
+    if theme::button(ui, l.t("B'yi güncelle", "Update B")).on_hover_text(update).clicked() {
+        app.update_beside();
+    }
+    let end = l.t("A kalır, B gider. Ctrl+Z geri getirir. B dosyaya kaydedilmez.", "A stays, B goes. Ctrl+Z brings it back. B is not saved to the file.");
+    if theme::button(ui, l.t("Bitir", "End")).on_hover_text(end).clicked() {
+        app.compare_with(None);
     }
 }
 
@@ -83,7 +174,7 @@ fn mark_model(app: &Studio, ui: &Ui, view: Projection) {
 fn move_camera(app: &mut Studio, ui: &Ui, response: &Response, rect: Rect) {
     let camera = &mut app.engine.camera;
     let delta = response.drag_delta();
-    if response.dragged_by(PointerButton::Primary) && app.gizmo_drag.is_none() {
+    if response.dragged_by(PointerButton::Primary) && app.gizmo_drag.is_none() && app.station_drag.is_none() {
         camera.orbit(-delta.x * ORBIT_SPEED, delta.y * ORBIT_SPEED);
     }
     if response.dragged_by(PointerButton::Secondary) || response.dragged_by(PointerButton::Middle) {
@@ -97,9 +188,15 @@ fn move_camera(app: &mut Studio, ui: &Ui, response: &Response, rect: Rect) {
 
 // ---- picking ----
 
-/// Nearest visible object hit by a ray.
-fn object_under(app: &Studio, (eye, dir): (Vec3, Vec3)) -> Option<usize> {
-    let engine = &app.engine;
+/// Where a ray crosses the plane through the middle of the model that it meets most squarely.
+fn point_in_the_air(app: &Studio, eye: Vec3, dir: Vec3) -> Vec3 {
+    let to = app.engine.pivot - eye;
+    let axis = dir.abs().max_position();
+    eye + dir * (to[axis] / dir[axis]).max(0.0)
+}
+
+/// Nearest visible object hit by a ray, and how far along the ray.
+fn nearest_hit(engine: &Engine, (eye, dir): (Vec3, Vec3)) -> Option<(f32, usize)> {
     let mut nearest: Option<(f32, usize)> = None;
     for ((part, world), visible) in engine.parts.iter().zip(&engine.world).zip(&engine.visible) {
         if !visible {
@@ -116,7 +213,7 @@ fn object_under(app: &Studio, (eye, dir): (Vec3, Vec3)) -> Option<usize> {
             }
         }
     }
-    nearest.map(|(_, object)| object)
+    nearest
 }
 
 /// Moeller-Trumbore, both sides.
@@ -169,20 +266,68 @@ fn tool_bar(app: &mut Studio, ui: &mut Ui, rect: Rect) {
 fn layer_bar(app: &mut Studio, ui: &mut Ui, rect: Rect) {
     let l = app.lang;
     let view = &mut app.engine.view;
+    let mut hidden: &[&str] = &[];
+    let mut layers = [
+        (&mut view.dye.on, l.t("Boya", "Dye"), "D"),
+        (&mut view.smoke.on, l.t("Duman çizgileri", "Smoke lines"), "B"),
+        (&mut view.streamlines.on, l.t("Akım çizgileri", "Streamlines"), "S"),
+        (&mut view.air_grid.on, l.t("Hava ızgarası", "Air grid"), "H"),
+        (&mut view.drops.on, l.t("Yağmur", "Rain"), "P"),
+        (&mut view.vortices.on, l.t("Duman", "Smoke"), "Q"),
+        (&mut view.slices.z.on, l.t("Kesit", "Slice"), "V"),
+    ];
+    // In a small window the less common ones stay in the Layers tab, so that this bar does not
+    // cover the tools on the left.
+    let font = TextStyle::Button.resolve(ui.style());
+    let width = |text: &str| ui.painter().layout_no_wrap(text.into(), font.clone(), Color32::WHITE).size().x + 20.0;
+    let room = rect.width() - TOOLS_WIDTH;
+    for n in 0..=LESS_COMMON.len() {
+        hidden = &LESS_COMMON[..n];
+        if layers.iter().filter(|(_, _, key)| !hidden.contains(key)).map(|(_, text, _)| width(text)).sum::<f32>() <= room {
+            break;
+        }
+    }
     floating_bar(ui, "layers", Align2::RIGHT_TOP, rect, |ui| {
-        for (on, text, key) in [
-            (&mut view.dye.on, l.t("Boya", "Dye"), "D"),
-            (&mut view.smoke.on, l.t("Duman çizgileri", "Smoke lines"), "B"),
-            (&mut view.streamlines.on, l.t("Akım çizgileri", "Streamlines"), "S"),
-            (&mut view.air_grid.on, l.t("Hava ızgarası", "Air grid"), "H"),
-            (&mut view.vortices.on, l.t("Duman", "Smoke"), "Q"),
-            (&mut view.slices.z.on, l.t("Kesit", "Slice"), "V"),
-        ] {
-            if theme::toggle(ui, *on, text).on_hover_text(key).clicked() {
-                *on ^= true;
+        for (on, text, key) in layers.iter_mut().filter(|(_, _, key)| !hidden.contains(key)) {
+            if theme::toggle(ui, **on, text).on_hover_text(*key).clicked() {
+                **on ^= true;
             }
         }
     });
+}
+
+/// Keys of the layers that leave the bar first when it gets narrow.
+const LESS_COMMON: [&str; 5] = ["B", "S", "D", "P", "H"];
+/// The bar with select, move, rotate and scale, and the gaps around both bars.
+const TOOLS_WIDTH: f32 = 262.0;
+
+/// How a rotor acts on the flow, and its thrust at the arrow.
+fn rotor_notes(app: &Studio, ui: &Ui, rect: Rect, view: Projection) {
+    let (e, l) = (&app.engine, app.lang);
+    if e.rotors.good().next().is_none() {
+        return;
+    }
+    let painter = ui.painter();
+    let small = FontId::proportional(12.0);
+    let lines = crate::rotor::flow_notes(l, &e.pace, e.wind, e.is_hovering());
+    let corner = rect.left_bottom() + vec2(92.0, -18.0);
+    for (i, line) in lines.iter().rev().enumerate() {
+        let galley = painter.layout_no_wrap(line.clone(), small.clone(), theme::MUTED);
+        let place = Align2::LEFT_BOTTOM.anchor_size(corner - vec2(0.0, 18.0 * i as f32), galley.size());
+        painter.rect_filled(place.expand2(vec2(5.0, 2.0)), 3.0, OVERLAY_FILL);
+        painter.galley(place.min, galley, theme::MUTED);
+    }
+    if e.view.arrows.show {
+        for (_, tip, thrust) in e.thrust_arrows() {
+            if let Some(p) = view.to_screen(tip) {
+                let text = l.digits(format!("{} {}", l.t("İtki", "Thrust"), crate::panels::rotor::newtons(thrust)));
+                let galley = painter.layout_no_wrap(text, small.clone(), theme::TEXT);
+                let place = Align2::LEFT_CENTER.anchor_size(p + vec2(10.0, -10.0), galley.size());
+                painter.rect_filled(place.expand2(vec2(5.0, 2.0)), 4.0, OVERLAY_FILL);
+                painter.galley(place.min, galley, theme::TEXT);
+            }
+        }
+    }
 }
 
 fn axis_triad(app: &Studio, ui: &Ui, rect: Rect) {
@@ -197,6 +342,12 @@ fn axis_triad(app: &Studio, ui: &Ui, rect: Rect) {
     }
 }
 
+/// The name of a field over the measuring speed, which is not that of the wind near hover.
+fn legend_name(app: &Studio, field: Field) -> String {
+    let name = field_name(app.lang, field);
+    if app.engine.pace.wind() < 0.999 { name.replace("/ U", "/ V₀").replace("/U", "/V₀") } else { name.into() }
+}
+
 pub fn field_name(l: Lang, field: Field) -> &'static str {
     match field {
         Field::Speed => l.t("Hız / U", "Speed / U"),
@@ -204,17 +355,34 @@ pub fn field_name(l: Lang, field: Field) -> &'static str {
         Field::Vorticity => l.t("Girdaplılık, |ω| c/U", "Vorticity, |ω| c/U"),
         Field::StreamVorticity => l.t("Akış yönünde girdaplılık", "Streamwise vorticity"),
         Field::SpanVorticity => l.t("Açıklık yönünde girdaplılık", "Spanwise vorticity"),
+        Field::Helicity => l.t("Helisellik (−1..1)", "Helicity (−1..1)"),
+        Field::Q => l.t("Q ölçütü, Q (c/U)²", "Q-criterion, Q (c/U)²"),
+    }
+}
+
+/// What the less common quantities mean.
+pub fn field_help(l: Lang, field: Field) -> Option<&'static str> {
+    match field {
+        Field::Helicity => Some(l.t(
+            "Hava ilerlerken kendi yolu çevresinde ne kadar dönüyor: 1 sağ vida, −1 sol vida, 0 vida gibi dönmüyor. Hız ile girdaplılık arasındaki açının kosinüsüdür. Hız tünele göre alınır; model havada uçuyor gibi, havaya göre alınsaydı değer başka çıkardı. Girdaplılığın 1 U/c'den az olduğu yerde yön rastgeledir, orada gösterilmez.",
+            "How much the air turns about its own way as it moves on: 1 a right-handed screw, −1 a left-handed one, 0 no screw. It is the cosine between velocity and vorticity. The velocity is that in the tunnel; taken relative to the undisturbed air, as around a model in flight, it would be different. Where the vorticity is below 1 U/c its direction is random, and nothing is shown.",
+        )),
+        Field::Q => Some(l.t(
+            "Artı (kırmızı): dönme baskın, girdap çekirdeği. Eksi (mavi): hava dönmeden eziliyor veya kayıyor. Düz kayma tabakasında sıfıra yakındır; girdaplılık ise orada da büyüktür. Renk sınırı Girdap sınırı ile değişir.",
+            "Above zero (red): rotation wins, the core of a vortex. Below zero (blue): the air is strained without turning. Near zero in a plain shear layer, where the vorticity is large all the same. The range follows Vorticity range.",
+        )),
+        _ => None,
     }
 }
 
 /// One colour scale for every quantity that is painted somewhere.
-fn legends(app: &Studio, ui: &Ui, rect: Rect) {
+fn legends(app: &Studio, ui: &Ui, rect: Rect, left: Rect) {
     let (view, l) = (&app.engine.view, app.lang);
     let mut fields: Vec<Field> = vec![];
     let slices = [view.slices.x, view.slices.y, view.slices.z];
     let body = match view.body.color {
         _ if app.engine.lattice.notes.all_glass => None,
-        BodyColor::Neutral | BodyColor::Friction => None,
+        BodyColor::Neutral | BodyColor::Friction | BodyColor::Catch => None,
         BodyColor::Cp => Some(Field::Cp),
         BodyColor::Speed => Some(Field::Speed),
     };
@@ -227,13 +395,17 @@ fn legends(app: &Studio, ui: &Ui, rect: Rect) {
     for field in fields {
         let vorticity = view.slices.vorticity_range;
         let color = |v| field_color(view.palette, field, v, vorticity);
-        color_scale(ui, corner, field_name(l, field), field_range(field, vorticity), color);
+        color_scale(ui, corner, &legend_name(app, field), field_range(field, vorticity), color);
         corner.y -= 54.0;
     }
     let notes = &app.engine.lattice.notes;
     if let Some(end) = notes.load_range {
         let color = |v: f32| field_color(view.palette, Field::Cp, v * 1.5 / end, 1.0);
         color_scale(ui, corner, l.t("Yük: üst − alt yüzey Cp", "Load: upper − lower Cp"), [-end, end], color);
+        corner.y -= 54.0;
+    }
+    if view.body.color == BodyColor::Catch && view.drops.on && app.engine.render.allow_catch && !notes.all_glass {
+        color_scale(ui, corner, l.t("Birikme, β", "Catch, β"), [0.0, 1.0], |v| catch_color(view.palette, v));
         corner.y -= 54.0;
     }
     // The colours below zero mark friction against the wind.
@@ -245,7 +417,14 @@ fn legends(app: &Studio, ui: &Ui, rect: Rect) {
         color_scale(ui, corner, name, [-end, end], color);
         corner.y -= 54.0;
     }
-    lattice_key(notes, l, ui, corner);
+    // The scales are the same for two designs, the largest values are not.
+    match &app.compare {
+        Some(c) => {
+            lattice_key(notes, l, ui, pos2(left.right() - 16.0, corner.y));
+            lattice_key(&c.pair.engine.lattice.notes, l, ui, corner);
+        }
+        None => lattice_key(notes, l, ui, corner),
+    }
 }
 
 /// Names and largest values of the curves on the wing, and whether they can be believed.
@@ -304,8 +483,8 @@ fn lattice_key(notes: &Notes, l: Lang, ui: &Ui, bottom_right: Pos2) {
 }
 
 /// Coefficients at the tips of the force arrows, and the balance points of the airplane.
-fn lattice_notes(app: &Studio, ui: &Ui, view: Projection, labelled: bool) {
-    let (notes, l) = (&app.engine.lattice.notes, app.lang);
+fn lattice_notes(engine: &Engine, l: Lang, ui: &Ui, view: Projection, labelled: bool) {
+    let notes = &engine.lattice.notes;
     let painter = ui.painter();
     let small = FontId::proportional(12.0);
     let write = |at: Pos2, align: Align2, text: String, color: Color32| {
@@ -401,6 +580,17 @@ fn hint(app: &Studio, ui: &Ui, rect: Rect) {
         l.t("Tünel hazırlanıyor…", "Preparing the tunnel…")
     } else if app.engine.sim.is_none() {
         l.t("Tünel yok. Tünel sekmesinden hücre sayısı seçin.", "No tunnel. Choose the cells in the Tunnel tab.")
+    } else if app.aiming {
+        l.t(
+            "Modelin bir yerine veya havaya tıklayın: parçacık rüzgârla oraya doğru bırakılır.",
+            "Click on the model or in the air: the particle is released upwind and flies towards that point.",
+        )
+    } else if !app.engine.rotors_ready() && app.engine.rotors.reports.is_empty() {
+        l.t("Pervane hesaplanıyor…", "Calculating the propeller…")
+    } else if let Some(problem) = &app.engine.rotor_problem {
+        problem.text(l)
+    } else if app.engine.is_rain_off() {
+        l.t("Askıda yağmur gösterilmez: damlaları taşıyacak rüzgâr yok.", "Rain is not shown near hover: there is no wind to carry it.")
     } else if app.engine.wall_limited {
         l.t(
             "Hareket çözücünün izin verdiğinden hızlı, duvar hızı sınırlandı. Canlandırmayı yavaşlatın.",

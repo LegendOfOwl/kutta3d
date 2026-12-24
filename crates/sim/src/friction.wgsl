@@ -13,6 +13,10 @@ struct Walls { // the first members of `Params` in step.wgsl
     wall_model: f32,
     gusts: f32,
     csm: f32,
+    unit: f32, // of the speeds in the texture, and of what comes out
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
     walls: array<vec4f, 96>,
 }
 struct Params {
@@ -91,13 +95,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var uw = vec3f(dot(W.walls[part * 3u], foot), dot(W.walls[part * 3u + 1u], foot), dot(W.walls[part * 3u + 2u], foot));
     uw *= min(length(uw), U_WALL_MAX) / max(length(uw), 1e-12);
     let m = textureLoad(macro_in, p, 0);
-    let v = m.xyz * W.u - uw;
+    let v = m.xyz * W.unit - uw;
     let ut = v - normal * dot(v, normal);
     let s = length(ut);
-    let rho = 1.0 + m.w * 1.5 * W.u * W.u;
-    let tau = ut / max(s, 1e-9) * (rho * wall_shear(s, max(f, Q_MIN), c) / (0.5 * W.u * W.u));
+    let rho = 1.0 + m.w * 1.5 * W.unit * W.unit;
+    let tau = ut / max(s, 1e-9) * (rho * wall_shear(s, max(f, Q_MIN), c) / (0.5 * W.unit * W.unit));
     let size = select(max(dot(area, normal), 0.0), length(area), l < 0.2);
-    let push = vec3i(round(clamp(tau * size, vec3f(-60.0), vec3f(60.0)) * (0.5 * W.u * W.u * FIX)));
+    let push = vec3i(round(clamp(tau * size, vec3f(-60.0), vec3f(60.0)) * (0.5 * W.unit * W.unit * FIX)));
     atomicAdd(&sums[part * 3u], push.x);
     atomicAdd(&sums[part * 3u + 1u], push.y);
     atomicAdd(&sums[part * 3u + 2u], push.z);

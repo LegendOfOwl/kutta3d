@@ -5,6 +5,7 @@ use crate::{
     actions::{Edit, SPEED_RANGE},
     app::Studio,
     builder::CELL_CHOICES,
+    i18n::Lang,
     metrics::{MAX_STEPS, MIN_STEPS},
     theme::{self, PLAIN, Unit},
 };
@@ -68,6 +69,12 @@ fn flow_conditions(app: &mut Studio, ui: &mut Ui) {
             "The inlet speed is in cells per step. A high value makes the flow faster and less accurate.",
         ),
     );
+    if app.engine.pace.inlet < 0.999 * app.engine.speed {
+        theme::note(ui, &l.digits(match l {
+            Lang::Turkish => format!("Pervanenin izi rüzgârdan çok hızlı: ızgara taşısın diye giriş hızı {:.3} oldu.", app.engine.pace.inlet),
+            Lang::English => format!("The slipstream is much faster than the wind: the inlet speed is {:.3}, so that the grid can carry it.", app.engine.pace.inlet),
+        }));
+    }
     if app.engine.re_limited() {
         let text = format!(
             "{} {}",
@@ -129,7 +136,10 @@ fn grid(app: &mut Studio, ui: &mut Ui) -> bool {
                 let on = app.engine.tunnel.million_cells == million;
                 if theme::toggle(ui, on, &million.to_string()).clicked() {
                     app.engine.tunnel.million_cells = million;
-                    app.chosen_cells = Some(million);
+                    // The size for two flows is no choice for one.
+                    if app.compare.is_none() {
+                        app.chosen_cells = Some(million);
+                    }
                 }
             });
         }
@@ -141,7 +151,15 @@ fn grid(app: &mut Studio, ui: &mut Ui) -> bool {
             "Refines the grid of the air: smaller eddies are computed and the flow sees the shape of the model better. The drawn model stays the same.",
         ),
     );
-    if app.chosen_cells.is_none() {
+    if app.compare.is_some() {
+        theme::note(
+            ui,
+            l.t(
+                "Karşılaştırmada iki akış da bu kadar hücre alır. Bitince eski çözünürlük geri gelir.",
+                "While comparing, each of the two flows has this many cells. The old resolution returns afterwards.",
+            ),
+        );
+    } else if app.chosen_cells.is_none() {
         theme::note(ui, l.t("Çözünürlük ekran kartına göre seçildi.", "The resolution was chosen to suit the graphics card."));
     }
     if let Some(sim) = &app.engine.sim {
@@ -155,8 +173,8 @@ fn grid(app: &mut Studio, ui: &mut Ui) -> bool {
     }
     let margin = l.t("Çevre payı", "Free space");
     let help = l.t(
-        "Büyük pay duvar etkisini azaltır, çözünürlüğü düşürür. Seçmezseniz kanatlı sahnede 1, ötekilerde 2 olur.",
-        "More space means less wall effect and coarser cells. Unless you choose, it is 1 for scenes with a wing and 2 for all others.",
+        "Büyük pay duvar etkisini azaltır, çözünürlüğü düşürür. Seçmezseniz kanatlı sahnede 1, yalnız rotor olanda 1,3, ötekilerde 2 olur.",
+        "More space means less wall effect and coarser cells. Unless you choose, it is 1 for scenes with a wing, 1.3 for a rotor and 2 for all others.",
     );
     let mut chosen = app.engine.tunnel.margin_for(app.scene());
     let row = ui.scope(|ui| theme::slider(ui, margin, &mut chosen, 0.6..=2.5, PLAIN));
@@ -165,6 +183,9 @@ fn grid(app: &mut Studio, ui: &mut Ui) -> bool {
     }
     row.response.on_hover_text(help);
     ui.checkbox(&mut app.engine.tunnel.symmetry, l.t("Simetrikse yarısını hesapla", "Simulate half when symmetric"));
+    if app.scene().main_rotor().is_some() {
+        theme::note(ui, l.t("Pervanenin izi bir yana döner, yarısı ötekinin aynası değildir: tünelin tamamı hesaplanır.", "The slipstream turns one way, so one half does not mirror the other: the whole tunnel is simulated."));
+    }
     theme::button(ui, l.t("Tüneli modele sığdır", "Fit the tunnel to the model")).clicked()
 }
 

@@ -1,6 +1,7 @@
 //! Prints the per-direction parts of the step shader from the lattice tables.
 
-use crate::lattice::{C, M2, PAIRS, mirror_z, opp, reconstruction, weight};
+use crate::disc::{BANDS, MAX_DISCS, RINGS, SECTORS};
+use crate::lattice::{C, M2, PAIRS, ghost, mirror_z, opp, reconstruction, weight};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug)]
@@ -12,6 +13,8 @@ pub struct Flags {
     pub workgroup: [u32; 3],
     /// Store populations as 16-bit floats.
     pub compact: bool,
+    /// See `Options::isotropic`.
+    pub isotropic: bool,
 }
 
 /// Factor on populations that are stored as 16-bit floats.
@@ -59,7 +62,7 @@ fn moments() -> String {
 }
 
 /// Reconstruct and store all populations from drho, rho, j, u and pn.
-fn store() -> String {
+fn store(isotropic: bool) -> String {
     let mut s = String::new();
     for (m, (a, b)) in M2.into_iter().enumerate() {
         let _ = writeln!(s, "    let a{m} = j[{a}] * u[{b}] + pn[{m}];");
@@ -91,10 +94,17 @@ fn store() -> String {
             .collect();
         t.join(" + ")
     };
-    let _ = writeln!(s, "    save(c, {});", part(0, false));
+    if isotropic {
+        s += "    let g0 = j.x * u.x * (1.0 / 6.0);\n    let g1 = j.y * u.y * (1.0 / 6.0);\n    let g2 = j.z * u.z * (1.0 / 6.0);\n";
+    }
+    let round = |i: usize| -> String {
+        let used = (0..3).filter(|k| isotropic && ghost(i, *k) != 0.0);
+        used.map(|k| format!(" + {} * g{k}", lit(ghost(i, k)))).collect()
+    };
+    let _ = writeln!(s, "    save(c, {}{});", part(0, false), round(0));
     for k in PAIRS {
         let i = 2 * k + 1;
-        let _ = writeln!(s, "    let e{k} = {};\n    let o{k} = {};", part(i, false), part(i, true));
+        let _ = writeln!(s, "    let e{k} = {};\n    let o{k} = {};", part(i, false) + &round(i), part(i, true));
         let _ = writeln!(s, "    save({i}u * N + c, e{k} + o{k});\n    save({}u * N + c, e{k} - o{k});", i + 1);
     }
     s
@@ -104,9 +114,34 @@ fn ivec(i: usize) -> String {
     format!("vec3i({}, {}, {})", C[i][0], C[i][1], C[i][2])
 }
 
+/// The places in step.wgsl where a disc acts, see disc.wgsl for the derivation. Without a
+/// disc the lines go away altogether, so the shader stays what it was.
+fn disc_parts(on: bool, measure: bool) -> [(&'static str, String); 4] {
+    let names = ["//{disc_lib}\n", "//{disc_before}\n", "//{disc_measure}\n", "//{disc_after}\n"];
+    if !on {
+        return names.map(|n| (n, String::new()));
+    }
+    let lib = format!(
+        "const PI = 3.1415927;\nconst MAX_DISCS = {MAX_DISCS};\nconst RINGS = {RINGS};\nconst SECTORS = {SECTORS};\nconst BANDS = {BANDS};\n{}\n",
+        include_str!("disc.wgsl").replace("\r\n", "\n")
+    );
+    let squares: Vec<String> = M2.iter().map(|(a, b)| format!("blow[{a}] * blow[{b}]")).collect();
+    let before = format!(
+        "    let blow = disc_push(p);\n    j += 0.5 * blow;\n    let blow2 = array<f32, 6>({});\n    let quarter = 0.25 / rho;\n    \
+         for (var k = 0; k < 6; k++) {{ pn[k] += quarter * blow2[k]; }}\n",
+        squares.join(", ")
+    );
+    let after = "    for (var k = 0; k < 6; k++) { pn[k] -= quarter * blow2[k]; }\n    j += 0.5 * blow;\n    u = j / rho;\n";
+    let sums = if measure { "    disc_measure(p, u);\n" } else { "" };
+    let text = [lib, before, sums.into(), after.into()];
+    let mut it = text.into_iter();
+    names.map(|n| (n, it.next().unwrap()))
+}
+
 /// Complete shader. `measure` adds loads and the macroscopic texture; without
-/// `write` the state is left alone (a refresh while the flow is paused).
-pub fn step_shader(f: &Flags, measure: bool, write: bool) -> String {
+/// `write` the state is left alone (a refresh while the flow is paused). `discs` adds the
+/// body force of disc.wgsl and three more bindings.
+pub fn step_shader(f: &Flags, measure: bool, write: bool, discs: bool) -> String {
     let [nx, ny, nz] = f.n;
     let stride = [1i64, nx as i64, nx as i64 * ny as i64];
     let [px, py, pz] = f.periodic;
@@ -158,13 +193,17 @@ pub fn step_shader(f: &Flags, measure: bool, write: bool) -> String {
             lit(weight(i))
         );
     }
-    let body = include_str!("step.wgsl")
-        .replace("//{store_eq}", &store())
+    let mut body = include_str!("step.wgsl").replace("\r\n", "\n");
+    for (name, text) in disc_parts(discs, measure) {
+        body = body.replace(name, &text);
+    }
+    let body = body
+        .replace("//{store_eq}", &store(f.isotropic))
         .replace("//{declare}", &declare)
         .replace("//{pull}", &pull)
         .replace("//{pull_edge}", &edge)
         .replace("//{walls}", &walls)
         .replace("//{moments}", &moments())
-        .replace("//{store}", &store());
+        .replace("//{store}", &store(f.isotropic));
     head + &body
 }

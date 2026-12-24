@@ -36,7 +36,7 @@ fn tail(p: vec4f) -> vec2f { return unpack2x16float(bitcast<u32>(p.w)); }
   let comet = exp(-9.0 * phase);
   let pulse = 1.0 + g.stream.z * (3.2 * comet - 0.55);
   let c = mix(stream_map(q.x), vec3f(1.0), 0.35 * g.stream.z * comet) * pulse;
-  let calm = 1.0 - smoothstep(0.03, 0.30, abs(q.x - 1.0));
+  let calm = 1.0 - smoothstep(0.03, 0.30, abs(q.x - g.wind.x));
   let fade = min(1.0, max(r, 0.35 * px) / (0.7 * px)) * mix(1.0, 0.55, calm * (1.0 - g.stream.z * comet)) * smoothstep(0.0, 24.0, f32(kj)) * (1.0 - smoothstep(0.80, 0.99, (here.x - g.lo.x) / (g.hi.x - g.lo.x)));
   return V(g.vp * vec4f(here.xyz + side * w * e, 1.0), c, side, toeye, vec3f(e * w / px, w / px, fade));
 }

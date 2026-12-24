@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+k3d-aero.workspace = true
 glam.workspace = true
 gltf.workspace = true
 rayon.workspace = true

@@ -3,6 +3,7 @@
 use crate::{
     analysis::{self, Settings},
     builder::Change,
+    compare::Pair,
     engine::{Engine, GpuEvent},
     gpu,
     headless::{advance, wait_for_build},
@@ -11,13 +12,14 @@ use k3d_geom::{
     presets,
     scene::{Shape, SurfaceFlow},
 };
+use glam::Vec3;
 use k3d_sim::Solver;
 use std::sync::Arc;
 
 fn engine(preset: &str, million_cells: u32) -> Engine {
     let setup = gpu::Cards::new(&k3d_sim::gpu::Wanted::from_env(), false).open().ok().unwrap();
     let scene = Arc::new(presets::get(preset).unwrap());
-    let mut engine = Engine::new(&setup.device, &setup.queue, &setup.adapter, scene.clone(), None, None);
+    let mut engine = Engine::new(&setup.device, &setup.queue, &setup.adapter, scene.clone(), crate::setup::of_preset(preset).setup.as_ref(), None);
     engine.tunnel.million_cells = million_cells;
     engine.render.resize(300, 180);
     wait_for_build(&mut engine).unwrap();
@@ -93,7 +95,7 @@ fn free_space_of_blunt_bodies() {
     if !is_measuring() {
         return;
     }
-    for name in ["sphere", "cylinder", "car", "propeller"] {
+    for name in ["sphere", "cylinder", "car"] {
         for margin in [1.0, 1.5, 2.0] {
             let mut e = engine(name, 8);
             e.tunnel.margin = Some(margin);
@@ -113,28 +115,131 @@ fn free_space_of_blunt_bodies() {
     }
 }
 
-/// Thrust (below zero) of the propeller over its blade angle.
-#[test]
-#[ignore = "measures"]
-fn thrust_of_the_propeller() {
-    if !is_measuring() {
-        return;
-    }
-    for pitch in [22.0, 45.0, 50.0, 55.0, 60.0] {
-        for spin in [0.5, -0.5] {
-            let mut e = engine("propeller", 5);
-            let mut scene = (*e.scene).clone();
-            let Shape::Propeller { pitch_deg, .. } = &mut scene.objects[0].shape else { panic!() };
-            *pitch_deg = pitch;
-            scene.objects[0].spin = spin;
-            e.request(Arc::new(scene), Change::Scene);
-            wait_for_build(&mut e).unwrap();
-            for _ in 0..e.steps_for(30.0) / 8 {
-                advance(&mut e, 8).unwrap();
+/// What a plane across the tunnel, `way` from the first disc, carries: momentum above that of the wind with the pressure, in
+/// newtons, and near the axis of the disc the speed of the slipstream in m/s, weighted with its momentum.
+fn slipstream(e: &Engine, way: Vec3) -> [f32; 2] {
+    let sim = e.sim.as_ref().unwrap();
+    let (d, field) = (*sim.domain(), sim.read_macro());
+    let blow = way.normalize();
+    let (a, b) = blow.any_orthonormal_pair();
+    let hub = e.rotors.good().next().map(|_| e.thrust_arrows().next().unwrap().0).unwrap();
+    let reach = (4.0 * e.chord() / d.dx) as i32;
+    let last = Vec3::from(d.n.map(|n| n as f32 - 1.0));
+    let wind = Vec3::X * e.pace.wind();
+    let (mut force, mut carried, mut speed) = (0.0, 0.0, 0.0);
+    for i in -reach..=reach {
+        for j in -reach..=reach {
+            let c = d.to_cell(hub + way) + a * i as f32 + b * j as f32;
+            let c = c.round();
+            if c.cmplt(Vec3::ZERO).any() || c.cmpgt(last).any() {
+                continue;
             }
-            println!("pitch {pitch} spin {spin}: CD {:.3} Cm {:.3} rate {:.2} limited {} cells {:.0}", e.metrics.mean.y, e.metrics.mean.z, e.anim_rate, e.wall_limited, e.cells_per_chord());
+            let c = c.as_uvec3();
+            let v = field[(c.x + d.n[0] * (c.y + d.n[1] * c.z)) as usize];
+            let (u, extra) = (Vec3::new(v[0], v[1], v[2]).dot(blow), (Vec3::new(v[0], v[1], v[2]) - wind).dot(blow));
+            force += u * extra + 0.5 * v[3];
+            if ((i * i + j * j) as f32).sqrt() * d.dx < 0.7 * e.chord() {
+                carried += u * extra;
+                speed += u * extra * u;
+            }
         }
     }
+    let cell = d.dx * e.metres();
+    [1.225 * e.unit_speed().powi(2) * force * cell * cell, e.unit_speed() * speed / carried]
+}
+
+/// The thrust on screen and the air behind the disc belong together: the momentum of the slipstream is the thrust, and
+/// its speed is V + 2 v by momentum theory, also at rest, where the tunnel keeps a light wind.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_slipstream_fits_the_shown_thrust() {
+    let mut e = engine("propeller", 3);
+    e.turbulence = 0.0;
+    for speed in [10.0f32, 14.0, 0.0] {
+        e.real[1] = speed;
+        advance(&mut e, 8).unwrap();
+        for _ in 0..e.steps_for(14.0) / 8 {
+            advance(&mut e, 8).unwrap();
+        }
+        let r = e.rotors.good().next().unwrap().clone();
+        let area = std::f32::consts::PI * r.rotor.radius.powi(2) as f32 * (1.0 - r.rotor.root.powi(2) as f32);
+        let c = r.thrust() as f32 / (0.5 * 1.225 * e.wind.powi(2) * area);
+        let theory = e.wind * (1.0 + 2.0 * k3d_sim::induced(c, 1.0, 0.0));
+        // Between a plane before the disc and one behind it.
+        let [[front, _], [behind, found]] = [-0.7, 0.7].map(|x| slipstream(&e, Vec3::X * x * e.chord()));
+        let thrust = behind - front;
+        println!("V {speed}: wind {:.2} m/s, inlet {:.4}, C {c:.2}; thrust {:.3} N shown, {thrust:.3} N in the air; slipstream {theory:.2} m/s by theory, {found:.2} found", e.wind, e.pace.inlet, r.thrust());
+        let put = e.last_discs[0].thrust / e.last_discs[0].asked;
+        assert!((put - 1.0).abs() < 0.01 && e.last_discs[0].share == 1.0);
+        // A small difference of the large fluxes through the tunnel, in 16 bits: only good for a strong slipstream.
+        assert!(c < 1.0 || (thrust / r.thrust() as f32 - 1.0).abs() < 0.08);
+        assert!((found / theory - 1.0).abs() < 0.10);
+        assert_eq!(e.is_hovering(), speed == 0.0);
+    }
+    // Standing, everything is measured in half the speed of the slipstream, so that it fills the scale and no more.
+    let fastest = e.sim.as_ref().unwrap().read_macro().iter().map(|v| Vec3::new(v[0], v[1], v[2]).length()).fold(0.0, f32::max);
+    assert!(e.pace.wind() < 0.2 && (1.5..3.0).contains(&fastest), "{fastest}");
+    assert_eq!(e.error, None);
+}
+
+/// A helicopter hovers in the program: steady, with its air going down, and the forces on the cabin stay sensible numbers.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_helicopter_hovers_and_flies() {
+    let mut e = engine("helicopter", 3);
+    for (speed, alpha) in [(0.0f32, 0.0f32), (25.0, -5.0)] {
+        (e.real[1], e.alpha) = (speed, alpha);
+        e.attitude_changed();
+        for _ in 0..e.steps_for(8.0) / 8 {
+            advance(&mut e, 8).unwrap();
+        }
+        let r = e.rotors.good().next().unwrap().clone();
+        let blow = -glam::Vec3::Y;
+        let [_, found] = slipstream(&e, blow * 0.5 * e.chord());
+        println!("V {speed}: thrust {:.0} N, wind {:.2} m/s, inlet {:.4}, air below {found:.1} m/s, vh {:.1}, cabin {:?}", r.thrust(), e.wind, e.pace.inlet, r.hover_speed(), e.metrics.mean);
+        assert!((r.thrust() / (620.0 * 9.80665) - 1.0).abs() < 0.03);
+        if speed == 0.0 {
+            assert!((1.2..2.4).contains(&(found / r.hover_speed() as f32)));
+            // The air pushes the cabin down.
+            assert!(e.metrics.mean.x < 0.0);
+        } else {
+            assert!(!e.is_hovering() && (r.job.lean + 5f64.to_radians().sin()).abs() < 1e-3);
+        }
+        assert!(e.metrics.mean.abs().max_element() < 12.0);
+    }
+}
+
+/// A rotor that comes into a running scene: its shaders are made by the worker, no frame waits for them, and with
+/// the rotor gone the flow has no disc.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_rotor_joins_without_a_stop() {
+    let mut e = engine("wing", 1);
+    advance(&mut e, 8).unwrap();
+    assert!(!e.sim.as_ref().unwrap().has_disc_shaders() && e.rotors_ready());
+    let plain = e.scene.clone();
+    let mut scene = (*plain).clone();
+    let mut rotor = presets::get("propeller").unwrap().objects.remove(0);
+    rotor.base.pos.x = -1.5;
+    scene.objects.push(rotor);
+    e.request(Arc::new(scene), Change::Geometry);
+    let (start, mut longest) = (std::time::Instant::now(), 0f32);
+    while e.sim.as_ref().unwrap().discs().is_empty() {
+        let frame = std::time::Instant::now();
+        e.update();
+        e.tick(4, 16.0, None);
+        longest = longest.max(frame.elapsed().as_secs_f32() * 1e3);
+        assert!(start.elapsed().as_secs() < 60 && e.error.is_none());
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    println!("there after {:.2} s, longest frame {longest:.0} ms", start.elapsed().as_secs_f32());
+    assert!(longest < 250.0);
+    e.update();
+    e.request(plain, Change::Geometry);
+    wait_for_build(&mut e).unwrap();
+    advance(&mut e, 4).unwrap();
+    advance(&mut e, 4).unwrap();
+    assert!(e.sim.as_ref().unwrap().discs().is_empty() && e.pace.inlet == e.speed && e.rotors.reports.is_empty());
 }
 
 /// Attitude, tunnel and free space of a scene file reach the first tunnel, and a blunt body gets
@@ -440,4 +545,246 @@ fn full_memory_stops_the_flow_until_a_new_tunnel() {
     e.tick(4, 16.0, None);
     assert_eq!(e.sim.as_ref().unwrap().steps_done(), 4);
     wait_for_gpu(&mut e);
+}
+
+/// Rain and dust: the model catches a share of it, the counts start anew when it turns, and nothing is
+/// left behind when the layer is switched off.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_catch_starts_anew_when_the_model_turns() {
+    let mut e = engine("wing", 1);
+    let patch = serde_json::json!({"drops": {"on": true, "kind": "Cloud"}, "body": {"color": "Catch"}});
+    crate::film::patch_view(&mut e.view, &patch).unwrap();
+    let run = |e: &mut Engine, passages: f32| {
+        for _ in 0..e.steps_for(passages) / 10 {
+            e.tick(10, 16.0, None);
+            wait_for_gpu(e);
+        }
+        e.render.caught().unwrap()
+    };
+    let small = run(&mut e, 5.0);
+    let share = small.efficiency().unwrap();
+    println!("cloud: {small:?} {share:.3}, Stokes number {:.3}", e.stokes_number());
+    assert!((0.05..0.5).contains(&share));
+    e.alpha += 3.0;
+    e.attitude_changed();
+    assert!(run(&mut e, 0.5).wind < 1.0);
+    // Rain hardly notices the air.
+    e.view.drops.kind = k3d_render::DropKind::Rain;
+    let rain = run(&mut e, 2.0);
+    println!("rain: {rain:?}");
+    assert!(rain.efficiency().unwrap() > 0.95 && !e.catch_too_large());
+    e.real = [3.0, 10.0];
+    assert!((e.stokes_number() - 201.56 / 20.0).abs() < 0.1);
+    e.follow_drop(e.pivot);
+    run(&mut e, 6.0);
+    // The air beside it may linger in the slow layer on the wing.
+    let path = e.render.track().unwrap();
+    assert!(path.heavy.last().unwrap().end == 1.0 && path.air.len() > 50);
+    e.view.drops.on = false;
+    e.tick(4, 16.0, None);
+    assert!(e.render.caught().is_none() && e.error.is_none());
+}
+
+/// Two flows side by side, both built and at their first step.
+fn pair(first: &str, second: &str) -> (Engine, Pair) {
+    pair_with(first, presets::get(second).unwrap())
+}
+
+fn pair_with(first: &str, second: k3d_geom::scene::Scene) -> (Engine, Pair) {
+    let mut a = engine(first, 1);
+    let mut b = Pair::new(&mut a, Arc::new(second), 1);
+    b.engine.render.resize(300, 180);
+    wait_for_both(&mut a, &mut b);
+    (a, b)
+}
+
+fn wait_for_both(a: &mut Engine, b: &mut Pair) {
+    let start = std::time::Instant::now();
+    loop {
+        a.update();
+        if b.follow(a) && !a.is_building() && !b.engine.is_building() {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 60 && a.error.is_none() && b.engine.error.is_none());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// One frame of both, finished.
+fn advance_both(a: &mut Engine, b: &mut Pair, steps: u32) {
+    if !b.follow(a) {
+        wait_for_both(a, b);
+    }
+    a.tick(steps, 16.0, None);
+    b.tick(a, steps, 16.0);
+    wait_for_gpu(a);
+    assert_eq!(b.engine.error, None);
+}
+
+/// The same design on both sides gives the same flow, the same forces and the same picture to the
+/// last bit, also after a turn, and the first flow is the one that runs without a second.
+#[test]
+#[ignore = "needs a GPU"]
+fn equal_designs_have_equal_flows() {
+    equal_flows("winglet");
+    // With a disc in it, whose loads come from a thread of each side.
+    equal_flows("propeller_wing");
+}
+
+fn equal_flows(preset: &str) {
+    let (mut a, mut b) = pair(preset, preset);
+    let mut alone = engine(preset, 1);
+    assert_eq!(a.sim.as_ref().unwrap().domain(), alone.sim.as_ref().unwrap().domain());
+    for e in [&mut a, &mut alone] {
+        e.view.smoke.on = true;
+        e.view.streamlines.on = true;
+        e.camera.orbit(0.2, 0.1);
+    }
+    for frame in 0..90 {
+        if frame == 50 {
+            for e in [&mut a, &mut alone] {
+                e.alpha = 9.0;
+                e.attitude_changed();
+            }
+        }
+        let steps = 4 + frame % 5;
+        advance_both(&mut a, &mut b, steps);
+        alone.finish_rotors();
+        alone.tick(steps, 16.0, None);
+        wait_for_gpu(&mut alone);
+        if frame % 30 == 29 {
+            assert!(gpu::pixels(&a).unwrap() == gpu::pixels(&b.engine).unwrap(), "pictures differ in frame {frame}");
+        }
+    }
+    // The demo turns the model and changes the wind all the time, without a jump at its start or end.
+    for frame in 0..60 {
+        for e in [&mut a, &mut alone] {
+            if frame < 50 {
+                e.driven = true;
+                (e.alpha, e.speed) = (e.alpha + 0.1, e.speed + 1e-4);
+                e.control_override = Some(frame as f32 * 0.2);
+            } else if e.driven {
+                (e.driven, e.control_override) = (false, None);
+                e.attitude_changed();
+            }
+        }
+        advance_both(&mut a, &mut b, 6);
+        alone.finish_rotors();
+        alone.tick(6, 16.0, None);
+        wait_for_gpu(&mut alone);
+    }
+    assert!(gpu::pixels(&a).unwrap() == gpu::pixels(&b.engine).unwrap());
+    let samples = |e: &Engine| e.metrics.recorded.iter().map(|(t, v)| (t.to_bits(), v.to_array().map(f32::to_bits))).collect::<Vec<_>>();
+    assert!(samples(&a).len() > 80);
+    assert_eq!(samples(&a), samples(&b.engine));
+    assert_eq!(samples(&a), samples(&alone));
+    assert_eq!((b.engine.shift, a.metrics.mean), (glam::Vec3::ZERO, b.engine.metrics.mean));
+}
+
+/// Breaks that leave the shape as it is leave the simulated flow and its forces as they are, to the last bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_wing_with_idle_breaks_has_the_same_flow() {
+    for preset in ["winglet", "airliner"] {
+        let mut split = presets::get(preset).unwrap();
+        for o in &mut split.objects {
+            if let Shape::Wing(p) = &mut o.shape {
+                while p.add_break().is_some() {}
+            }
+        }
+        let (mut a, mut b) = pair_with(preset, split);
+        for frame in 0..60 {
+            advance_both(&mut a, &mut b, 4 + frame % 5);
+        }
+        let samples = |e: &Engine| e.metrics.recorded.iter().map(|(t, v)| (t.to_bits(), v.to_array().map(f32::to_bits))).collect::<Vec<_>>();
+        println!("{preset}: {} samples, CL {}", samples(&a).len(), a.metrics.mean.x);
+        assert!(samples(&a).len() > 30 && samples(&a) == samples(&b.engine));
+        assert!(gpu::pixels(&a).unwrap() == gpu::pixels(&b.engine).unwrap());
+    }
+}
+
+/// One box for two designs, noses alike between the cells, conditions from the first; a new design,
+/// a reset and the end leave both in step.
+#[test]
+#[ignore = "needs a GPU"]
+fn two_designs_share_box_time_and_air() {
+    let (mut a, mut b) = pair("wing", "delta");
+    advance_both(&mut a, &mut b, 8);
+    let same = |a: &Engine, b: &Pair| {
+        let (p, q) = (a.sim.as_ref().unwrap(), b.engine.sim.as_ref().unwrap());
+        assert_eq!((p.domain().n, p.domain().dx, p.domain().origin), (q.domain().n, q.domain().dx, q.domain().origin));
+        assert_eq!(p.steps_done(), q.steps_done());
+        assert!(q.domain().dx * 0.51 >= b.engine.shift.length() / 1.42);
+        p.steps_done()
+    };
+    assert_eq!(same(&a, &b), 8);
+    assert_ne!(b.engine.shift, glam::Vec3::ZERO);
+    let nose = |e: &Engine| {
+        let at = k3d_geom::scene::attitude(e.alpha, e.beta, e.pivot).transform_point3(e.scene.nose().unwrap()) + e.shift;
+        a.sim.as_ref().unwrap().domain().to_cell(at)
+    };
+    let apart = nose(&a) - nose(&b.engine);
+    assert!((apart - apart.round()).truncate().abs().max_element() < 0.02, "{apart}");
+    a.alpha = 12.0;
+    a.attitude_changed();
+    (a.re, a.speed) = (3e5, 0.07);
+    a.invalidate();
+    a.view.slices.z.on = true;
+    advance_both(&mut a, &mut b, 8);
+    let e = &b.engine;
+    assert_eq!((e.alpha, e.re, e.speed, e.view.slices.z.on, e.camera), (12.0, 3e5, 0.07, true, a.camera));
+    // Another B keeps the flow, a reset takes both back.
+    b.set_design(&mut a, Arc::new(presets::get("winglet").unwrap()));
+    wait_for_both(&mut a, &mut b);
+    advance_both(&mut a, &mut b, 8);
+    assert!(same(&a, &b) >= 24 && b.engine.scene.name == "winglet");
+    a.reset();
+    advance_both(&mut a, &mut b, 4);
+    assert_eq!(same(&a, &b), 4);
+    // While another scene is on its way to A, B waits instead of starting anew in every frame.
+    a.request(Arc::new(presets::get("delta").unwrap()), Change::Scene);
+    assert!(!b.follow(&mut a) && b.engine.sim.as_ref().unwrap().steps_done() == 4);
+    wait_for_both(&mut a, &mut b);
+    advance_both(&mut a, &mut b, 4);
+    assert_eq!(same(&a, &b), 4);
+    // The ground belongs to the air: B gets it too, and stands on it at the same height.
+    let mut on_belt = (*a.scene).clone();
+    on_belt.ground = true;
+    a.request(Arc::new(on_belt), Change::Tunnel);
+    wait_for_both(&mut a, &mut b);
+    advance_both(&mut a, &mut b, 4);
+    assert!(b.engine.scene.ground && !b.design().ground);
+    let lowest = |e: &Engine| e.bounds().unwrap().0.y;
+    assert!((lowest(&a) - lowest(&b.engine)).abs() < 1e-4, "{} {}", lowest(&a), lowest(&b.engine));
+    // Afterwards the first flow has its tunnel back.
+    b.end(&mut a, (3, 2 << 30));
+    a.request(a.scene.clone(), Change::Tunnel);
+    wait_for_build(&mut a).unwrap();
+    assert!(!a.is_paired() && a.sim.as_ref().unwrap().domain().cells() > 2_000_000);
+    advance(&mut a, 4).unwrap();
+}
+
+/// Neither a full memory nor a lost card makes the second flow panic.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_lost_card_stops_both_flows() {
+    let (mut a, mut b) = pair("wing", "sphere");
+    advance_both(&mut a, &mut b, 4);
+    a.handle_gpu_event(GpuEvent::OutOfMemory);
+    assert!(a.out_of_memory && !b.follow(&mut a));
+    a.request(a.scene.clone(), Change::Tunnel);
+    a.error = None;
+    wait_for_both(&mut a, &mut b);
+    advance_both(&mut a, &mut b, 4);
+    a.dev.destroy();
+    let _ = a.dev.poll(wgpu::PollType::wait_indefinitely());
+    for _ in 0..20 {
+        a.update();
+        b.follow(&mut a);
+        a.tick(4, 16.0, None);
+        b.tick(&a, 4, 16.0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(a.lost);
 }
