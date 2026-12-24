@@ -7,7 +7,7 @@ Rebuilt from scratch in Rust and wgpu, inspired by the 2D [kutta](https://github
 
 ![A grid of air bending over a wing](docs/hava-izgarasi.jpg)
 
-[![Watch the video](media/poster-v3-play.jpg)](media/kutta3d-promo-v3-small.mp4)
+[![Watch the video](media/poster-v4-play.jpg)](media/kutta3d-promo-v4-small.mp4)
 
 *The bending grid is not an effect: the lines are carried by the simulated flow. The part that passes over the top reaches the trailing edge first.*
 

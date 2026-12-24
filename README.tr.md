@@ -8,7 +8,7 @@ baştan yazıldı.
 
 ![Kanadın üstünden geçerken bükülen hava ızgarası](docs/hava-izgarasi.jpg)
 
-[![Tanıtım videosu](media/poster-v3-play.jpg)](media/kutta3d-promo-v3-small.mp4)
+[![Tanıtım videosu](media/poster-v4-play.jpg)](media/kutta3d-promo-v4-small.mp4)
 
 > **Doğrulanmış CFD değildir.** Akışın biçimini iyi gösterir, sayıları sınırlıdır. Neye ne kadar güvenebileceğin
 > aşağıda ölçümlerle yazıyor. Gerçek bir uçağın hesabında kullanma.
