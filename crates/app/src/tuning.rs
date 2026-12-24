@@ -124,7 +124,7 @@ mod tests {
 
     const TUNNEL: Tunnel = Tunnel {
         million_cells: 1,
-        margin: 1.0,
+        margin: None,
         symmetry: true,
         clearance: 0.02,
         memory_budget: 2 << 30,

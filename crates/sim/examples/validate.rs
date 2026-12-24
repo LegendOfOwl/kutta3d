@@ -9,17 +9,18 @@
 
 use glam::{Mat4, Vec3, vec3};
 use k3d_geom::types::{Domain, Sdf};
-use k3d_sim::{Options, SimParams, Solver, gpu, gpu::Gpu, half, read_geo, read_state, shapes};
+use k3d_sim::{Options, SimParams, Solver, gpu, gpu::Gpu, half, read_geo, read_shear, read_state, shapes};
 use std::f32::consts::PI;
 use std::sync::Arc;
 
-const CASES: [(&str, fn(&Gpu)); 18] = [
+const CASES: [(&str, fn(&Gpu)); 19] = [
     ("taylor", taylor),
     ("sphere", sphere),
     ("sphere300", sphere300),
     ("bluff", bluff),
     ("cylinder", cylinder),
     ("friction", friction),
+    ("plate", plate),
     ("foil", foil),
     ("wing24", |g| slope(g, 24.0, 5.0, 1.5, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])),
     ("wing32", |g| slope(g, 32.0, 5.0, 1.5, &[1.0, 2.0, 4.0, 6.0, 8.0])),
@@ -72,15 +73,15 @@ fn tunnel(cells: f32, up: f32, down: f32, height: f32, span: f32, symmetric: boo
 /// Run for `t` convective times and average the total force over the last
 /// `tail` of it. Returns force and moment.
 fn average(s: &mut Solver, t: f32, tail: f32) -> (Vec3, Vec3) {
-    let (f, m, _) = split(s, t, tail);
+    let (f, m, _, _) = split(s, t, tail);
     (f, m)
 }
 
-/// The same with the part of the force that the pressure makes; the rest is viscous stress,
-/// real or numerical.
-fn split(s: &mut Solver, t: f32, tail: f32) -> (Vec3, Vec3, Vec3) {
+/// The same with the part of the force that the pressure makes and the friction by the wall law.
+/// What the pressure leaves of the force is viscous stress, real or numerical.
+fn split(s: &mut Solver, t: f32, tail: f32) -> (Vec3, Vec3, Vec3, Vec3) {
     let steps = (t / (s.params().u * s.domain().dx)) as u32;
-    let (mut f, mut m, mut q, mut n) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.0);
+    let (mut f, mut m, mut q, mut r, mut n) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.0);
     for k in 0..steps / 20 {
         let l = s.run(20);
         assert!(!l.unstable, "flow blew up at step {}", 20 * k);
@@ -88,10 +89,17 @@ fn split(s: &mut Solver, t: f32, tail: f32) -> (Vec3, Vec3, Vec3) {
             f += l.parts.iter().map(|p| p.force).sum::<Vec3>();
             m += l.parts.iter().map(|p| p.moment).sum::<Vec3>();
             q += l.parts.iter().map(|p| p.pressure).sum::<Vec3>();
+            r += l.parts.iter().map(|p| p.friction).sum::<Vec3>();
             n += 1.0;
         }
     }
-    (f / n, m / n, q / n)
+    (f / n, m / n, q / n, r / n)
+}
+
+/// Drag taken the second way, pressure on the wall plus friction by the wall law, next to the
+/// momentum exchange that `Loads` reports.
+fn second(pressure: f32, friction: f32) -> String {
+    format!("pressure {pressure:.4} + wall-law friction {friction:.4} = {:.4}", pressure + friction)
 }
 
 /// Decay of a periodic vortex array, in each of the three coordinate planes.
@@ -119,24 +127,27 @@ fn taylor(g: &Gpu) {
     }
 }
 
-fn sphere_cd(g: &Gpu, cells: f32, side: f32, re: f32, t: f32, cs: f32) -> f32 {
+fn sphere_cd(g: &Gpu, cells: f32, side: f32, re: f32, t: f32, cs: f32) -> (f32, String) {
     let d = tunnel(cells, 5.0, 10.0, side, 0.5 * side, true);
-    let mut s = Solver::new(&g.device, &g.queue, d, SimParams { u: 0.08, re, cs, wall_model: true, ..Default::default() });
+    let mut s = Solver::new(&g.device, &g.queue, d, SimParams { u: 0.08, re, cs, wall_model: true, friction: true, ..Default::default() });
     s.set_parts(&[shapes::sphere(1.0, 0.5 * d.dx)]);
-    average(&mut s, t, 0.3).0.x / (0.25 * PI)
+    let (f, _, q, r) = split(&mut s, t, 0.3);
+    let area = 0.25 * PI;
+    (f.x / area, second(q.x / area, r.x / area))
 }
 
 fn sphere(g: &Gpu) {
     for (cells, side, cs) in [(12.0, 10.0, 0.0), (16.0, 10.0, 0.0), (20.0, 10.0, 0.0), (16.0, 6.0, 0.0), (16.0, 10.0, 0.12)] {
-        let note = format!("D = {cells} cells, side {side} D, blockage {:.1} %, cs {cs}", 25.0 * PI / (side * side));
-        row("sphere Cd, Re 100", 1.09, sphere_cd(g, cells, side, 100.0, 24.0, cs), &note);
+        let (cd, other) = sphere_cd(g, cells, side, 100.0, 24.0, cs);
+        let note = format!("D = {cells} cells, side {side} D, blockage {:.1} %, cs {cs}; {other}", 25.0 * PI / (side * side));
+        row("sphere Cd, Re 100", 1.09, cd, &note);
     }
 }
 
 fn sphere300(g: &Gpu) {
     for (cells, cs) in [(16.0, 0.0), (20.0, 0.0), (16.0, 0.12)] {
-        let note = format!("D = {cells} cells, side 10 D, blockage 0.8 %, cs {cs}");
-        row("sphere Cd, Re 300", 0.66, sphere_cd(g, cells, 10.0, 300.0, 60.0, cs), &note);
+        let (cd, other) = sphere_cd(g, cells, 10.0, 300.0, 60.0, cs);
+        row("sphere Cd, Re 300", 0.66, cd, &format!("D = {cells} cells, side 10 D, blockage 0.8 %, cs {cs}; {other}"));
     }
 }
 
@@ -155,12 +166,12 @@ fn bluff(g: &Gpu) {
         ("cube", 1e5, true, 24.0, 1.05),
     ] {
         let d = tunnel(cells, 3.0, 6.0, 6.0, 3.0, true);
-        let mut s = Solver::new(&g.device, &g.queue, d, SimParams { u: 0.08, re, laminar, ..Default::default() });
+        let mut s = Solver::new(&g.device, &g.queue, d, SimParams { u: 0.08, re, laminar, friction: true, ..Default::default() });
         let (body, area) = if name == "cube" { (shapes::cuboid(Vec3::ONE, 0.5 * d.dx), 1.0) } else { (shapes::sphere(1.0, 0.5 * d.dx), 0.25 * PI) };
         s.set_parts(&[body]);
-        let (f, _, q) = split(&mut s, 40.0, 0.5);
+        let (f, _, q, r) = split(&mut s, 40.0, 0.5);
         let layer = if laminar { "laminar" } else { "turbulent" };
-        let note = format!("{layer} layer, D = {cells} cells, side 6 D, cs 0.12; pressure {:.3}, viscous {:.3}", q.x / area, (f.x - q.x) / area);
+        let note = format!("{layer} layer, D = {cells} cells, side 6 D, cs 0.12; {}", second(q.x / area, r.x / area));
         row(&format!("{name} Cd, Re {re:.0e}"), expected, f.x / area, &note);
     }
 }
@@ -168,12 +179,12 @@ fn bluff(g: &Gpu) {
 fn cylinder(g: &Gpu) {
     let (cells, height) = (20.0, 20.0);
     let d = tunnel(cells, 8.0, 20.0, height, 0.2, false);
-    let p = SimParams { u: 0.08, re: 200.0, cs: 0.0, wall_model: true, ..Default::default() };
+    let p = SimParams { u: 0.08, re: 200.0, cs: 0.0, wall_model: true, friction: true, ..Default::default() };
     let mut s = Solver::with_options(&g.device, &g.queue, d, p, Options { periodic: [false, false, true], ..Default::default() });
     s.set_parts(&[shapes::cylinder(1.0, 1.0, 0.5 * d.dx)]);
     let area = 0.2;
     let (dt, batch) = (p.u * d.dx, 20);
-    let (mut cd, mut lift) = (0.0, vec![]);
+    let (mut cd, mut pressure, mut rub, mut lift) = (0.0, 0.0, 0.0, vec![]);
     let (total, tail) = (110.0, 50.0);
     for k in 0..(total / (dt * batch as f32)) as u32 {
         let t = (k * batch) as f32 * dt;
@@ -184,6 +195,8 @@ fn cylinder(g: &Gpu) {
         assert!(!l.unstable);
         if t > total - tail {
             cd += l.parts[0].force.x / area;
+            pressure += l.parts[0].pressure.x / area;
+            rub += l.parts[0].friction.x / area;
             lift.push(l.parts[0].force.y / area);
         }
     }
@@ -196,7 +209,44 @@ fn cylinder(g: &Gpu) {
     let rms = (lift.iter().map(|v| v * v).sum::<f32>() / lift.len() as f32).sqrt();
     let note = format!("D = 20 cells, height 20 D, blockage 5 % (references: unbounded), 2D, cs 0, {} periods, Cl rms {rms:.2}", cross.len() - 1);
     row("cylinder Strouhal number, Re 200", 0.197, 1.0 / period, &note);
-    row("cylinder Cd, Re 200 (2D computations)", 1.34, cd / lift.len() as f32, "");
+    row("cylinder Cd, Re 200 (2D computations)", 1.34, cd / lift.len() as f32, &second(pressure / lift.len() as f32, rub / lift.len() as f32));
+}
+
+/// Friction along a plate in the wind against boundary-layer theory: Blasius for a laminar
+/// layer, Schultz-Grunow (1940) for a turbulent one from the nose on. At Re 1000 the grid
+/// resolves the layer; at the others the wall law stands for it. The plate is 5 % thick and
+/// ends at x = 1.15.
+fn plate(g: &Gpu) {
+    let blasius = |re: f32| 0.664 / re.sqrt();
+    let grunow = |re: f32| 0.370 * re.log10().powf(-2.584);
+    for (re, laminar) in [(1e3f32, false), (1e5, true), (1e6, false)] {
+        for cells in [48.0f32, 96.0] {
+            let d = tunnel(cells, 0.75, 2.0, 3.0, 4.0 / cells, false);
+            let p = SimParams { u: 0.08, re, laminar, shear: true, ..Default::default() };
+            let mut s = Solver::with_options(&g.device, &g.queue, d, p, Options { periodic: [false, false, true], ..Default::default() });
+            s.set_parts(&[shapes::plate(1.15, 0.05, 0.15, 1.0, 0.25 * d.dx)]);
+            // The law is evaluated at the height of the first cell, so that height matters.
+            let stations = [0.3f32, 0.6, 0.9];
+            let cf: Vec<[f32; 3]> = [0.05, 0.3, 0.55, 0.8].iter().map(|offset| {
+                s.set_transforms(&[Mat4::from_translation(vec3(0.0, offset * d.dx, 0.0))], &[true], true);
+                s.reset();
+                split(&mut s, 12.0, 0.2);
+                let shear = read_shear(&s);
+                // Mean over both sides and a tenth of the length.
+                stations.map(|x| {
+                    let near = |i: usize| (d.to_world(vec3((i % d.n[0] as usize) as f32, 0.0, 0.0)).x - x).abs() < 0.05;
+                    let (sum, weight) = shear.iter().enumerate().filter(|(i, _)| near(*i)).fold((0.0, 0.0), |s, (_, t)| (s.0 + t[3] * t[0], s.1 + t[3]));
+                    1e3 * sum / weight
+                })
+            }).collect();
+            let (name, law) = if re > 1e5 { ("turbulent", grunow as fn(f32) -> f32) } else { ("laminar", blasius as fn(f32) -> f32) };
+            for (k, x) in stations.into_iter().enumerate() {
+                let v = |i: usize| cf[i][k];
+                let note = format!("{cells} cells to x = 1, mean of four sub-cell heights: {:.2} {:.2} {:.2} {:.2}", v(0), v(1), v(2), v(3));
+                row(&format!("plate 1000 Cf, {name}, Re_x {:.1e}", re * x), 1e3 * law(re * x), mean(cf.iter().map(|c| c[k])), &note);
+            }
+        }
+    }
 }
 
 /// Friction that a slab tilted against the grid takes from a flow along it, in a box that
@@ -277,16 +327,16 @@ fn lifting_line() -> (f32, f32) {
 /// turbulent layer over the whole chord.
 const PROFILE_CD: [f32; 2] = [0.013, 0.019];
 
-/// CL, CD and the viscous share of CD of a rectangular wing of unit chord and aspect ratio 6.
-fn wing_loads(s: &mut Solver, alpha: f32, t: f32) -> (f32, f32, f32) {
+/// CL, CD, the pressure's share of CD and the friction by the wall law of a rectangular wing of unit chord and aspect ratio 6.
+fn wing_loads(s: &mut Solver, alpha: f32, t: f32) -> [f32; 4] {
     s.set_transforms(&[Mat4::from_rotation_z(-alpha.to_radians())], &[true], true);
     s.reset();
-    let (f, _, q) = split(s, t, 0.4);
-    let (f, viscous) = (f / AR, (f.x - q.x) / AR);
+    let (f, _, q, r) = split(s, t, 0.4);
+    let (f, q, r) = (f / AR, q.x / AR, r.x / AR);
     let i = lifting_line().1 * f.y * f.y / (PI * AR);
     let [lo, hi] = PROFILE_CD.map(|p| p + i);
-    println!("    alpha {alpha:>5.1}: CL {:>7.3}, CD {:>7.4} (viscous {viscous:.4}), expected CD at this CL {lo:.3}..{hi:.3} (induced {i:.3})", f.y, f.x);
-    (f.y, f.x, viscous)
+    println!("    alpha {alpha:>5.1}: CL {:>7.3}, CD {:>7.4} ({}), expected CD at this CL {lo:.3}..{hi:.3} (induced {i:.3})", f.y, f.x, second(q, r));
+    [f.y, f.x, q, r]
 }
 
 fn mean(v: impl Iterator<Item = f32> + Clone) -> f32 {
@@ -300,23 +350,25 @@ fn foil(g: &Gpu) {
     let cells = 32.0;
     let d = tunnel(cells, 3.0, 5.0, 8.0, 4.0 / cells, false);
     let opt = Options { periodic: [false, false, true], ..Default::default() };
-    let mut s = Solver::with_options(&g.device, &g.queue, d, SimParams { u: 0.08, re: 1e5, ..Default::default() }, opt);
+    let mut s = Solver::with_options(&g.device, &g.queue, d, SimParams { u: 0.08, re: 1e5, friction: true, ..Default::default() }, opt);
     for (name, body) in [("0012", shapes::wing("0012", 2.0, 0.5 * d.dx)), ("plate 2 %", shapes::cuboid(vec3(1.0, 0.02, 2.0), 0.25 * d.dx))] {
         s.set_parts(&[body]);
         for alpha in [0f32, 4.0, 8.0] {
-            let r: Vec<Vec3> = (0..6)
+            let r: Vec<[Vec3; 3]> = (0..6)
                 .map(|k| {
                     let y = (k as f32 + 0.13) / 6.0 * d.dx;
                     s.set_transforms(&[Mat4::from_translation(vec3(0.6 * y, y, 0.0)) * Mat4::from_rotation_z(-alpha.to_radians())], &[true], true);
                     s.reset();
-                    average(&mut s, 20.0, 0.4).0 / (4.0 * d.dx)
+                    let (f, _, q, r) = split(&mut s, 20.0, 0.4);
+                    [f, q, r].map(|v| v / (4.0 * d.dx))
                 })
                 .collect();
-            let (cl, cd) = (mean(r.iter().map(|f| f.y)), mean(r.iter().map(|f| f.x)));
-            let rms = |v: f32, k: usize| mean(r.iter().map(move |f| (f[k] - v).powi(2))).sqrt();
+            let (cl, cd) = (mean(r.iter().map(|f| f[0].y)), mean(r.iter().map(|f| f[0].x)));
+            let rms = |v: f32, k: usize| mean(r.iter().map(move |f| (f[0][k] - v).powi(2))).sqrt();
             let note = format!("chord {cells} cells, 2D, cs 0.12, mean of 6 sub-cell positions, scatter {:.3}", rms(cl, 1));
             row(&format!("{name} section CL at {alpha} deg (2 pi alpha)"), 2.0 * PI * alpha.to_radians(), cl, &note);
-            println!("    CD {cd:.4} (scatter {:.4}); an attached 12 % section has {:.3}..{:.3}", rms(cd, 0), PROFILE_CD[0], PROFILE_CD[1]);
+            let other = second(mean(r.iter().map(|f| f[1].x)), mean(r.iter().map(|f| f[2].x)));
+            println!("    CD {cd:.4} (scatter {:.4}), the second way {other}; an attached 12 % section has {:.3}..{:.3}", rms(cd, 0), PROFILE_CD[0], PROFILE_CD[1]);
         }
     }
 }
@@ -325,13 +377,13 @@ fn foil(g: &Gpu) {
 fn slope(g: &Gpu, cells: f32, height: f32, side: f32, angles: &[f32]) {
     let (a, induced) = lifting_line();
     let d = tunnel(cells, 2.0, 4.0, height, 0.5 * AR + side, true);
-    let mut s = Solver::new(&g.device, &g.queue, d, SimParams { u: 0.08, re: 1e5, ..Default::default() });
+    let mut s = Solver::new(&g.device, &g.queue, d, SimParams { u: 0.08, re: 1e5, friction: true, ..Default::default() });
     s.set_parts(&[shapes::wing("0012", AR, 0.5 * d.dx)]);
-    let r: Vec<(f32, f32, f32, f32)> = angles
+    let r: Vec<(f32, f32, f32, f32, f32)> = angles
         .iter()
         .map(|v| {
-            let (cl, cd, viscous) = wing_loads(&mut s, *v, 10.0);
-            (v.to_radians(), cl, cd, viscous)
+            let [cl, cd, pressure, rub] = wing_loads(&mut s, *v, 10.0);
+            (v.to_radians(), cl, cd, pressure, rub)
         })
         .collect();
     let fit = r.iter().map(|c| c.0 * c.1).sum::<f32>() / r.iter().map(|c| c.0 * c.0).sum::<f32>();
@@ -345,8 +397,8 @@ fn slope(g: &Gpu, cells: f32, height: f32, side: f32, angles: &[f32]) {
     let excess = r.iter().map(|c| c.2 - induced * c.1 * c.1 / (PI * AR));
     let e = mean(excess.clone());
     let scatter = mean(excess.map(|v| (v - e).powi(2))).sqrt();
-    let viscous = mean(r.iter().map(|c| c.3));
-    println!("    CD minus induced drag: mean {e:.4} (pressure {:.4}, viscous {viscous:.4}), scatter {scatter:.4}; expected {:.3}..{:.3}", e - viscous, PROFILE_CD[0], PROFILE_CD[1]);
+    let other = second(e - mean(r.iter().map(|c| c.2 - c.3)), mean(r.iter().map(|c| c.4)));
+    println!("    CD minus induced drag: mean {e:.4}, scatter {scatter:.4}; the second way {other}; expected {:.3}..{:.3}", PROFILE_CD[0], PROFILE_CD[1]);
 }
 
 /// The same wing at five heights within one cell, held still and wandering over a cell: only
@@ -375,7 +427,7 @@ fn wander(g: &Gpu) {
 /// with turbulent layers (Re above 1e6) near 16 deg at CL 1.2-1.3 (from memory).
 fn stall(g: &Gpu) {
     let d = tunnel(32.0, 2.0, 4.0, 5.0, 4.5, true);
-    let mut s = Solver::new(&g.device, &g.queue, d, SimParams { u: 0.08, re: 1e5, ..Default::default() });
+    let mut s = Solver::new(&g.device, &g.queue, d, SimParams { u: 0.08, re: 1e5, friction: true, ..Default::default() });
     s.set_parts(&[shapes::wing("0012", AR, 0.5 * d.dx)]);
     println!("NACA 0012 wing, chord 32 cells, cs 0.12: stall expected at 11..16 deg, CL 0.8..1.3");
     for a in [10.0, 13.0, 16.0, 19.0, 23.0] {
@@ -385,9 +437,9 @@ fn stall(g: &Gpu) {
 
 fn camber(g: &Gpu) {
     let d = tunnel(32.0, 2.0, 4.0, 5.0, 4.5, true);
-    let mut s = Solver::new(&g.device, &g.queue, d, SimParams { u: 0.08, re: 1e5, ..Default::default() });
+    let mut s = Solver::new(&g.device, &g.queue, d, SimParams { u: 0.08, re: 1e5, friction: true, ..Default::default() });
     s.set_parts(&[shapes::wing("2412", AR, 0.5 * d.dx)]);
-    let cl = [-4.0f32, -2.0, 0.0, 2.0, 4.0].map(|a| (a, wing_loads(&mut s, a, 10.0).0));
+    let cl = [-4.0f32, -2.0, 0.0, 2.0, 4.0].map(|a| (a, wing_loads(&mut s, a, 10.0)[0]));
     // Least squares; the angles are centred on zero.
     let mid = mean(cl.iter().map(|c| c.1));
     let k = cl.iter().map(|c| c.0 * c.1).sum::<f32>() / cl.iter().map(|c| c.0 * c.0).sum::<f32>();

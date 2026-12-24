@@ -27,6 +27,10 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
     slices(view, ui, l, tunnel);
     ui.separator();
     surface(view, ui, l);
+    if app.engine.shear_too_large() {
+        theme::note(ui, l.t("Yüzey sürtünmesi için ekran kartı belleği yetmiyor. Daha az hücre seçin.", "Not enough graphics memory for the skin friction. Choose fewer cells."));
+    }
+    let view = &mut app.engine.view;
     ui.separator();
     super::analysis::lattice_switches(&mut view.lattice, ui, l);
     ui.separator();
@@ -162,11 +166,7 @@ fn vortices(view: &mut ViewSettings, ui: &mut Ui, l: Lang) {
                 (VortexMode::Surface, l.t("Yüzey", "Surface")),
             ],
         );
-        let opacity = match v.mode {
-            VortexMode::Smoke => l.t("Duman opaklığı", "Smoke opacity"),
-            _ => l.t("Opaklık", "Opacity"),
-        };
-        theme::slider(ui, opacity, &mut v.opacity, 0.0..=1.0, PLAIN);
+        theme::slider(ui, l.t("Opaklık", "Opacity"), &mut v.opacity, 0.0..=1.0, PLAIN);
         if v.mode != VortexMode::Surface {
             theme::slider(ui, l.t("Renk", "Colour"), &mut v.tint, 0.0..=1.0, PLAIN);
         }
@@ -248,8 +248,13 @@ fn surface(view: &mut ViewSettings, ui: &mut Ui, l: Lang) {
             (BodyColor::Neutral, l.t("Kendi rengi", "Own colour")),
             (BodyColor::Cp, l.t("Basınç", "Pressure")),
             (BodyColor::Speed, l.t("Hız", "Speed")),
+            (BodyColor::Friction, l.t("Sürtünme", "Friction")),
         ],
     );
+    ui.checkbox(&mut view.body.friction_lines, l.t("Sürtünme çizgileri", "Friction lines")).on_hover_text(l.t(
+        "Yüzeydeki sürtünmenin yönü, tünelde yağ boyasının gösterdiği gibi. Çizgiler ince uçtan kalın uca doğru gider, akışın ayrıldığı yerde toplanır. Mavi: rüzgâra ters akış.",
+        "Direction of the friction on the surface, as oil shows it in a tunnel. The lines run from the thin to the thick end and gather where the flow leaves. Blue: flow against the wind.",
+    ));
     ui.checkbox(&mut view.arrows.show, l.t("Kaldırma ve sürükleme okları", "Lift and drag arrows"));
 }
 
@@ -265,7 +270,7 @@ fn surroundings(view: &mut ViewSettings, ui: &mut Ui, l: Lang) {
 
 /// A row of exclusive choices.
 fn choices<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (option, name) in options {
             if theme::toggle(ui, *value == *option, name).clicked() {
                 *value = *option;

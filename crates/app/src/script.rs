@@ -5,7 +5,7 @@
 //! marked control. Available:
 //! `wait S`, `flow S` (seconds since the first flow picture), `settle`, `click T`, `double T`, `move T`,
 //! `drag DX DY T`, `rdrag DX DY T`, `press T`, `release T`, `leave` (the pointer leaves the window),
-//! `wheel AMOUNT T`, `key [ctrl+][shift+]NAME`, `text ...`, `import FILE`, `load PRESET` (without asking),
+//! `wheel AMOUNT T`, `key [ctrl+][shift+]NAME`, `text ...`, `import FILE`, `save FILE`, `load PRESET` (without asking),
 //! `cells MILLIONS`, `view JSON` (merged into the view settings), `camera YAW PITCH DIST`, `alpha DEG`,
 //! `state`, `perf S`, `idle S` (stop asking for frames, then print how many came anyway), `log S EVERY` (memory, speed and lift for S seconds), `lose` (destroy the GPU device),
 //! `minimize`, `restore`, `shot FILE`, `quit`.
@@ -43,6 +43,7 @@ enum Command {
     Key(Key, Modifiers),
     Text(String),
     Import(PathBuf),
+    Save(PathBuf),
     Load(String),
     Cells(u32),
     View(String),
@@ -155,6 +156,7 @@ fn parse_line(line: &str) -> Option<Command> {
         }
         "text" => Command::Text(rest.into()),
         "import" => Command::Import(rest.into()),
+        "save" => Command::Save(rest.into()),
         "load" => Command::Load(rest.into()),
         "cells" => Command::Cells(rest.parse().ok()?),
         "view" => Command::View(rest.into()),
@@ -204,7 +206,8 @@ pub fn run_frame(script: &mut Script, app: &mut Studio, ctx: &Context, input: &m
         input.events = events;
         return;
     }
-    if app.capture.is_busy() {
+    // `perf` right after an import measures how smooth it is.
+    if app.capture.is_busy() || (app.is_importing() && !matches!(script.commands.front(), Some(Command::Perf(_)))) {
         return;
     }
     let Some(command) = script.commands.front().cloned() else { return };
@@ -302,6 +305,10 @@ fn start(script: &mut Script, app: &mut Studio, ctx: &Context, command: Command)
         }
         Command::Text(text) => script.frames.push_back(vec![Event::Text(text)]),
         Command::Import(path) => app.import(path),
+        Command::Save(path) => {
+            app.file = Some(path);
+            app.save(false);
+        }
         Command::Load(name) => app.replace_scene_now(Replace::Preset(name)),
         Command::Cells(million) => {
             app.engine.tunnel.million_cells = million;
@@ -402,6 +409,23 @@ fn state(app: &Studio) -> Value {
         "message": app.toast.as_ref().map(|(m, _)| m.text(app.lang)),
         "drag_from_analysis": app.readout.fast,
         "analysis": app.analysis.report.as_ref().and_then(|r| r.now.as_ref()).map(|n| [n.coef.cl, n.coef.cd]),
+        "values": json!({
+            "camera": [engine.camera.yaw, engine.camera.pitch, engine.camera.dist],
+            "margin": engine.tunnel.margin_for(app.scene()),
+            "sections": app.selected_object().and_then(|o| match &o.shape {
+                k3d_geom::scene::Shape::Wing(w) => Some(format!("{} | {:?}", w.root.label(), w.tip.as_ref().map(|t| t.label()))),
+                _ => None,
+            }),
+            "analysis_ms": app.analysis.report.as_ref().map(|r| r.milliseconds),
+            "real_re": app.analysis.settings.re(),
+            "tunnel_re": engine.effective_re(),
+            "steadiness": format!("{:?}", m.steadiness()),
+            "flow": format!("{:?}", m.flow),
+            "beta": engine.beta,
+            "mass": app.analysis.settings.mass,
+            "kept": app.analysis.kept.len(),
+            "undo": app.history.can_undo(),
+        }),
         "standing": format!("{:?}", app.readout.standing),
         "analysis_late": app.readout.late,
         "cl": m.mean.x, "cd": m.mean.y, "cm": m.mean.z, "reversed": m.mean.w,

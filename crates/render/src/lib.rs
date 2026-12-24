@@ -14,13 +14,13 @@ mod palette;
 mod view;
 
 pub use camera::{Camera, PITCH_LIMIT};
-pub use palette::{Palette, field_color, field_range};
+pub use palette::{Palette, field_color, field_range, friction_color};
 pub use view::*;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4, vec3};
 use gpu::group;
-use k3d_geom::mesh::{Material, TriMesh};
+use k3d_geom::mesh::{Material, RenderVertex, TriMesh};
 use k3d_geom::types::{Domain, MAX_PARTS, Part};
 use std::sync::Arc;
 use wgpu::*;
@@ -35,6 +35,9 @@ pub struct Fields<'a> {
     /// u32 per cell, x + nx*(y + ny*z): wall distance in cells as f16 in the
     /// low half, part id in the high half.
     pub geo: &'a Buffer,
+    /// Two u32 per cell, wall shear over the dynamic pressure of the wind as f16 (x, y | z, weight
+    /// of the cell in a mean, 0 off the walls). Of any other size: there is none, and what needs it is not drawn.
+    pub shear: Option<&'a Buffer>,
 }
 
 pub struct Frame<'a> {
@@ -52,6 +55,17 @@ pub struct Frame<'a> {
     /// Reserved for time-based effects; the current ones follow the flow.
     pub time: f32,
     pub arrows: &'a [Arrow],
+    /// Friction coefficient at the end of the colour scale, see `friction_range`.
+    pub friction_range: f32,
+}
+
+/// End of the scale of skin friction for a Reynolds number: about three times that of a flat
+/// plate, on round numbers, so that it does not change while the flow runs.
+pub fn friction_range(re: f32) -> f32 {
+    let re = re.max(1.0);
+    let wanted = 3.0 * (0.0592 * re.powf(-0.2)).max(0.664 / re.sqrt());
+    let decade = 10f32.powf(wanted.log10().floor());
+    decade * [1.0, 1.5, 2.0, 3.0, 5.0, 7.5].into_iter().rfind(|k| k * decade <= wanted * 1.001).unwrap_or(1.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,6 +148,7 @@ struct Globals {
     dye2: Vec4,
     post: Vec4,
     misc: Vec4,
+    oil: Vec4,
     air: [Vec4; 4],
     colors: palette::Uniforms,
 }
@@ -326,6 +341,9 @@ impl AirPlan {
     }
 }
 
+/// Vertices of meshes that `Renderer::set_prepared_parts` has not seen yet.
+pub type Prepared = Vec<(Arc<TriMesh>, Vec<RenderVertex>)>;
+
 pub struct Renderer {
     dev: Device,
     queue: Queue,
@@ -379,6 +397,9 @@ pub struct Renderer {
     /// Lives gone by, whole and fraction.
     dye_clock: f64,
     line_points: Buffer,
+    /// Friction lines: their points, made when first shown, and whether the solver gives any shear.
+    oil: Option<(Buffer, BindGroup, BindGroup)>,
+    has_shear: bool,
     /// Only while streamlines are shown.
     mean: Option<Mean>,
     stream_ro: BindGroup,
@@ -430,7 +451,7 @@ impl Renderer {
         // Stand-ins until the first `bind_fields`.
         let blank = volume_texture(dev, "blank", [1; 3], TextureUsages::TEXTURE_BINDING);
         let geo = buffer("blank geo", 16, BufferUsages::STORAGE);
-        let group0 = group0(dev, &l, &globals, &sampler, &blank, &blank, &geo);
+        let group0 = group0(dev, &l, &globals, &sampler, &blank, &blank, &geo, &geo);
         let Volume { show, show_group, peak, peak_group, volume_group, light, light_group } = volume_fields(dev, &l, &t, [1; 3], false, &blank);
         let storage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
         let part_buf = buffer("parts", (MAX_PARTS * size_of::<PartU>()) as u64, storage);
@@ -446,6 +467,8 @@ impl Renderer {
         Renderer {
             stream_ro: group(dev, &l.stream, &[(0, lines_pts.as_entire_binding())]),
             line_points: lines_pts,
+            oil: None,
+            has_shear: false,
             mean: None,
             lines: Dynamic::new(dev, "lines", 4096),
             slices: Dynamic::new(dev, "slices", 512),
@@ -546,14 +569,21 @@ impl Renderer {
     /// Upload the meshes. Parts that share an `Arc` with an earlier set keep
     /// their buffers. At most `MAX_PARTS` are used.
     pub fn set_parts(&mut self, parts: &[Part]) {
+        self.set_prepared_parts(parts, vec![]);
+    }
+
+    /// The same with the vertices of new meshes worked out elsewhere: a large model takes half a second.
+    pub fn set_prepared_parts(&mut self, parts: &[Part], mut ready: Prepared) {
         let mut old = std::mem::take(&mut self.parts);
+        let before: Vec<Arc<TriMesh>> = old.iter().map(|o| o.mesh.clone()).collect();
         for p in parts.iter().take(MAX_PARTS) {
             let known = old
                 .iter()
                 .position(|o| Arc::ptr_eq(&o.mesh, &p.mesh))
                 .map(|i| old.swap_remove(i));
             let mut g = known.unwrap_or_else(|| {
-                let v = p.mesh.render_vertices();
+                let own = ready.iter().position(|r| Arc::ptr_eq(&r.0, &p.mesh)).map(|i| ready.swap_remove(i).1);
+                let v = own.unwrap_or_else(|| p.mesh.render_vertices());
                 let bytes: &[u8] = bytemuck::cast_slice(&v);
                 let fits = !bytes.is_empty() && bytes.len() as u64 <= self.dev.limits().max_buffer_size;
                 let buf = fits.then(|| {
@@ -572,6 +602,10 @@ impl Renderer {
             g.color = p.color;
             g.own_colors = p.own_colors && p.mesh.materials.len() > 1;
             self.parts.push(g);
+        }
+        // A new colour moves no dye.
+        if before.len() == self.parts.len() && before.iter().zip(&self.parts).all(|(a, b)| Arc::ptr_eq(a, &b.mesh)) {
+            return;
         }
         let ports = dye_ports(&self.parts.iter().map(|p| &*p.mesh).collect::<Vec<_>>());
         self.has_ports = !ports.is_empty();
@@ -597,7 +631,9 @@ impl Renderer {
 
     /// Attach the solver's outputs; call again for a new solver or domain.
     pub fn bind_fields(&mut self, f: &Fields) {
-        self.group0 = group0(&self.dev, &self.l, &self.globals, &self.sampler, f.macro_view, f.derived_view, f.geo);
+        let shear = f.shear.filter(|b| b.size() == f.domain.cells() * 8);
+        self.has_shear = shear.is_some();
+        self.group0 = group0(&self.dev, &self.l, &self.globals, &self.sampler, f.macro_view, f.derived_view, f.geo, shear.unwrap_or(f.geo));
         let dims = f.domain.n.map(|n| n.div_ceil(8).max(1));
         if self.domain.map(|d| (d.n, d.symmetric)) != Some((f.domain.n, f.domain.symmetric)) {
             self.peak_dims = dims;
@@ -648,6 +684,7 @@ impl Renderer {
         let dye_on = flow && v.dye.on && v.dye.strength > 0.0 && self.has_ports;
         let stream_on = flow && v.streamlines.on;
         let air_on = flow && v.air_grid.on && v.air_grid.strength > 0.0;
+        let oil_on = flow && self.has_shear && v.body.show && v.body.friction_lines && self.has_ports;
         let vort_on = flow && v.vortices.on && v.vortices.opacity > 0.0;
         let bloom_on = v.post.bloom > 0.0;
         let outline = f.selected.is_some_and(|s| {
@@ -845,7 +882,8 @@ impl Renderer {
                 self.dye_clock.floor() as f32,
             ),
             post: Vec4::new(v.post.exposure.max(0.0), v.post.bloom.max(0.0), v.post.vignette.clamp(0.0, 1.0), outline as u32 as f32),
-            misc: Vec4::new(v.body.color as u32 as f32, lo.y, d.ground as u32 as f32, period),
+            oil: Vec4::new(f.friction_range.max(1e-9), self.has_shear as u32 as f32, OIL_LINES as f32, OIL_POINTS as f32),
+            misc: Vec4::new(if v.body.color == BodyColor::Friction && !self.has_shear { 0.0 } else { v.body.color as u32 as f32 }, lo.y, d.ground as u32 as f32, period),
             air: [
                 Vec4::new(air.cols as f32, air.rows() as f32, self.air_clock as f32, air_advance),
                 Vec4::new(air.fine, air.sub as f32, air.life, air.upright as f32),
@@ -942,13 +980,25 @@ impl Renderer {
         };
 
         let air_moves = air_on && air_advance > 0.0;
-        if (smoke_on && advance > 0.0) || air_moves || dye_on || stream_on || vort_on {
+        if oil_on && self.oil.is_none() {
+            let size = (OIL_LINES * OIL_POINTS) as u64 * 16;
+            let b = self.dev.create_buffer(&BufferDescriptor { label: Some("friction lines"), size, usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC, mapped_at_creation: false });
+            let trace = [(0, b.as_entire_binding()), (1, self.ports.as_entire_binding()), (2, self.part_buf.as_entire_binding())];
+            let (trace, show) = (group(&self.dev, &self.l.dye_rw, &trace), group(&self.dev, &self.l.stream, &[(0, b.as_entire_binding())]));
+            self.oil = Some((b, trace, show));
+        }
+        if (smoke_on && advance > 0.0) || oil_on || air_moves || dye_on || stream_on || vort_on {
             let mut p = enc.begin_compute_pass(&ComputePassDescriptor { label: Some("flow particles"), timestamp_writes: None });
             p.set_bind_group(0, &self.group0, &[]);
             if smoke_on && advance > 0.0 {
                 p.set_pipeline(&self.p.cs_smoke);
                 p.set_bind_group(1, &self.nodes_group, &[]);
                 p.dispatch_workgroups((plan.filaments * plan.strands * plan.nodes).div_ceil(64), 1, 1);
+            }
+            if let Some((_, lines, _)) = self.oil.as_ref().filter(|_| oil_on) {
+                p.set_pipeline(&self.p.cs_oil);
+                p.set_bind_group(1, lines, &[]);
+                p.dispatch_workgroups(OIL_LINES.div_ceil(64), 1, 1);
             }
             if dye_on {
                 p.set_pipeline(&self.p.cs_dye);
@@ -1044,6 +1094,11 @@ impl Renderer {
                 p.set_pipeline(&self.p.sheet);
                 p.set_vertex_buffer(0, self.sheet.0.buf.slice(..));
                 p.draw(0..sheet, 0..1);
+            }
+            if let Some((_, _, lines)) = self.oil.as_ref().filter(|_| oil_on) {
+                p.set_pipeline(&self.p.oil);
+                p.set_bind_group(1, lines, &[]);
+                p.draw(0..4, 0..OIL_LINES * OIL_POINTS);
             }
             if arrows > 0 {
                 p.set_pipeline(&self.p.arrow);
@@ -1226,7 +1281,7 @@ fn volume_texture(dev: &Device, label: &str, n: [u32; 3], usage: TextureUsages) 
     .create_view(&Default::default())
 }
 
-fn group0(dev: &Device, l: &gpu::Layouts, globals: &Buffer, s: &Sampler, m: &TextureView, d: &TextureView, geo: &Buffer) -> BindGroup {
+fn group0(dev: &Device, l: &gpu::Layouts, globals: &Buffer, s: &Sampler, m: &TextureView, d: &TextureView, geo: &Buffer, shear: &Buffer) -> BindGroup {
     group(
         dev,
         &l.globals,
@@ -1236,6 +1291,7 @@ fn group0(dev: &Device, l: &gpu::Layouts, globals: &Buffer, s: &Sampler, m: &Tex
             (2, BindingResource::TextureView(m)),
             (3, BindingResource::TextureView(d)),
             (4, geo.as_entire_binding()),
+            (5, shear.as_entire_binding()),
         ],
     )
 }
@@ -1301,6 +1357,10 @@ impl Mean {
         }
     }
 }
+
+/// Friction lines on all bodies together, and points on each.
+const OIL_LINES: u32 = 5000;
+const OIL_POINTS: u32 = 12;
 
 /// Cells of flow between two moves of the cloud.
 const CLOUD_STEP: f32 = 1.2;
@@ -1547,7 +1607,7 @@ mod tests {
     impl Gpu {
         fn frame(&self, r: &mut Renderer, view: &ViewSettings, world: &[Mat4], cells: f32) {
             let camera = Camera::default();
-            let f = Frame { camera, view, world, visible: &[], selected: None, flow_cells: cells, time: 0.0, arrows: &[] };
+            let f = Frame { camera, view, world, visible: &[], selected: None, flow_cells: cells, time: 0.0, arrows: &[], friction_range: 0.015 };
             let mut enc = self.dev.create_command_encoder(&Default::default());
             r.render(&mut enc, &f);
             self.q.submit([enc.finish()]);
@@ -1602,7 +1662,7 @@ mod tests {
         let geo = gpu.dev.create_buffer(&BufferDescriptor { label: None, size: 4 * cells as u64, usage, mapped_at_creation: false });
         // 8.0 as a half float: far from any wall.
         gpu.q.write_buffer(&geo, 0, bytemuck::cast_slice(&vec![0x4800u32; cells]));
-        r.bind_fields(&Fields { domain: d, macro_view: &wind.create_view(&Default::default()), derived_view: &still, geo: &geo });
+        r.bind_fields(&Fields { domain: d, macro_view: &wind.create_view(&Default::default()), derived_view: &still, geo: &geo, shear: None });
 
         let view = only_air(Sheets::Both);
         let plan = air_plan(&view.air_grid, &d);
@@ -1634,6 +1694,63 @@ mod tests {
         assert!(alive > nodes.len() * 6 / 10 && worst < 0.01, "{worst}");
     }
 
+    #[test]
+    fn friction_scale_is_round_and_fits_a_plate() {
+        for (re, end) in [(1e5, 0.015), (1e6, 0.01), (1e7, 0.005), (100.0, 0.15)] {
+            assert!((friction_range(re) / end - 1.0).abs() < 1e-3, "{re}: {}", friction_range(re));
+        }
+    }
+
+    /// Friction lines lie on the body, start at the stagnation point and run with the wind.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn friction_lines_run_along_the_surface() {
+        use k3d_geom::{presets, scene::{BakeCache, DomainParams}};
+        let gpu = gpu();
+        let scene = presets::get("sphere").unwrap();
+        let domain = scene.auto_domain(&DomainParams {
+            alpha: (0.0, 0.0), beta: 0.0, budget_cells: 1_000_000, margin: 1.0, symmetric: true, ground: false, clearance: None,
+        });
+        let parts = scene.build(domain.dx, &mut BakeCache::default());
+        let world = scene.transforms(0.0, 0.0, 0.0, scene.pivot());
+        // Turbulent walls: attached almost to the rear.
+        let p = k3d_sim::SimParams { u: 0.08, re: 1e6, shear: true, ..Default::default() };
+        let mut sim = k3d_sim::Solver::new(&gpu.dev, &gpu.q, domain, p);
+        sim.set_parts(&parts.iter().map(|p| p.sdf.clone()).collect::<Vec<_>>());
+        sim.set_transforms(&world, &[true], true);
+        for _ in 0..60 {
+            sim.run(20);
+        }
+        let mut r = Renderer::new(&gpu.dev, &gpu.q);
+        r.resize(320, 200);
+        r.set_parts(&parts);
+        let mut view = ViewSettings::default();
+        (view.dye.on, view.vortices.on) = (false, false);
+        view.body = Body { show: true, color: BodyColor::Friction, friction_lines: true };
+        let bind = |r: &mut Renderer, sim: &k3d_sim::Solver| {
+            r.bind_fields(&Fields { domain, macro_view: sim.macro_view(), derived_view: sim.derived_view(), geo: sim.geo_buffer(), shear: Some(sim.shear_buffer()) });
+            gpu.frame(r, &view, &world, 1.0);
+        };
+        bind(&mut r, &sim);
+        let points: Vec<Vec4> = gpu.read(&r.oil.as_ref().unwrap().0);
+        let (lo, hi) = r.bounds(&world, &[true]).unwrap();
+        let (centre, radius) = (0.5 * (lo + hi), 0.5 * (hi.x - lo.x));
+        let (mut lines, mut worst, mut with_wind, mut behind) = (0, 0.0f32, 0, 0);
+        for l in points.chunks(OIL_POINTS as usize).filter(|l| l.iter().all(|p| p.w > -2.0)) {
+            lines += 1;
+            worst = l.iter().map(|p| (p.truncate().distance(centre) - radius).abs()).fold(worst, f32::max);
+            with_wind += usize::from(l[l.len() - 1].x > l[0].x);
+            behind += usize::from(l[0].z < centre.z);
+        }
+        println!("{lines} whole lines, {:.2} cells off the sphere at most, {with_wind} along the wind, {behind} in the mirrored half", worst / domain.dx);
+        assert!(lines > OIL_LINES as usize * 7 / 10 && worst < 0.5 * domain.dx, "{lines} {worst}");
+        assert!(with_wind * 100 > lines * 90 && (behind * 2).abs_diff(lines) < lines / 10);
+        // Without the field nothing is drawn, and nothing breaks.
+        sim.set_params(k3d_sim::SimParams { shear: false, ..p });
+        bind(&mut r, &sim);
+        assert!(!r.has_shear);
+    }
+
     /// Air that passes over a lifting wing arrives at the trailing edge before the air that was
     /// next to it and passes below. How much before follows from the circulation: about CL / 2
     /// chord passages at the surface.
@@ -1663,7 +1780,7 @@ mod tests {
             sim.reset();
             let mut r = Renderer::new(&gpu.dev, &gpu.q);
             r.set_parts(&parts);
-            r.bind_fields(&Fields { domain, macro_view: sim.macro_view(), derived_view: sim.derived_view(), geo: sim.geo_buffer() });
+            r.bind_fields(&Fields { domain, macro_view: sim.macro_view(), derived_view: sim.derived_view(), geo: sim.geo_buffer(), shear: Some(sim.shear_buffer()) });
             let mut view = only_air(Sheets::Upright);
             let (lo, hi) = r.bounds(&world, &visible).unwrap();
             view.fit(&domain, lo, hi);

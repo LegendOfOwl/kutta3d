@@ -40,17 +40,22 @@ fn flow_conditions(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
     theme::caption(ui, l.t("Akış koşulları", "Flow conditions"));
     let unit = Unit { suffix: "", decimals: 0, logarithmic: true };
-    let mut changed = theme::slider(ui, "Reynolds", &mut app.engine.re, 50.0..=1.0e7, unit);
+    let help = l.t(
+        "Yalnız akış simülasyonunun Reynolds sayısı. Hızlı hesap gerçek uçağın veter ve hızından kendi sayısını bulur (Ölçümler, Gerçek boyut ve hız).",
+        "Reynolds number of the flow simulation only. The fast analysis gets its own from the chord and speed of the real aircraft (Measurements, Real size and speed).",
+    );
+    let row = ui.scope(|ui| theme::slider(ui, "Reynolds", &mut app.engine.re, 50.0..=1.0e7, unit));
+    row.response.on_hover_text(help);
+    let mut changed = row.inner;
     let speed_name = l.t("Giriş hızı", "Inlet speed");
     let speed_unit = Unit { suffix: "", decimals: 3, logarithmic: false };
     changed |= theme::slider(ui, speed_name, &mut app.engine.speed, SPEED_RANGE, speed_unit);
-    let turbulence = l.t("Türbülans, %", "Turbulence, %");
+    let turbulence = l.t("Türbülans", "Turbulence");
     let help = l.t(
         "Gelen havanın hız dalgalanması. Sakin bir rüzgâr tünelinde %0,1-1, açık havada %5 ve üstüdür. 0 seçilirse akış düşük açılarda tamamen durulabilir.",
-        "Velocity fluctuation of the oncoming air. A quiet wind tunnel has 0.1-1 %, open air 5 % and more. At 0 the flow can become completely steady at low angles.",
+        "Velocity fluctuation of the oncoming air. A quiet wind tunnel has 0.1-1%, open air 5% and more. At 0 the flow can become completely steady at low angles.",
     );
-    let unit = Unit { suffix: "", decimals: 1, logarithmic: false };
-    let response = ui.scope(|ui| theme::slider(ui, turbulence, &mut app.engine.turbulence, 0.0..=10.0, unit));
+    let response = ui.scope(|ui| theme::slider(ui, turbulence, &mut app.engine.turbulence, 0.0..=10.0, theme::PERCENT));
     changed |= response.inner;
     response.response.on_hover_text(help);
     if changed {
@@ -63,7 +68,7 @@ fn flow_conditions(app: &mut Studio, ui: &mut Ui) {
             "The inlet speed is in cells per step. A high value makes the flow faster and less accurate.",
         ),
     );
-    if app.engine.effective_re() < app.engine.re * 0.98 {
+    if app.engine.re_limited() {
         let text = format!(
             "{} {}",
             l.t("Izgaranın desteklediği en yüksek Re:", "Highest Re this grid supports:"),
@@ -142,19 +147,23 @@ fn grid(app: &mut Studio, ui: &mut Ui) -> bool {
     if let Some(sim) = &app.engine.sim {
         let [x, y, z] = sim.domain().n;
         theme::row(ui, l.t("Izgara", "Grid"), format!("{x} × {y} × {z}"));
-        theme::row(ui, l.t("Hücre/veter", "Cells/chord"), format!("{:.0}", app.engine.cells_per_chord()));
+        let name = if app.engine.reference.is_some_and(|r| r.is_wing) { l.t("Hücre/veter", "Cells/chord") } else { l.t("Hücre/boy", "Cells/length") };
+        theme::row(ui, name, format!("{:.0}", app.engine.cells_per_chord()));
         let layer = if app.engine.laminar { sim.domain().cells() * Solver::LAMINAR_BYTES } else { 0 };
         let megabytes = (Solver::memory_bytes(sim.domain(), app.engine.tunnel.compact) + layer) / 1_000_000;
         theme::row(ui, l.t("Ekran kartı belleği", "GPU memory"), format!("{megabytes} MB"));
     }
     let margin = l.t("Çevre payı", "Free space");
     let help = l.t(
-        "Büyük pay duvar etkisini azaltır, çözünürlüğü düşürür.",
-        "More space means less wall effect and coarser cells.",
+        "Büyük pay duvar etkisini azaltır, çözünürlüğü düşürür. Seçmezseniz kanatlı sahnede 1, ötekilerde 2 olur.",
+        "More space means less wall effect and coarser cells. Unless you choose, it is 1 for scenes with a wing and 2 for all others.",
     );
-    ui.scope(|ui| theme::slider(ui, margin, &mut app.engine.tunnel.margin, 0.6..=2.5, PLAIN))
-        .response
-        .on_hover_text(help);
+    let mut chosen = app.engine.tunnel.margin_for(app.scene());
+    let row = ui.scope(|ui| theme::slider(ui, margin, &mut chosen, 0.6..=2.5, PLAIN));
+    if row.inner {
+        app.engine.tunnel.margin = Some(chosen);
+    }
+    row.response.on_hover_text(help);
     ui.checkbox(&mut app.engine.tunnel.symmetry, l.t("Simetrikse yarısını hesapla", "Simulate half when symmetric"));
     theme::button(ui, l.t("Tüneli modele sığdır", "Fit the tunnel to the model")).clicked()
 }
@@ -188,7 +197,7 @@ fn pace(app: &mut Studio, ui: &mut Ui) {
     }
     let step_time = app.engine.controller.step_ms().map_or("–".into(), |ms| format!("{ms:.2} ms"));
     theme::row(ui, l.t("Çözücü adımı", "Solver step"), step_time);
-    let name = l.t("Canlandırma hızı", "Animation pace");
+    let name = l.t("Canlandırma", "Animation");
     let help = l.t(
         "Bir canlandırma saniyesinde akışın kaç veter ilerlediği. Büyük değer hareketi akışa göre yavaşlatır.",
         "How many chords the flow travels in one second of animation. A larger value slows the motion down relative to the flow.",

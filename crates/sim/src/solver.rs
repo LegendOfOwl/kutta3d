@@ -23,6 +23,12 @@ const BIN: usize = 11;
 /// force (seen as zero drag on a box whose faces lie midway between cells).
 const LOAD_STEPS: u32 = 2;
 const PART_STRIDE: u64 = 256;
+/// Fixed-point scale of the friction sums, as in friction.wgsl.
+const RUB: f64 = 33554432.0;
+/// Time over which the friction on the surface is averaged, in reference lengths of wind, and
+/// the same while a body moves. In a young flow it is a quarter of the age, because the
+/// impulsive start has a shear far above anything later.
+const SHEAR_TIME: [f32; 2] = [1.5, 0.2];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SimParams {
@@ -55,11 +61,17 @@ pub struct SimParams {
     /// periods is free of that chance; at any one moment they swing. 8 is slow enough: the
     /// angle of attack changes by less than half a degree, to and fro.
     pub wander: f32,
+    /// Also add up the friction that the wall law assumes, see `PartLoad::friction`. This only
+    /// reads the flow.
+    pub friction: bool,
+    /// And keep it for every wall cell in `Solver::shear_buffer`, which takes
+    /// `Solver::SHEAR_BYTES` per cell.
+    pub shear: bool,
 }
 
 impl Default for SimParams {
     fn default() -> Self {
-        SimParams { u: 0.08, re: 20000.0, cs: 0.12, wall_model: true, turbulence: 0.0, coherent: true, laminar: false, wander: 0.0 }
+        SimParams { u: 0.08, re: 20000.0, cs: 0.12, wall_model: true, turbulence: 0.0, coherent: true, laminar: false, wander: 0.0, friction: false, shear: false }
     }
 }
 
@@ -92,6 +104,8 @@ pub struct PartLoad {
     /// the coarse grid adds to it, which on slender noses is more than the friction.
     pub pressure: Vec3,
     pub moment: Vec3,
+    /// Friction by the wall law, see `SimParams::friction`; zero without it.
+    pub friction: Vec3,
     /// Near-wall cells whose flow runs upstream relative to the wall.
     pub reversed: f32,
     /// Near-wall cells of this part. `reversed / wet` indicates separation.
@@ -105,6 +119,7 @@ impl Loads {
             a.force = 0.5 * (a.force + b.force);
             a.moment = 0.5 * (a.moment + b.moment);
             a.pressure = 0.5 * (a.pressure + b.pressure);
+            a.friction = 0.5 * (a.friction + b.friction);
             a.reversed = 0.5 * (a.reversed + b.reversed);
             a.wet = 0.5 * (a.wet + b.wet);
         }
@@ -236,6 +251,16 @@ struct LayerParams {
     u: f32,
 }
 
+/// Uniform of friction.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FrictionParams {
+    n: [u32; 3],
+    blend: f32,
+    flags: u32,
+    pad: [u32; 3],
+}
+
 struct PartState {
     dims: [u32; 3],
     origin: Vec3,
@@ -269,6 +294,7 @@ struct Slot {
     steps: u32,
     u: f32,
     mref: Vec3,
+    friction: bool,
 }
 
 const FREE: u8 = 0;
@@ -328,6 +354,15 @@ pub struct Solver {
     layer_layout: wgpu::BindGroupLayout,
     pipe_layer: wgpu::ComputePipeline,
 
+    /// Running mean of the wall shear per cell, two words each while asked for, and its sum
+    /// over every part.
+    shear: wgpu::Buffer,
+    rub: wgpu::Buffer,
+    shear_uniform: wgpu::Buffer,
+    shear_group: wgpu::BindGroup,
+    shear_layout: wgpu::BindGroupLayout,
+    pipe_shear: wgpu::ComputePipeline,
+
     step_layout: wgpu::BindGroupLayout,
     geo_layout: wgpu::BindGroupLayout,
     step_groups: [wgpu::BindGroup; 2],
@@ -359,7 +394,7 @@ pub struct Solver {
 impl Drop for Solver {
     fn drop(&mut self) {
         // The renderer's bind groups may outlive us and would keep gigabytes alive.
-        self.f.iter().chain(&self.layer).chain([&self.geo, &self.bins]).for_each(|b| b.destroy());
+        self.f.iter().chain(&self.layer).chain([&self.geo, &self.bins, &self.shear]).for_each(|b| b.destroy());
         self.macro_tex.destroy();
         self.derived_tex.destroy();
     }
@@ -570,6 +605,7 @@ impl Solver {
         let step_layout = layout(dev, "step", &[UNIFORM, storage(true), storage(true), storage(false), storage(false), TEX_OUT, CLOCK, TEX_IN, storage(true)]);
         let geo_layout = layout(dev, "geo", &[UNIFORM_DYN, storage(false), storage(true)]);
         let layer_layout = layout(dev, "layer", &[UNIFORM, storage(true), TEX_IN, storage(true), storage(false)]);
+        let shear_layout = layout(dev, "friction", &[UNIFORM, UNIFORM, storage(true), TEX_IN, storage(true), storage(false), storage(false)]);
         let derived_layout = layout(dev, "derived", &[UNIFORM, storage(true), TEX_IN, TEX_OUT]);
 
         let flags = Flags { n: d.n, symmetric: d.symmetric, ground: d.ground, periodic: opt.periodic, workgroup: opt.workgroup, compact: opt.compact };
@@ -586,6 +622,7 @@ impl Solver {
         let (m_step, m_last, m_look) = (hot(false, true), hot(true, true), hot(true, false));
         let m_geo = module("geo", include_str!("geo.wgsl"));
         let m_layer = module("layer", include_str!("layer.wgsl"));
+        let m_shear = module("friction", include_str!("friction.wgsl"));
         let m_derived = module("derived", include_str!("derived.wgsl"));
 
         let atlas = buffer(dev, "sdf atlas", 16, B::STORAGE);
@@ -595,6 +632,9 @@ impl Solver {
         let layer = Self::make_layer(dev, if p.laminar { n } else { 1 });
         let layer_uniform = buffer(dev, "layer params", size_of::<LayerParams>() as u64, B::UNIFORM | B::COPY_DST);
         let layer_group = Self::make_layer_group(dev, &layer_layout, &layer_uniform, &geo, &macro_view, &layer);
+        let (shear, rub) = (Self::make_shear(dev, if p.shear { n } else { 1 }), Self::make_rub(dev, 0));
+        let shear_uniform = buffer(dev, "friction params", size_of::<FrictionParams>() as u64, B::UNIFORM | B::COPY_DST);
+        let shear_group = Self::make_shear_group(dev, &shear_layout, &shear_uniform, &uniform, &geo, &macro_view, &layer[0], &shear, &rub);
         let step_groups = Self::make_step_groups(dev, &step_layout, &uniform, &clock, &geo, &f, &bins, &macro_view, &derived_view, &layer[0]);
         let derived_group = group(
             dev,
@@ -607,7 +647,7 @@ impl Solver {
             ],
         );
         // The driver compiles for up to five seconds per pipeline (DirectX), so all at once.
-        let [pipe_init, pipe_step, pipe_last, pipe_look, pipe_clear, pipe_part, pipe_layer, pipe_derived] = std::thread::scope(|scope| {
+        let [pipe_init, pipe_step, pipe_last, pipe_look, pipe_clear, pipe_part, pipe_layer, pipe_shear, pipe_derived] = std::thread::scope(|scope| {
             [
                 (&step_layout, &m_step, "init"),
                 (&step_layout, &m_step, "step"),
@@ -616,6 +656,7 @@ impl Solver {
                 (&geo_layout, &m_geo, "clear"),
                 (&geo_layout, &m_geo, "part"),
                 (&layer_layout, &m_layer, "main"),
+                (&shear_layout, &m_shear, "main"),
                 (&derived_layout, &m_derived, "main"),
             ]
             .map(|(layout, module, entry)| scope.spawn(move || pipeline(dev, layout, module, entry)))
@@ -629,7 +670,12 @@ impl Solver {
             pipe_clear,
             pipe_part,
             pipe_layer,
+            pipe_shear,
             pipe_derived,
+            shear,
+            shear_uniform,
+            shear_group,
+            shear_layout,
             layer,
             layer_uniform,
             layer_group,
@@ -647,8 +693,9 @@ impl Solver {
             uniform,
             clock,
             part_uniform,
-            slots: Self::make_slots(dev, bins.size()),
+            slots: Self::make_slots(dev, bins.size(), rub.size()),
             bins,
+            rub,
             macro_tex,
             macro_view,
             derived_tex,
@@ -693,6 +740,46 @@ impl Solver {
         group(dev, l, &entries)
     }
 
+    fn make_shear(dev: &wgpu::Device, cells: u64) -> wgpu::Buffer {
+        use wgpu::BufferUsages as B;
+        buffer(dev, "wall shear", cells * 8, B::STORAGE | B::COPY_SRC | B::COPY_DST)
+    }
+
+    fn make_rub(dev: &wgpu::Device, parts: usize) -> wgpu::Buffer {
+        use wgpu::BufferUsages as B;
+        buffer(dev, "friction sums", parts.max(1) as u64 * 12, B::STORAGE | B::COPY_SRC | B::COPY_DST)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_shear_group(
+        dev: &wgpu::Device,
+        l: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        steps: &wgpu::Buffer,
+        geo: &wgpu::Buffer,
+        out: &wgpu::TextureView,
+        layer: &wgpu::Buffer,
+        shear: &wgpu::Buffer,
+        rub: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let entries = [
+            uniform.as_entire_binding(),
+            steps.as_entire_binding(),
+            geo.as_entire_binding(),
+            wgpu::BindingResource::TextureView(out),
+            layer.as_entire_binding(),
+            shear.as_entire_binding(),
+            rub.as_entire_binding(),
+        ];
+        group(dev, l, &entries)
+    }
+
+    fn rebind_shear(&mut self) {
+        self.shear_group = Self::make_shear_group(
+            &self.dev, &self.shear_layout, &self.shear_uniform, &self.uniform, &self.geo, &self.macro_view, &self.layer[0], &self.shear, &self.rub,
+        );
+    }
+
     fn rebind_steps(&mut self) {
         self.step_groups = Self::make_step_groups(
             &self.dev, &self.step_layout, &self.uniform, &self.clock, &self.geo, &self.f, &self.bins, &self.macro_view, &self.derived_view, &self.layer[0],
@@ -706,11 +793,12 @@ impl Solver {
         buffer(dev, "load bins", size, B::STORAGE | B::COPY_SRC | B::COPY_DST)
     }
 
-    fn make_slots(dev: &wgpu::Device, bins: u64) -> Vec<Slot> {
+    /// Every slot holds the bins, the two time stamps and the friction sums.
+    fn make_slots(dev: &wgpu::Device, bins: u64, rub: u64) -> Vec<Slot> {
         use wgpu::BufferUsages as B;
         (0..STAGING)
             .map(|_| Slot {
-                buf: buffer(dev, "load readback", bins.next_multiple_of(8) + 16, B::MAP_READ | B::COPY_DST),
+                buf: buffer(dev, "load readback", bins.next_multiple_of(8) + 16 + rub, B::MAP_READ | B::COPY_DST),
                 state: Default::default(),
                 serial: 0,
                 step: 0,
@@ -718,6 +806,7 @@ impl Solver {
                 steps: 0,
                 u: 0.0,
                 mref: Vec3::ZERO,
+                friction: false,
             })
             .collect()
     }
@@ -767,6 +856,9 @@ impl Solver {
     /// What `SimParams::laminar` takes on top of `memory_bytes`, per cell.
     pub const LAMINAR_BYTES: u64 = 8;
 
+    /// The same for `SimParams::shear`.
+    pub const SHEAR_BYTES: u64 = 8;
+
     /// GPU memory of a solver for this domain, without the SDF atlas and without
     /// `LAMINAR_BYTES`.
     pub fn memory_bytes(d: &Domain, compact: bool) -> u64 {
@@ -808,6 +900,12 @@ impl Solver {
             self.layer = Self::make_layer(&self.dev, cells);
             self.layer_group = Self::make_layer_group(&self.dev, &self.layer_layout, &self.layer_uniform, &self.geo, &self.macro_view, &self.layer);
             self.rebind_steps();
+            self.rebind_shear();
+        }
+        let cells = if self.p.shear { self.d.cells() } else { 1 };
+        if self.shear.size() != cells * 8 {
+            self.shear = Self::make_shear(&self.dev, cells);
+            self.rebind_shear();
         }
     }
 
@@ -837,11 +935,13 @@ impl Solver {
         self.queue.write_buffer(&atlas, 0, bytemuck::cast_slice(&words));
         self.geo_group = Self::make_geo_group(&self.dev, &self.geo_layout, &self.part_uniform, &self.geo, &atlas);
         self.bins = Self::make_bins(&self.dev, &self.d, parts.len());
+        self.rub = Self::make_rub(&self.dev, parts.len());
         self.rebind_steps();
+        self.rebind_shear();
         // Results in flight belong to the old part list. Nobody else holds these buffers, so
         // dropping the handles frees them as soon as the GPU is done.
         self.single = None;
-        self.slots = Self::make_slots(&self.dev, self.bins.size());
+        self.slots = Self::make_slots(&self.dev, self.bins.size(), self.rub.size());
         self.geo_dirty = true;
     }
 
@@ -1034,6 +1134,20 @@ impl Solver {
                 enc.clear_buffer(&self.layer[0], 0, None);
             }
         }
+        let friction = self.p.friction || self.p.shear;
+        if friction {
+            let ref_cells = self.d.ref_len / self.d.dx;
+            let age = (self.drift + steps as f64 * self.p.u as f64) as f32 / ref_cells;
+            let [longest, shortest] = SHEAR_TIME;
+            let time = if self.geo_dirty { shortest } else { (0.25 * age).clamp(shortest, longest) };
+            let blend = -(-(steps as f32 * self.p.u) / (time * ref_cells)).exp_m1();
+            let flags = self.d.symmetric as u32 | (self.d.ground as u32) << 1 | (self.geo_dirty as u32) << 2 | (self.p.shear as u32) << 3;
+            self.upload(enc, &self.shear_uniform, bytemuck::bytes_of(&FrictionParams { n: self.d.n, blend, flags, pad: [0; 3] }));
+            enc.clear_buffer(&self.rub, 0, None);
+            if self.need_init {
+                enc.clear_buffer(&self.shear, 0, None);
+            }
+        }
         {
             let timestamp_writes = self.query.as_ref().map(|(set, _)| wgpu::ComputePassTimestampWrites {
                 query_set: set,
@@ -1077,6 +1191,11 @@ impl Solver {
             pass.set_pipeline(&self.pipe_derived);
             pass.set_bind_group(0, &self.derived_group, &[]);
             pass.dispatch_workgroups(gx, gy, gz);
+            if friction {
+                pass.set_pipeline(&self.pipe_shear);
+                pass.set_bind_group(0, &self.shear_group, &[]);
+                pass.dispatch_workgroups(n[0].div_ceil(64), n[1], n[2]);
+            }
             if laminar && steps > 0 {
                 pass.set_pipeline(&self.pipe_layer);
                 pass.set_bind_group(0, &self.layer_group, &[]);
@@ -1103,6 +1222,10 @@ impl Solver {
                 enc.resolve_query_set(set, 0..2, resolved, 0);
                 enc.copy_buffer_to_buffer(resolved, 0, &s.buf, size.next_multiple_of(8), 16);
             }
+            if friction {
+                enc.copy_buffer_to_buffer(&self.rub, 0, &s.buf, size.next_multiple_of(8) + 16, self.rub.size());
+            }
+            s.friction = friction;
             (s.serial, s.step, s.epoch, s.steps) = (self.serial, self.steps, self.epoch, steps);
             (s.u, s.mref) = (self.p.u, self.mref);
             s.state.store(BUSY, Release);
@@ -1161,7 +1284,8 @@ impl Solver {
         let arm = self.d.n.iter().copied().max().unwrap() as f64;
         let to_moment = to_force * arm * dx as f64;
         let mut out = Loads { step: s.step, span: vec![Vec3::ZERO; nz], ..Default::default() };
-        for part in v[..v.len() - 2].chunks_exact(BIN * nz).take(self.parts.len()) {
+        let rub: &[i32] = bytemuck::cast_slice(&bytes[size.next_multiple_of(8) + 16..]);
+        for (i, part) in v[..v.len() - 2].chunks_exact(BIN * nz).take(self.parts.len()).enumerate() {
             let mut sum = [0i64; BIN];
             for (z, b) in part.chunks_exact(BIN).enumerate() {
                 (0..BIN).for_each(|k| sum[k] += b[k] as i64);
@@ -1176,8 +1300,15 @@ impl Solver {
                 false => (f, p, m, 1.0),
             };
             let m = m + (self.centre() - s.mref).as_dvec3().cross(f);
+            let mut friction = DVec3::ZERO;
+            if s.friction {
+                friction = DVec3::from_array(std::array::from_fn(|a| rub[3 * i + a] as f64)) * (dx * dx) as f64 / q / RUB;
+                if self.d.symmetric {
+                    friction = DVec3::new(2.0 * friction.x, 2.0 * friction.y, 0.0);
+                }
+            }
             let count = |n: i64| (n as f64 * twice / k) as f32;
-            out.parts.push(PartLoad { force: f.as_vec3(), pressure: p.as_vec3(), moment: m.as_vec3(), reversed: count(sum[6]), wet: count(sum[7]) });
+            out.parts.push(PartLoad { force: f.as_vec3(), pressure: p.as_vec3(), friction: friction.as_vec3(), moment: m.as_vec3(), reversed: count(sum[6]), wet: count(sum[7]) });
         }
         out.limited = (v[v.len() - 2] as u32).div_ceil(samples);
         out.unstable = v[v.len() - 1] != 0;
@@ -1199,6 +1330,12 @@ impl Solver {
 
     pub fn geo_buffer(&self) -> &wgpu::Buffer {
         &self.geo
+    }
+
+    /// Wall shear for display, see friction.wgsl: two words per cell while
+    /// `SimParams::shear` is on, two in all otherwise. A new buffer whenever that changes.
+    pub fn shear_buffer(&self) -> &wgpu::Buffer {
+        &self.shear
     }
 
     /// Steps since the last reset.
@@ -1284,6 +1421,21 @@ pub fn read_geo(s: &Solver) -> Vec<u32> {
     let _ = s.dev.poll(wgpu::PollType::wait_indefinitely());
     let view = b.slice(..).get_mapped_range().unwrap();
     bytemuck::cast_slice(&view).to_vec()
+}
+
+/// Blocking copy of the wall shear over the dynamic pressure of the wind with its weight, see
+/// friction.wgsl.
+#[doc(hidden)]
+pub fn read_shear(s: &Solver) -> Vec<[f32; 4]> {
+    let b = buffer(&s.dev, "shear readback", s.shear.size(), wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let mut enc = s.dev.create_command_encoder(&Default::default());
+    enc.copy_buffer_to_buffer(&s.shear, 0, &b, 0, b.size());
+    s.queue.submit([enc.finish()]);
+    b.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    let _ = s.dev.poll(wgpu::PollType::wait_indefinitely());
+    let view = b.slice(..).get_mapped_range().unwrap();
+    let words: &[[u16; 4]] = bytemuck::cast_slice(&view);
+    words.iter().map(|w| w.map(half)).collect()
 }
 
 /// Blocking copy of the laminar boundary layer: theta^2 / nu in steps (-1 behind the

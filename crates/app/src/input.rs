@@ -45,7 +45,7 @@ impl Studio {
             Key::S => {
                 self.save(shift);
             }
-            Key::O => self.open_dialog(),
+            Key::O => self.open_dialog(crate::import::How::Open),
             Key::N => self.replace_scene(Replace::Preset("wing".into())),
             Key::D => {
                 if let Some(index) = self.selected {

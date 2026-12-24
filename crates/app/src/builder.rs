@@ -7,8 +7,10 @@ use k3d_geom::{
     scene::{BakeCache, DomainParams, RefValues, Scene},
     types::{Domain, MAX_PARTS, Part},
 };
+use k3d_geom::mesh::TriMesh;
+use k3d_render::Prepared;
 use k3d_sim::{SimParams, Solver};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 
 /// A new box is worth a restart of the flow when its cells would be this much smaller. Happens
 /// when a model shrinks, or when an edit that enlarged it is undone.
@@ -18,8 +20,8 @@ const WASTEFUL: f32 = 0.8;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Tunnel {
     pub million_cells: u32,
-    /// Scales the free space around the model.
-    pub margin: f32,
+    /// Scales the free space around the model. None: what suits it, see `margin_for`.
+    pub margin: Option<f32>,
     /// Simulate one half when model and flow allow it.
     pub symmetry: bool,
     /// Gap between the lowest point and a moving ground, world units.
@@ -52,7 +54,7 @@ impl Tunnel {
         let max_cells = Solver::max_cells(&dev.limits(), compact);
         let mut tunnel = Tunnel {
             million_cells,
-            margin: 1.0,
+            margin: None,
             symmetry: true,
             clearance: 0.02,
             memory_budget: budget_mib * MIB,
@@ -61,6 +63,10 @@ impl Tunnel {
         };
         tunnel.million_cells = tunnel.at_most(million_cells);
         tunnel
+    }
+
+    pub fn margin_for(&self, scene: &Scene) -> f32 {
+        self.margin.unwrap_or_else(|| default_margin(scene))
     }
 
     /// Whether a grid of this size fits the memory budget and the buffers of the card.
@@ -74,6 +80,12 @@ impl Tunnel {
         let fits = |n: &u32| *n <= million_cells && self.affords(*n);
         CELL_CHOICES.into_iter().rev().find(fits).unwrap_or(CELL_CHOICES[0])
     }
+}
+
+/// A wing needs its cells along the chord. A blunt body fills more of the tunnel, and near walls
+/// speed up the air around it.
+pub fn default_margin(scene: &Scene) -> f32 {
+    if scene.has_wing() { 1.0 } else { 2.0 }
 }
 
 /// What a request is allowed to change. Later variants include the earlier ones.
@@ -113,6 +125,8 @@ pub struct Built {
     pub reference: RefValues,
     /// Per part, the vertices that can move fastest when it turns.
     pub outermost: Vec<Vec<Vec3>>,
+    /// For the picture, of the meshes that are new.
+    pub vertices: Prepared,
     /// The model no longer matches the kept box: it sticks out, its symmetry changed, or it became
     /// so small that most cells are wasted.
     pub needs_new_box: bool,
@@ -135,12 +149,20 @@ impl Builder {
         let (outbox, results) = mpsc::channel();
         std::thread::spawn(move || {
             let mut cache = BakeCache::default();
+            let mut drawn: Vec<Weak<TriMesh>> = vec![];
             while let Ok(request) = inbox.recv() {
                 let change = request.change;
                 let work = std::panic::AssertUnwindSafe(|| {
                     let mut built = build(request, &mut cache)?;
                     if built.current != Some(built.domain) {
                         built.solver = Some(create_solver(&dev, &queue, &built)?);
+                    }
+                    drawn.retain(|w| w.strong_count() > 0);
+                    for part in &built.parts {
+                        if !drawn.iter().any(|w| w.as_ptr() == Arc::as_ptr(&part.mesh)) {
+                            built.vertices.push((part.mesh.clone(), part.mesh.render_vertices()));
+                            drawn.push(Arc::downgrade(&part.mesh));
+                        }
                     }
                     Ok(built)
                 });
@@ -188,7 +210,7 @@ fn build(request: Request, cache: &mut BakeCache) -> Result<Built, Message> {
     let reference = scene.reference();
     let outermost = parts.iter().map(outermost_vertices).collect();
     let solver = None;
-    Ok(Built { generation, scene, change, current, domain, solver, parts, pivot, reference, outermost, needs_new_box })
+    Ok(Built { generation, scene, change, current, domain, solver, parts, pivot, reference, outermost, vertices: vec![], needs_new_box })
 }
 
 /// A solver with the parts in place. The one in use keeps running meanwhile: the memory budget is
@@ -240,7 +262,7 @@ fn choose_domain(scene: &Scene, tunnel: &Tunnel, alpha: f32, beta: f32, symmetri
         alpha: alpha_range,
         beta,
         ground: scene.ground,
-        margin: tunnel.margin,
+        margin: tunnel.margin_for(scene),
         symmetric,
         clearance: Some(tunnel.clearance),
     })
@@ -303,7 +325,7 @@ mod tests {
     use k3d_geom::presets;
 
     const TUNNEL: Tunnel =
-        Tunnel { million_cells: 5, margin: 1.0, symmetry: true, clearance: 0.02, memory_budget: 4 << 30, max_cells: u64::MAX, compact: false };
+        Tunnel { million_cells: 5, margin: None, symmetry: true, clearance: 0.02, memory_budget: 4 << 30, max_cells: u64::MAX, compact: false };
 
     fn request(scene: k3d_geom::scene::Scene, change: Change, current: Option<Domain>) -> Request {
         Request { generation: 0, scene: Arc::new(scene), change, current, tunnel: TUNNEL, alpha: 6.0, beta: 0.0 }

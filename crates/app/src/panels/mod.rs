@@ -47,7 +47,7 @@ fn collapse_button(ui: &mut Ui, arrow: &str, help: &str) -> bool {
 }
 
 /// Group digits so that large numbers can be read: 100 000.
-fn grouped(value: f32) -> String {
+pub fn grouped(value: f32) -> String {
     let digits = format!("{:.0}", value.abs());
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {

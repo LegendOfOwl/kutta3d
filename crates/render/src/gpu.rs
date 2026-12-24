@@ -74,6 +74,7 @@ pub struct Pipes {
     pub ink_hidden: RenderPipeline,
     pub slice: RenderPipeline,
     pub stream: RenderPipeline,
+    pub oil: RenderPipeline,
     pub smoke: RenderPipeline,
     pub air: RenderPipeline,
     pub air_hidden: RenderPipeline,
@@ -95,6 +96,7 @@ pub struct Pipes {
     pub cs_guess: ComputePipeline,
     pub cs_carry: ComputePipeline,
     pub cs_dye: ComputePipeline,
+    pub cs_oil: ComputePipeline,
     pub cs_air: ComputePipeline,
 }
 
@@ -188,7 +190,7 @@ const COMMON: &str = include_str!("shaders/common.wgsl");
 const SMOKE_CS: &str = include_str!("shaders/smoke.wgsl");
 
 /// Complete WGSL modules.
-pub fn sources() -> [(&'static str, String); 17] {
+pub fn sources() -> [(&'static str, String); 19] {
     // The streamline tracer shares the seed function of the smoke.
     let seeds = SMOKE_CS.split("// xyz: position;").next().unwrap();
     let j = |parts: &[&str]| parts.concat();
@@ -209,6 +211,8 @@ pub fn sources() -> [(&'static str, String); 17] {
         ("mean", j(&[COMMON, include_str!("shaders/mean.wgsl")])),
         ("air", j(&[COMMON, include_str!("shaders/air.wgsl")])),
         ("air_draw", j(&[COMMON, include_str!("shaders/air_draw.wgsl")])),
+        ("oil", j(&[COMMON, include_str!("shaders/oil.wgsl")])),
+        ("oil_draw", j(&[COMMON, include_str!("shaders/oil_draw.wgsl")])),
         ("post", j(&[COMMON, include_str!("shaders/post.wgsl")])),
     ]
 }
@@ -235,6 +239,7 @@ pub fn build(dev: &Device) -> (Layouts, Pipes) {
                 (2, tex(D3, true)),
                 (3, tex(D3, true)),
                 (4, storage(true)),
+                (5, storage(true)),
             ],
         ),
         parts: layout(dev, "parts", ShaderStages::VERTEX_FRAGMENT, &[(0, storage(true))]),
@@ -271,7 +276,7 @@ pub fn build(dev: &Device) -> (Layouts, Pipes) {
             dev.create_shader_module(ShaderModuleDescriptor { label: Some(label), source: ShaderSource::Wgsl(src.into()) })
         })
         .collect();
-    let [scene, smoke, smoke_draw, stream_cs, stream_draw, occupancy, volume, peak, dye, dye_draw, dye_over, light, cloud, mean, air, air_draw, post] = &m[..] else { unreachable!() };
+    let [scene, smoke, smoke_draw, stream_cs, stream_draw, occupancy, volume, peak, dye, dye_draw, dye_over, light, cloud, mean, air, air_draw, oil, oil_draw, post] = &m[..] else { unreachable!() };
 
     let body_attr = vertex_attr_array![0 => Float32x3, 1 => Snorm16x4, 2 => Unorm8x4];
     let arrow_attr = vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
@@ -426,6 +431,14 @@ pub fn build(dev: &Device) -> (Layouts, Pipes) {
                 ..main("stream", "vs_stream", "fs_stream", (Greater, true))
             },
         ),
+        oil: draw(
+            dev,
+            Draw {
+                shader: oil_draw,
+                groups: &[&l.globals, &l.stream],
+                ..main("friction lines", "vs_oil", "fs_oil", (Greater, false))
+            },
+        ),
         smoke: draw(
             dev,
             Draw {
@@ -488,6 +501,7 @@ pub fn build(dev: &Device) -> (Layouts, Pipes) {
         cs_air: compute(dev, "cs_air", air, &[&l.globals, &l.lines_rw]),
         cs_show: compute(dev, "cs_show", occupancy, &[&l.globals, &l.show_w]),
         cs_dye: compute(dev, "cs_dye", dye, &[&l.globals, &l.dye_rw]),
+        cs_oil: compute(dev, "cs_oil", oil, &[&l.globals, &l.dye_rw]),
         cs_peak: compute(dev, "cs_peak", peak, &[&l.globals, &l.peak_w]),
         cs_guess: compute(dev, "cs_guess", cloud, &[&l.globals, &l.cloud_w]),
         cs_carry: compute(dev, "cs_carry", cloud, &[&l.globals, &l.cloud_w]),

@@ -37,23 +37,28 @@ cargo run --release -p kutta3d
 
 ## Neler yapar
 
-- **Parametrik kanat:** NACA 4/5 haneli kesit, açıklık, sivrilme, ok açısı, burulma, dihedral, uç kanatçığı, flap ve kanatçık.
-- **Model yükleme:** STL, OBJ, GLB/glTF; SVG çizimi ve `.dat` kesiti; orijinal projenin `.afoil` sahneleri. Dosyayı pencereye sürüklemek yeterli. GLB ve OBJ modelleri malzeme renkleriyle gelir (cam, lastik, gövde); "Kendi renkleri" kapatılırsa tek renk olur. Dokular saklanmaz, yerlerine ortalama renkleri kullanılır.
-- **Hazır sahneler:** kanat, delta kanat, uç kanatçıklı kanat, yolcu uçağı, otomobil, küre, silindir, pervane, hareketli flap ve kedi.
-- **Görüntü:** yüzeylerden salınıp akışla taşınan gölgeli duman (opaklığı ayarlanır), girdap buharı, yüzey boyası (bir milyon tanecik), duman çizgileri, akım çizgileri, kesit düzlemleri, yüzey basıncı, kuvvet okları.
+- **Parametrik kanat:** NACA 4/5 haneli kesit, açıklık, sivrilme, ok açısı, burulma, dihedral, uç kanatçığı, flap ve kanatçık. Her kanat tek bir trapezdir (kök ve uç); açıklık boyunca birkaç parçadan oluşan kanat kurulamaz.
+- **Model yükleme:** STL, OBJ, GLB/glTF; SVG çizimi ve `.dat` kesiti; orijinal projenin `.afoil` sahneleri. Dosyayı pencereye sürüklemek yeterli: model, değiştirilmemiş hazır sahnenin yerine geçer, yoksa öteki nesnelerin yanına konur; kanat seçiliyken bırakılan `.dat` onun kesiti olur. GLB ve OBJ modelleri malzeme renkleriyle gelir (cam, lastik, gövde); "Kendi renkleri" kapatılırsa tek renk olur. Dokular saklanmaz, yerlerine ortalama renkleri kullanılır.
+- **Hazır sahneler:** kanat, delta kanat, uç kanatçıklı kanat, yolcu uçağı, otomobil, küre, silindir, rüzgârla dönen pervane, hareketli flap ve kedi.
+- **Görüntü:** yüzeylerden salınıp akışla taşınan gölgeli duman (opaklığı ayarlanır), girdap buharı, yüzey boyası (bir milyon tanecik), duman çizgileri, akım çizgileri, kesit düzlemleri, yüzey basıncı, yüzey sürtünmesi ve sürtünme çizgileri (tüneldeki yağ boyası görüntüsü), kuvvet okları.
 - **Hava ızgarası (H tuşu):** havaya çizilmiş kare ızgara akışla taşınır ve bükülür. Üstten geçen parça arka kenara daha erken varır: hava "iki yanda aynı anda buluşmaz". Dikey, yatay (uç girdaplarını gösterir) veya ikisi birden. Film planı örneği: [docs/film-hava-izgarasi.json](docs/film-hava-izgarasi.json).
 - **Kamera ve video:** Görünüm > Kamera bölümünde sayısal konum, anahtar kareli kamera yolu ve 1080p60 video kaydı (bilgisayarda `ffmpeg` gerekir).
 - **Renkler:** Görünüm sekmesinde tek seçim. Standart, kırmızı-mavi veya eşit adımlı (renk körlüğünde de ayırt edilir). Yüzeye, kesit düzlemlerine, akım çizgilerine, dumana, boyaya ve panel yüklerine birlikte uygulanır.
-- **Kesit düzenleyici:** düğüm ve Bézier tutamaçları, kalemle çizim, kesiti iki parçaya ayırma. "Kesiti değiştir": flap, kalınlık, kamburluk, firar kenarı ve başka bir NACA kesitiyle karışım.
+- **Kesit düzenleyici:** düğüm ve Bézier tutamaçları, kalemle çizim, kesiti iki parçaya ayırma. "Kesiti değiştir": flap, kalınlık, kamburluk, firar kenarı ve başka bir NACA kesitiyle karışım. Kesit `.dat` olarak kaydedilir.
 - **Zaman çizelgesi:** nesnelere ve kumanda yüzeylerine anahtar kare; hareket akış sürerken hesaplanır.
 - **Türbülans:** gelen havanın dalgalanması ayarlanır (varsayılan %1). 0 seçilirse akış düşük açılarda tamamen durulabilir.
 - **Yüzey akışı (Tünel sekmesi):** otomatik, türbülanslı veya laminer. Otomatik seçim yalnız küre, elipsoit ve silindirden oluşan sahnelerde, Re 300 000'in altında laminerdir. Sahneyle birlikte saklanır.
-- **Hızlı hesap (Analiz penceresi, A tuşu):** kanat ve kesit için saniyeler içinde CL, CD, L/D, Cm, açıklık dağılımı, polarlar ve stabilite. Akış simülasyonundan ayrı, klasik yöntemlerle hesaplanır; kanatlarda sayı gerekiyorsa buna bak.
+- **Hızlı hesap (Analiz penceresi, A tuşu):** kanat ve kesit için saniyeler içinde CL, CD, L/D, Cm, açıklık dağılımı, polarlar ve stabilite. Akış simülasyonundan ayrı, klasik yöntemlerle hesaplanır; kanatlarda sayı gerekiyorsa buna bak. "Bu eğriyi sakla" ile dört kanada kadar polar üst üste karşılaştırılır.
+- **Sahne dosyası (`.k3d`):** nesnelerle birlikte açıyı, yan kaymayı, Re'yi, gerçek boyut ve hızı, kütleyi, ağırlık merkezini ve kamera yolunu saklar. Geri al hepsini kapsar.
 - **Hızlı hesap kanadın üzerinde:** panel yükleri, toplam kuvvetler, açıklık boyunca kaldırma ve sürükleme, aşağı akım, türbülansa geçiş ve denge noktaları 3B görüntüde; her biri Analiz penceresinden veya Görünüm sekmesinden açılır.
 - **Ölçümler:** CL, CD, moment, basınç merkezi, açıklık boyunca yük, otomatik polar taraması, CSV. Her sayının kaynağı yanında yazar: yalnız kanattan oluşan bir modelde ve tutunmuş akışta büyük CD ve L/D hızlı hesaptan, diğer her şey simülasyondan gelir.
 - **Dışa aktarma:** Analiz penceresinden kanat poları, açıklık dağılımı ve kesit polarları CSV olarak; kesit polarları ayrıca XFOIL ve XFLR5'in metin biçiminde.
 
 ![Kürenin çevresinde bükülen hava](docs/kure.jpg)
+
+![Kürede sürtünme çizgileri; mavi, kopmanın arkasında geri dönen akış](docs/surtunme.jpg)
+
+![Analiz penceresinde kanat karşılaştırma](docs/analiz.jpg)
 
 ![Hızlı hesabın kanat üzerinde gösterimi](docs/hizli-hesap.jpg)
 
@@ -83,6 +88,11 @@ Komut satırı: `--preset car`, `--scene dosya.k3d`, `--lang en`, `--fullscreen 
 
 Programda iki ayrı hesap var: ekrandaki akışı üreten **simülasyon** ve Analiz penceresindeki **hızlı hesap**.
 
+İkisinin Reynolds sayısı ayrıdır ve ikisi de yazılır. Simülasyondan gelen her değer **tünelin** Re'sindedir; ızgara varsayılan
+kanatta yaklaşık 330 000'den fazlasını çözemez. Hızlı hesabın her değeri **gerçek uçağın** Re'sindedir: girilen ortalama veter ve
+hızdan, deniz seviyesindeki havayla. Program ikisi de 100 000 olan bir model uçakla (0,15 m, 10 m/s) başlar; ayrıldıklarında
+büyük sayıların yanında Re yazar ve bir tuş tüneli gerçek Re'ye, ızgara yetmezse çözebildiği en yüksek değere getirir.
+
 ### Simülasyon
 
 Çözücü bilinen örneklerle karşılaştırıldı. Hiçbir katsayı sonucu tutturmak için ayarlanmadı.
@@ -96,6 +106,9 @@ Programda iki ayrı hesap var: ekrandaki akışı üreten **simülasyon** ve Ana
 | Aynı kanat, indüklenen dışındaki sürükleme, 24 / 32 / 44 hücre | 0,013-0,019 | 0,043 / 0,038 / 0,035 |
 | NACA 2412 sıfır kaldırma açısı | -2,07° | -1,96° |
 | Küp sürüklemesi, Re 1e5 | 1,05 | 0,90 |
+| Levhada yüzey sürtünmesi, 1000 Cf, Re_x 6e5, türbülanslı (Schultz-Grunow), 48 / 96 hücre | 3,98 | 3,92 / 4,13 |
+| Aynısı, Re_x 600, laminer ve çözünürlük yeterli (Blasius), 48 / 96 hücre | 27,1 | 28,1 / 29,8 |
+| Aynısı, Re_x 6e4, laminer seçenekle, 48 / 96 hücre | 2,71 | 0,72 / -0,08 |
 | Küre sürüklemesi, Re 1e5, laminer sınır tabaka, çapta 24 / 32 hücre | 0,47 | 0,46 / 0,51 |
 | Küre sürüklemesi, Re 1e6, türbülanslı sınır tabaka, 24 / 32 hücre | 0,15 | 0,10 / 0,08 |
 
@@ -106,10 +119,17 @@ Programda iki ayrı hesap var: ekrandaki akışı üreten **simülasyon** ve Ana
   kattan fazla değiştirebilir: aynı kanatta 3,5°'de 0,061, 4,5°'de 0,034 okundu. "Polar tara" bu yüzden modeli her açıda bir hücre içinde
   gezdirip tam dönem ortalar (aynı açılarda 0,037 ve 0,041); açı başına yaklaşık 14 saniye sürer. Program kanatlarda büyük sürükleme sayısını hızlı hesaptan gösterir. Laminer kürenin değeri tutsa da
   bunda birbirini götüren iki hatanın payı var: basınç payı düşük, sürtünme payı yüksek.
-- **Perdövites:** yalnızca fikir verir.
-- **Karmaşık modeller:** yolcu uçağının kanadına 5 milyon hücrede yalnızca 14 hücre düşer (varsayılan 8 milyonda da pek fazla değil); sonucu kabadır.
-- **Yuvarlak cisimler:** tablodaki küre değerleri geniş bir tünelde ölçüldü. Programın varsayılan tüneli dar olduğu için laminer kürede
-  Re 1e5'te yaklaşık 0,72 okunur; çevre payı 2 yapılınca 0,53-0,59. Türbülanslı seçenekte kürenin arkasındaki iz dar ve sakindir.
+- **Perdövites:** yalnızca fikir verir. 40°'de kaldırma 20 veter geçişi boyunca düşmeyi sürdürür; "Ölçüm dengede" yazısı bunu bekler.
+  Kendiliğinden dalgalanan akışta onun yerine ortalama ve oynama payı yazar.
+- **Karmaşık modeller:** yolcu uçağının veterine 8 milyon hücrede yalnızca 16 hücre düşer. Veterde 32 hücrenin (kanat dışı cisimlerde boyda 24)
+  altında program simülasyonun CD ve L/D'sini göstermez, nedenini yazar.
+- **Pervane:** çözücü kanat ucunun rüzgârın yaklaşık 1,35 katından hızlı dönmesine izin vermez. Bu hızda 22° ile 60° arasındaki hiçbir
+  hatve itki vermedi; hazır sahne bu yüzden rüzgârla dönen bir pervanedir.
+- **Yüzey sürtünmesi:** simülasyonunki duvar yasasından gelir ve ilk hücrenin yüzeyden yüksekliğine bağlıdır: tek konumda %30 sapabilir, dört
+  konumun ortalaması %10 içinde kalır. Laminer seçenek yalnız yuvarlak cisimler içindir; düz levhada sınır tabaka yanlışlıkla ayrılır. Kanatlarda hızlı hesabın sürtünmesi daha doğrudur.
+- **Yuvarlak cisimler:** tablodaki küre değerleri geniş bir tünelde ölçüldü. Programda duvarlar yakındır ve değeri büyütür. Çevre payı bu yüzden
+  kanatsız sahnelerde kendiliğinden 2'dir: laminer kürede Re 1e5'te 0,62-0,68 okunur (pay 1 iken 0,73), hazır silindirde 1,07-1,14
+  (pay 1 iken 1,48). Hücre sayısı ve hız aynı kalır, boya düşen hücre azalır (kürede 65 yerine 37). Türbülanslı seçenekte kürenin arkasındaki iz dar ve sakindir.
 
 Tabloyu kendin üretmek için: `cargo run --release -p k3d-sim --example validate` (tamamı birkaç dakika sürer).
 Tek bir örnek için sonuna adını ekle: `-- cylinder`, `-- wing32`, `-- sphere`.

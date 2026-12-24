@@ -20,6 +20,12 @@ pub struct CameraPath {
     playing: Option<Instant>,
 }
 
+impl CameraPath {
+    pub fn new(keys: Vec<CameraKey>) -> Self {
+        CameraPath { keys, playing: None }
+    }
+}
+
 /// Moves the camera while the path plays. Returns whether it does.
 pub fn follow_path(app: &mut Studio) -> bool {
     let Some(start) = app.camera_path.playing else { return false };
@@ -76,7 +82,7 @@ fn path(app: &mut Studio, ui: &mut Ui) {
     for (i, key) in p.keys.iter_mut().enumerate() {
         ui.push_id(i, |ui| {
             ui.horizontal(|ui| {
-                ui.add(DragValue::new(&mut key.t).range(0.0..=600.0).speed(0.05).fixed_decimals(1).suffix(" s"));
+                ui.add(DragValue::new(&mut key.t).range(0.0..=600.0).speed(0.05).fixed_decimals(1).suffix(" s").custom_parser(theme::parse_number));
                 if ui.button(l.t("Git", "Go")).clicked() {
                     show = Some(key.camera());
                 }

@@ -27,6 +27,9 @@ struct Colors {
     swirl: &'static [u32],
     /// Vorticity without a sign, from zero.
     amount: &'static [u32],
+    /// Skin friction: from the middle up along the wind, down where it runs against it. The
+    /// middle is grey and not dark, or a wing with a laminar layer would vanish.
+    friction: &'static [u32],
     /// Streamlines at wind speed, slower and faster. These and the next are linear light.
     stream: [[f32; 3]; 3],
     /// How much sooner than in the classic palette streamlines take on colour.
@@ -42,6 +45,7 @@ const CLASSIC: Colors = Colors {
     pressure: &[0x206cff, 0xeceef2, 0xff442a],
     swirl: &[0x3090ff, 0x0a0e18, 0xff6030],
     amount: &[0x0a0e18, 0xff6030],
+    friction: &[0x3090ff, 0x366aa8, 0x3c4552, 0xf0683a, 0xffd890],
     stream: [[0.62, 0.72, 0.84], [0.05, 0.22, 0.95], [1.0, 0.42, 0.08]],
     stream_gain: 1.0,
     tint: [[1.0, 0.181, 0.042], [0.048, 0.323, 1.0]],
@@ -53,6 +57,7 @@ const RED_BLUE: Colors = Colors {
     pressure: &[0x1230b4, 0x3f74f2, 0xf5f5f7, 0xf2533f, 0xa00812],
     swirl: &[0x3a6cff, 0x0a0e18, 0xff3524],
     amount: &[0x0a0e18, 0xff3524],
+    friction: &[0x3a6cff, 0x3b58a8, 0x3c4552, 0xe84434, 0xffc0a8],
     stream: [[0.66, 0.68, 0.74], [0.03, 0.10, 0.95], [1.0, 0.05, 0.03]],
     stream_gain: 2.0,
     tint: [[1.0, 0.035, 0.025], [0.03, 0.12, 1.0]],
@@ -68,6 +73,7 @@ const UNIFORM: Colors = Colors {
     pressure: BLUE_ORANGE,
     swirl: &[0x5c9ee8, 0x0a0e18, 0xd08833],
     amount: VIRIDIS,
+    friction: &[0x5c9ee8, 0x4c729d, 0x3c4552, 0xb8803a, 0xf8d890],
     stream: [[0.70, 0.74, 0.80], [0.03, 0.20, 0.80], [0.95, 0.36, 0.02]],
     stream_gain: 1.4,
     tint: [[0.95, 0.30, 0.015], [0.025, 0.24, 0.90]],
@@ -76,7 +82,7 @@ const UNIFORM: Colors = Colors {
 
 /// Points of a ramp in the shaders.
 const POINTS: usize = 9;
-const RAMPS: usize = 4;
+const RAMPS: usize = 5;
 /// `ramps` and `tints` of the shader globals.
 pub(crate) type Uniforms = [Vec4; POINTS * RAMPS + 7];
 
@@ -100,7 +106,7 @@ impl Palette {
 
     pub(crate) fn uniforms(self) -> Uniforms {
         let c = self.colors();
-        let ramps = [c.speed, c.pressure, c.swirl, c.amount].into_iter().flat_map(|ramp| {
+        let ramps = [c.speed, c.pressure, c.swirl, c.amount, c.friction].into_iter().flat_map(|ramp| {
             (0..POINTS).map(|i| along(ramp, i as f32 / (POINTS - 1) as f32).map(|v| v / 255.0))
         });
         let mut all = ramps.chain(c.stream).chain(c.tint).chain(c.mist);
@@ -122,6 +128,12 @@ pub fn field_color(palette: Palette, f: Field, v: f32, vorticity_range: f32) -> 
         Field::StreamVorticity | Field::SpanVorticity => along(c.swirl, v / range * 0.5 + 0.5),
     };
     rgb.map(|c| c.round() as u8)
+}
+
+/// Colour of a friction coefficient, below zero where it points against the wind, on a scale that
+/// ends at `end`. What the bodies show with `BodyColor::Friction`.
+pub fn friction_color(palette: Palette, cf: f32, end: f32) -> [u8; 3] {
+    along(palette.colors().friction, cf / end.max(1e-9) * 0.5 + 0.5).map(|c| c.round() as u8)
 }
 
 /// Value range shown by `field_color`.
@@ -193,6 +205,25 @@ mod tests {
                         assert!((shown[c] - f32::from(legend[c])).abs() < 0.51, "{palette:?} {f:?} {t}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn friction_rises_from_grey_and_turns_blue_against_the_wind() {
+        for palette in Palette::ALL {
+            let at = |v: f32| oklab(friction_color(palette, v, 0.01));
+            let u = palette.uniforms();
+            for i in 0..=8 {
+                let shown = u[4 * POINTS + i] * 255.0;
+                let legend = friction_color(palette, (i as f32 / 4.0 - 1.0) * 0.01, 0.01);
+                assert!((0..3).all(|c| (shown[c] - f32::from(legend[c])).abs() < 0.51), "{palette:?} {i}");
+            }
+            let light: Vec<f32> = (0..=8).map(|i| at(i as f32 * 0.00125)[0]).collect();
+            println!("{palette:?} {light:.2?}");
+            assert!(light.windows(2).all(|w| w[1] > w[0] + 0.03), "{palette:?} {light:?}");
+            for i in 1..=8 {
+                assert!(at(i as f32 * -0.00125)[2] < -0.02 && at(i as f32 * 0.00125)[2] > 0.0, "{palette:?} {i}");
             }
         }
     }

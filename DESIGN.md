@@ -158,6 +158,16 @@ D3Q19 on the GPU, all WGSL (generate the per-direction code from Rust so it is u
   [part][z cell] bins (force, moment about a reference point, reversed-flow count, wet count) plus a
   NaN/clamp counter. Read back asynchronously through a small ring of staging buffers; the UI thread
   never blocks. A NaN resets the flow by itself and is reported.
+* **Skin friction** (`friction.wgsl`, `SimParams::friction` and `shear`): after the last substep one pass evaluates in every wall cell the
+  shear that the wall law or the laminar layer assumes there. It only reads the flow (a test compares the states bit for bit). Area of the
+  wall in a cell: sum of 6 w c over the links that end in the body, times the normal. `friction` adds the force up (`PartLoad::friction`);
+  `shear` also keeps tau_w / q as a running mean (1.5 reference lengths of wind, a quarter of its age in a young flow, 0.2 while a body moves) with a weight, 8 bytes per cell.
+  The weight fades out for cells that nearly touch the wall or end the band, or the steps of the grid show as rings. Behind a laminar
+  separation the turbulent law stands in. Never take friction from `force - pressure`: on thin noses that is mostly numerical viscosity.
+* **Drag the second way**, `pressure + friction`, was compared with the momentum exchange and not adopted (expected | exchange | second):
+  wing AR 6 without induced drag, 24 / 32 / 44 cells .013-.019 | .043 .038 .035 | .018 .015 .022, but -.045 to +.065 at single angles;
+  sphere Re 100 1.09 | 1.13 | 1.06; Re 300 .66 | .67-.69 | .61-.64; laminar Re 1e5 .47 | .46 .50 | .26 .34; turbulent Re 1e6 .15 |
+  .10 .08 | -.02 -.02; cube 1.05 | .90 | .84; cylinder 1.34 | 1.37 | 1.31. Better for the mean of wings, worse for every blunt body at high Re.
 * **Outputs** (written only in the last substep): `macro_tex` rgba16float (nx, ny, nz):
   xyz = u/U, w = Cp = (rho-1)/3 / (0.5 U^2), zero velocity inside solids; `derived_tex` rgba16float:
   xyz = vorticity * ref_len / U, w = Q-criterion * (ref_len/U)^2, zeroed within ~1 cell of walls.
@@ -238,6 +248,10 @@ colours of streamlines and of the two senses of rotation). The shaders get the c
 `common.wgsl`), legends and overlays through `field_color(palette, ..)`; a test compares both. `ViewSettings::palette` is one
 choice for all models. Zero of a signed value is always the middle of its ramp. `Classic` follows the 2D original: speed 051040-1070c0-20c0a0-d0e030-ff3020 over 0..2U (Cp:
 blue 206cff - white eceef2 - red ff442a over +-1.5; vorticity: blue 3090ff - near black - orange ff6030).
+Skin friction: `Fields::shear` holds the wall shear of the solver, `shear_at` in `common.wgsl` its mean around a surface point, leaving out the
+cells of the other side of thin bodies. `BodyColor::Friction` paints it on a ramp of its own (`friction_color`): up from grey along the wind,
+blue against it; the scale ends at `friction_range(re)`. `Body::friction_lines` draws `oil.wgsl`: 5000 short lines from the ports of the dye,
+traced along the shear and held on the wall. The dye shows where the air above the wall goes, the lines only what the wall feels.
 The dye layer releases passive grains just off the part meshes and carries them with the real velocity field (`dye.wgsl`);
 nothing is added to the flow for display. Vortex surfaces are cubic B-spline smoothed Q at two levels.
 The default is `VortexMode::Smoke`: a passive density on the solver grid (`cloud.wgsl`, MacCormack with a limiter), fed in the wall layer,
@@ -259,6 +273,11 @@ flow step per frame and piped to ffmpeg. The camera panel writes such a plan and
 Frame cost target: < 5 ms at 1600x900 on the RTX 4080 with everything on except fog.
 A `shots` example runs solver + renderer headlessly and writes PNGs; it is how the look is checked.
 
+* `Scene::pivot()`: quarter point of the main wing's mean chord, else the middle of the bounds; with a single spinning body or
+  propeller that point is moved onto its axis, because blades make the bounds lopsided and thrust would show up as Cm.
+* `Scene::bounds()` for placing objects: quick, imported meshes count with their own box.
+* `profile::to_dat` writes a section in Selig order; `parse_dat` gives the very same points back. `profile::naca_problem` says why a code is refused.
+
 ## k3d-aero
 
 Classical aerodynamics on the CPU, independent of the flow simulation. Written from published theory only: XFOIL and
@@ -276,11 +295,17 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   report cannot leave the wing; totals and balance points are hidden until the report fits the scene. Panels are matched by
   `Lattice::rows` and `strip_edges`. Colours: Cp above minus Cp below on the scale of the pressure legend, doubled as needed.
   Span lift and induced drag use the circulation of a strip, not its `cl`: the outermost strip also holds the pull on the tip edge.
+* Skin friction on the wing (`Lattice::friction`, `Settings::friction`): `analysis.rs` solves the sections of up to nine strips per half at their
+  own Re and lift with `foil::at_cl` and interpolates between them; `overlay.rs` lays the result over both sides with the transition line.
+* The bar under the coefficients (`measure.rs`, `drag_shares`) divides the drag that stands large above it: friction, form and induced drag for
+  the fast analysis; friction by the wall law and all the rest for the simulation.
 * Signs: positive `beta` in the scene is nose toward +z, in `Flight` wind from +z; `analysis.rs` turns it round and moves the
   main wing to z = 0, where the lattice mirrors.
 * `app/readout.rs` decides where the large CD and L/D of the measurement panel come from: the fast analysis for a scene of
   wings only, at rest, symmetric, away from the ground, not stalled and with a current report; the simulation otherwise. The last report is held for
   2.5 s while a new one is made, and the analysis comes back after 0.4 s of being usable, so the source does not flicker.
+  Trim beyond the first stall gives a reason (`TrimProblem`), no numbers. Up to four reports are kept for comparison (`Analysis::keep`);
+  they are pale lines on the wing page and extra rows with a `curve` column in the wing polar CSV.
   CL, Cm, the plots and the CSV files of the measurement panel are always those of the simulation, and say so.
 * `app/export.rs` writes the tables (CSV, and the polar text of XFOIL and XFLR5, which some readers take apart by line and column).
 * `app/reshape.rs` changes a whole section (flap, thickness, camber, trailing edge, blend) from the outline it had when the
@@ -299,7 +324,26 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   polar, CL-CD, spanwise load against the ellipse, force history. View controls grouped by layer.
 * Bottom: timeline (scrub, keys, drag keys, copy/paste pose, loop length, play), and the section editor
   as a mode: pen, drag nodes and handles, insert/delete, auto-smooth, cut into two parts, NACA/.dat/SVG load.
-* Undo/redo by scene snapshots. File: new, open, save, save as, import model, export CSV, screenshot.
+* Undo/redo by snapshots of scene and `Setup`. File: new, open, save, save as, import model, export CSV, screenshot.
+* `app/setup.rs`: `Setup` holds what belongs to a scene besides its objects (alpha, beta, tunnel Re, inlet speed, turbulence, margin,
+  clearance, real chord and speed, Ncrit, trip, mass, CG, camera path). The controls change engine and analysis directly;
+  `Studio::note_setup` compares once per frame and records a step of undo, one per drag or typed number. A sweep borrows the angle, UDP and
+  the demo are adopted without a step. In the file they are extra fields behind those of `Scene` (`Extras`: setup, camera, page of the
+  analysis window). `version` stays 1: 0.1 skips the fields, and a file without them opens as before.
+* Two Reynolds numbers, one rule: everything of the simulation is at `Engine::effective_re()` (the one asked for, or the highest that the
+  grid resolves), everything of the fast analysis at `analysis::Settings::re()` = real speed * mean chord / 1.5e-5 m2/s. Nothing is
+  calculated back from the other. The default real aircraft (0.15 m, 10 m/s) has the Re at which the tunnel starts.
+* `app/metrics.rs`, steadiness: after the time that a change needs, the newest 6 passages (at first half of the time since the change) are
+  split into halves. A change of CL or CD from half to half beyond the limits, and beyond what chance does in a swaying flow, keeps the
+  verdict open; then the scatter decides between `Steady` and `Fluctuating`. After a verdict only a new change opens it again. The limits
+  were set on recorded loads (`tests/data/flow`: wing at 6, 16 and 40 degrees, after a sweep, sphere, car; made by `record_histories`).
+  In a sweep the average over whole periods of the wander decides, as before. `FlowState` has hysteresis (0.28/0.20 and 0.08/0.05).
+* Below 32 cells per chord (24 along other bodies) the simulated CD and L/D are not shown.
+* `Tunnel::margin` is None until the user chooses: 1 with a wing, 2 without.
+* `app/import.rs`: files are read on a thread of their own, vertices for the picture are made by the builder's worker. A model replaces an
+  untouched preset, else it lands beside the others; a `.dat` for the selected wing becomes its section.
+* Numbers on screen follow the language (`Lang::digits`, `Lang::percent`, `theme::digits`; fields through egui's number formatter): decimal
+  comma and %12 in Turkish, point and 12% in English. Fields accept both. Files always get a point.
 * Flow: Re (log slider), inlet speed, quality (cell budget 1/3/6/12 M), margin, ground, symmetry auto/off,
   steps per frame auto (targets 60 fps from the measured GPU time) or fixed. Space pause, N step, . reset.
 * Geometry is rebuilt on a worker thread, newest request wins; the UI never stalls.

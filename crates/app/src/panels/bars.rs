@@ -90,7 +90,7 @@ fn file_menu(app: &mut Studio, ui: &mut Ui) {
         app.replace_scene(Replace::Preset("wing".into()));
     }
     if entry(ui, true, l.t("Aç veya içe aktar…", "Open or import…"), "Ctrl+O") {
-        app.open_dialog();
+        app.open_dialog(crate::import::How::Open);
     }
     if entry(ui, true, l.t("Kaydet", "Save"), "Ctrl+S") {
         app.save(false);
@@ -171,11 +171,11 @@ pub fn status(app: &mut Studio, ui: &mut Ui) {
         if let Some(sim) = &app.engine.sim {
             let million = sim.domain().cells() as f32 / 1e6;
             let cells = l.t("M hücre", "M cells");
-            let per_chord = l.t("hücre/veter", "cells/chord");
-            ui.small(format!("{million:.1} {cells} · {:.0} {per_chord}", app.engine.cells_per_chord()));
+            let per_chord = app.engine.cells_name(l);
+            ui.small(l.digits(format!("{million:.1} {cells} · {:.0} {per_chord}", app.engine.cells_per_chord())));
             ui.separator();
         }
-        ui.small(format!("Re {}", grouped(app.engine.effective_re())));
+        ui.small(format!("{} {}", l.t("Tünel Re", "Tunnel Re"), grouped(app.engine.effective_re())));
         ui.separator();
         let text = l.t("Sonuçlar nitel, doğrulanmış CFD değildir", "Results are qualitative, not validated CFD");
         ui.label(RichText::new(text).size(12.0).color(theme::MUTED));

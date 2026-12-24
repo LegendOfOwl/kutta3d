@@ -74,6 +74,37 @@ impl Profile {
     }
 }
 
+/// What is wrong with a NACA code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NacaProblem {
+    /// Not four or five digits.
+    Digits,
+    /// Per cent of the chord; 1 to 60 can be drawn.
+    Thickness(u32),
+    /// Camber, but the place of its maximum is 0.
+    CamberPlace,
+    /// The second and third digit of a five-digit code name no known mean line.
+    MeanLine,
+}
+
+/// None for a code that `naca` draws.
+pub fn naca_problem(code: &str) -> Option<NacaProblem> {
+    let code = code.trim();
+    let digits = code.chars().filter(char::is_ascii_digit).count();
+    if digits != code.chars().count() || !(4..=5).contains(&digits) {
+        return Some(NacaProblem::Digits);
+    }
+    if naca(code, 8).is_some() {
+        return None;
+    }
+    let thickness = code[digits - 2..].parse().unwrap_or(0);
+    Some(match digits {
+        _ if !(1..=60).contains(&thickness) => NacaProblem::Thickness(thickness),
+        4 => NacaProblem::CamberPlace,
+        _ => NacaProblem::MeanLine,
+    })
+}
+
 /// Outline of a NACA 4- or 5-digit section with `n` panels per side, or None if
 /// the code is not a valid one.
 pub fn naca(code: &str, n: usize) -> Option<Vec<Vec2>> {
@@ -422,6 +453,19 @@ pub fn cut(nodes: &[Node], a: usize, b: usize) -> Option<(Vec<Node>, Vec<Node>)>
     Some((first, second))
 }
 
+/// The outline in the order of Selig: a line with the name, then from the trailing edge over the
+/// upper side to the nose and back below. `parse_dat` gives the very same points back.
+pub fn to_dat(profile: &Profile, name: &str) -> String {
+    let name = name.lines().next().unwrap_or("").trim();
+    // A name of two numbers would be read as the first point.
+    let numbers = name.split_whitespace().all(|w| w.parse::<f32>().is_ok());
+    let mut out = if numbers { format!("Section {name}").trim().to_string() } else { name.to_string() };
+    for p in open_path(profile) {
+        out += &format!("\n{:>12} {:>12}", p.x, p.y);
+    }
+    out + "\n"
+}
+
 /// Parse a Selig or Lednicer `.dat` airfoil file.
 pub fn parse_dat(src: &str) -> Option<Vec<Vec2>> {
     let mut blocks: Vec<Vec<Vec2>> = vec![vec![]];
@@ -588,6 +632,46 @@ mod tests {
         let sum = area(&flatten(&a)) + area(&flatten(&b));
         assert!((sum - area(&flatten(&nodes))).abs() < 1e-5);
         assert!(cut(&nodes, 3, 4).is_none());
+    }
+
+    #[test]
+    fn dat_round_trip() {
+        let blunt = vec![Node::corner(1.0, 0.01), Node::corner(0.4, 0.08), Node::corner(0.0, 0.0), Node::corner(0.5, -0.03), Node::corner(1.0, -0.01)];
+        let smooth = Profile::Custom(Profile::Naca("4412".into()).nodes());
+        for profile in [Profile::default(), Profile::Naca("23012".into()), Profile::Custom(blunt), smooth] {
+            let text = to_dat(&profile, "NACA 2412");
+            assert!(text.starts_with("NACA 2412\n") && text.is_ascii());
+            let points = parse_dat(&text).unwrap();
+            let mut path = open_path(&profile);
+            if path[0] == path[path.len() - 1] {
+                path.pop();
+            }
+            assert_eq!(points, path);
+            // And as a section of the scene: the same outline, saved the same way again.
+            let back = Profile::Custom(points.iter().map(|p| Node::corner(p.x, p.y)).collect());
+            assert_eq!(to_dat(&back, "NACA 2412"), text);
+        }
+        assert_eq!(parse_dat(&to_dat(&Profile::default(), "0.5 12")).unwrap(), parse_dat(&to_dat(&Profile::default(), "x")).unwrap());
+    }
+
+    #[test]
+    fn problems_of_naca_codes() {
+        for good in ["2412", "0012", "23012", " 4412 "] {
+            assert_eq!(naca_problem(good), None, "{good}");
+        }
+        for (code, problem) in [
+            ("9999", NacaProblem::Thickness(99)),
+            ("2400", NacaProblem::Thickness(0)),
+            ("0000", NacaProblem::Thickness(0)),
+            ("2012", NacaProblem::CamberPlace),
+            ("29912", NacaProblem::MeanLine),
+            ("", NacaProblem::Digits),
+            ("241", NacaProblem::Digits),
+            ("abcd", NacaProblem::Digits),
+            ("٢٤١٢", NacaProblem::Digits),
+        ] {
+            assert_eq!(naca_problem(code), Some(problem), "{code}");
+        }
     }
 
     #[test]

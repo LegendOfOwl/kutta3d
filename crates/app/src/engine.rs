@@ -3,16 +3,17 @@
 
 use crate::{
     builder::{self, Builder, Built, Change, Failed, Request, Tunnel},
-    i18n::Message,
+    i18n::{Lang, Message},
     metrics::{Metrics, StepController},
     overlay::{LatticeView, Seen},
+    setup::Setup,
 };
 use glam::{Mat4, Vec3, Vec4};
 use k3d_geom::{
     scene::{RefValues, Scene},
     types::{Domain, Part},
 };
-use k3d_render::{Arrow, BodyColor, Camera, Field, Fields, Frame, Renderer, SmokeTint, ViewSettings};
+use k3d_render::{Arrow, BodyColor, Camera, Field, Fields, Frame, Prepared, Renderer, SmokeTint, ViewSettings, friction_range};
 use k3d_sim::{Loads, SimParams, Solver};
 use std::{
     collections::VecDeque,
@@ -29,7 +30,9 @@ const DEFAULT_ANIM_RATE: f32 = 1.5;
 /// Reference lengths of wind in which the bodies wander to and fro during a sweep.
 pub const SWEEP_WANDER: f32 = 8.0;
 /// Below this many cells per chord even lift is only indicative (from the solver's validation).
-pub const RELIABLE_CELLS_PER_CHORD: f32 = 32.0;
+const RELIABLE_CELLS_PER_CHORD: f32 = 32.0;
+/// The same along other bodies: the sphere was checked with 24 and 32.
+const RELIABLE_CELLS_PER_LENGTH: f32 = 24.0;
 /// Beyond this angle a wing nears stall, which the solver shows only as a rough picture.
 const ATTACHED_ALPHA: f32 = 10.0;
 /// Wait after the last edit before choosing a new box, because that restarts the flow.
@@ -111,6 +114,11 @@ pub struct Engine {
     /// over whole periods. Only for a polar sweep: the cells that the walls uncover on their way
     /// make the pressure on the surface blotchy.
     pub wander: f32,
+    /// Work out what part of the drag is friction.
+    pub split_drag: bool,
+    /// Drag coefficients of the pressure on the walls and of the friction by the wall law,
+    /// averaged like the forces.
+    pub drag_parts: Option<[f32; 2]>,
     pub playhead: f32,
     pub playing: bool,
     /// Chord passages per second of animation.
@@ -178,12 +186,14 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// `million_cells` replaces the automatic resolution if the card can hold it.
+    /// `setup` comes from the file of the scene. `million_cells` replaces the automatic resolution
+    /// if the card can hold it.
     pub fn new(
         dev: &wgpu::Device,
         queue: &wgpu::Queue,
         adapter: &wgpu::Adapter,
         scene: Arc<Scene>,
+        setup: Option<&Setup>,
         million_cells: Option<u32>,
     ) -> Self {
         let mut tunnel = Tunnel::for_card(adapter, dev);
@@ -225,6 +235,8 @@ impl Engine {
             re: 1.0e5,
             laminar: false,
             wander: 0.0,
+            split_drag: true,
+            drag_parts: None,
             playhead: 0.0,
             playing: true,
             anim_rate: DEFAULT_ANIM_RATE,
@@ -265,6 +277,9 @@ impl Engine {
             flowed_at: None,
             gpu_events,
         };
+        if let Some(setup) = setup {
+            setup.put_into(&mut engine);
+        }
         engine.request(scene, Change::Scene);
         engine
     }
@@ -413,12 +428,7 @@ impl Engine {
     fn install(&mut self, b: Built) {
         let new_solver = b.solver.is_some();
         if let Some(sim) = b.solver {
-            self.render.bind_fields(&Fields {
-                domain: b.domain,
-                macro_view: sim.macro_view(),
-                derived_view: sim.derived_view(),
-                geo: sim.geo_buffer(),
-            });
+            self.render.bind_fields(&fields(&sim));
             self.sim = Some(sim);
         }
         if new_solver || b.change == Change::Scene {
@@ -438,7 +448,7 @@ impl Engine {
             self.shown = b.generation;
         }
         self.parts = b.parts;
-        self.color_parts();
+        self.color_parts(b.vertices);
         self.outermost = b.outermost;
         self.reference = Some(b.reference);
         self.pivot = b.pivot;
@@ -461,16 +471,16 @@ impl Engine {
             *waiting = scene.clone();
         }
         self.scene = scene;
-        self.color_parts();
+        self.color_parts(vec![]);
     }
 
-    fn color_parts(&mut self) {
+    fn color_parts(&mut self, vertices: Prepared) {
         for part in &mut self.parts {
             if let Some(object) = self.scene.objects.get(part.object) {
                 (part.color, part.own_colors) = (object.color, object.own_colors);
             }
         }
-        self.render.set_parts(&self.parts);
+        self.render.set_prepared_parts(&self.parts, vertices);
         self.picture = None;
     }
 
@@ -597,10 +607,20 @@ impl Engine {
         self.sim.as_ref().map_or(0.0, |s| self.chord() / s.domain().dx)
     }
 
+    /// What `cells_per_chord` counts along.
+    pub fn cells_name(&self, l: Lang) -> &'static str {
+        if self.reference.is_some_and(|r| r.is_wing) { l.t("hücre/veter", "cells/chord") } else { l.t("hücre/boy", "cells/length") }
+    }
+
+    /// Cells per chord or length from which the numbers mean something.
+    pub fn cells_needed(&self) -> f32 {
+        if self.reference.is_some_and(|r| r.is_wing) { RELIABLE_CELLS_PER_CHORD } else { RELIABLE_CELLS_PER_LENGTH }
+    }
+
     /// How far the lift readout can be trusted, from the cases the solver was checked with:
     /// attached wings with enough cells per chord.
     pub fn lift_trust(&self) -> LiftTrust {
-        if self.cells_per_chord() < RELIABLE_CELLS_PER_CHORD {
+        if self.cells_per_chord() < self.cells_needed() {
             return LiftTrust::Coarse;
         }
         let is_wing = self.reference.is_some_and(|r| r.is_wing);
@@ -611,9 +631,16 @@ impl Engine {
         }
     }
 
-    /// Reynolds number after the solver's viscosity limit.
+    /// Reynolds number of the flow in the tunnel, after the solver's viscosity limit: the one
+    /// asked for, or the highest that the grid resolves.
     pub fn effective_re(&self) -> f32 {
-        self.sim.as_ref().map_or(self.re, |s| s.effective_re() * self.chord() / s.domain().ref_len)
+        let solved = self.sim.as_ref().map_or(self.re, |s| s.effective_re() * self.chord() / s.domain().ref_len);
+        if solved < self.re * 0.98 { solved } else { self.re }
+    }
+
+    /// The grid cannot resolve the Reynolds number asked for.
+    pub fn re_limited(&self) -> bool {
+        self.effective_re() < self.re
     }
 
     // ---- one frame ----
@@ -653,7 +680,6 @@ impl Engine {
             palette: self.view.palette,
             alpha: self.alpha,
             beta: self.beta,
-            re: self.re,
             playhead: self.playhead,
             pivot: self.pivot,
             chord,
@@ -695,14 +721,19 @@ impl Engine {
         let ref_len = sim.domain().ref_len;
         let re = self.re * ref_len / chord;
         let mut params =
-            SimParams { u: self.speed, re, turbulence: 0.01 * self.turbulence, wander: self.wander, ..sim.params() };
+            SimParams { u: self.speed, re, turbulence: 0.01 * self.turbulence, wander: self.wander, friction: self.split_drag, ..sim.params() };
         if sim.params() != params {
             sim.set_params(params);
         }
         // The grid may not reach the Reynolds number asked for; what counts is the one it has.
         params.laminar = self.scene.is_laminar(sim.effective_re() * chord / ref_len) && laminar_fits(sim, &self.tunnel);
+        params.shear = self.view.body.needs_shear() && shear_fits(sim, &self.tunnel, params.laminar);
+        let rebind = sim.params().shear != params.shear;
         if sim.params() != params {
             sim.set_params(params);
+        }
+        if rebind {
+            self.render.bind_fields(&fields(sim));
         }
         let period = f64::from(self.wander * ref_len / chord);
         if self.metrics.period() != period {
@@ -719,6 +750,11 @@ impl Engine {
     /// The scene asks for a laminar layer, but the graphics memory set aside does not hold it.
     pub fn laminar_too_large(&self) -> bool {
         self.sim.as_ref().is_some_and(|s| self.scene.is_laminar(self.effective_re()) && !laminar_fits(s, &self.tunnel))
+    }
+
+    /// The same for the friction on the surface.
+    pub fn shear_too_large(&self) -> bool {
+        self.view.body.needs_shear() && self.sim.as_ref().is_some_and(|s| !shear_fits(s, &self.tunnel, self.laminar))
     }
 
     fn read_loads(&mut self, frame_ms: f32) {
@@ -744,6 +780,7 @@ impl Engine {
             self.last_sample_time = batch.time;
             let weight = self.metrics.sample(self.coefficients(&loads), dt, self.alpha);
             self.average_span_load(&loads, weight);
+            self.average_drag_parts(&loads, weight);
         }
     }
 
@@ -755,6 +792,17 @@ impl Engine {
         let reversed: f32 = loads.parts.iter().map(|p| p.reversed).sum();
         // Moments about +z are nose down.
         Vec4::new(force.y / r.area, force.x / r.area, -moment_z / (r.area * r.chord), reversed / wet.max(1.0))
+    }
+
+    fn average_drag_parts(&mut self, loads: &Loads, weight: f32) {
+        let friction: f32 = loads.parts.iter().map(|p| p.friction.x).sum();
+        let Some(r) = self.reference.filter(|_| self.split_drag && friction != 0.0) else {
+            self.drag_parts = None;
+            return;
+        };
+        let new = [loads.parts.iter().map(|p| p.pressure.x).sum::<f32>() / r.area, friction / r.area];
+        let old = self.drag_parts.unwrap_or(new);
+        self.drag_parts = Some([0, 1].map(|i| old[i] + weight * (new[i] - old[i])));
     }
 
     fn average_span_load(&mut self, loads: &Loads, weight: f32) {
@@ -834,6 +882,7 @@ impl Engine {
                 flow_cells: moved * self.speed,
                 time: self.playhead,
                 arrows: &arrows,
+                friction_range: friction_range(sim.effective_re()),
             },
         );
         self.queue.submit([encoder.finish()]);
@@ -860,14 +909,32 @@ impl Engine {
     }
 }
 
+fn fields(sim: &Solver) -> Fields<'_> {
+    Fields {
+        domain: *sim.domain(),
+        macro_view: sim.macro_view(),
+        derived_view: sim.derived_view(),
+        geo: sim.geo_buffer(),
+        shear: Some(sim.shear_buffer()),
+    }
+}
+
 fn laminar_fits(sim: &Solver, tunnel: &Tunnel) -> bool {
+    fits(sim, tunnel, Solver::LAMINAR_BYTES)
+}
+
+/// What is painted comes after what the flow needs.
+fn shear_fits(sim: &Solver, tunnel: &Tunnel, laminar: bool) -> bool {
+    fits(sim, tunnel, Solver::SHEAR_BYTES + if laminar { Solver::LAMINAR_BYTES } else { 0 })
+}
+
+fn fits(sim: &Solver, tunnel: &Tunnel, extra_per_cell: u64) -> bool {
     let d = sim.domain();
-    Solver::memory_bytes(d, tunnel.compact) + d.cells() * Solver::LAMINAR_BYTES <= tunnel.memory_budget
+    Solver::memory_bytes(d, tunnel.compact) + d.cells() * extra_per_cell <= tunnel.memory_budget
 }
 
 pub fn default_alpha(scene: &Scene) -> f32 {
-    let has_wing = scene.objects.iter().any(|o| matches!(o.shape, k3d_geom::scene::Shape::Wing(_)));
-    if has_wing && !scene.ground { 6.0 } else { 0.0 }
+    if scene.has_wing() && !scene.ground { 6.0 } else { 0.0 }
 }
 
 /// Whether playing the animation moves anything. A loop with a single key is as good as at rest.

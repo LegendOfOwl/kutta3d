@@ -204,7 +204,7 @@ mod tests {
         let lift = |profile: Profile| {
             let mut scene = k3d_geom::presets::get("wing").unwrap();
             crate::section_editor::set_profile(&mut scene.objects[0].shape, crate::section_editor::Section::Root, profile);
-            let q = Request { scene: std::sync::Arc::new(scene), playhead: 0.0, alpha: 2.0, beta: 0.0, re: 1e6, settings: Settings::default() };
+            let q = Request { scene: std::sync::Arc::new(scene), playhead: 0.0, alpha: 2.0, beta: 0.0, settings: Settings::at_re(1e6) };
             report_for(q).unwrap().now.unwrap().coef
         };
         let b = base("2412");

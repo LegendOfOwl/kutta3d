@@ -17,13 +17,144 @@ use std::sync::Arc;
 fn engine(preset: &str, million_cells: u32) -> Engine {
     let setup = gpu::Cards::new(&k3d_sim::gpu::Wanted::from_env(), false).open().ok().unwrap();
     let scene = Arc::new(presets::get(preset).unwrap());
-    let mut engine = Engine::new(&setup.device, &setup.queue, &setup.adapter, scene.clone(), None);
+    let mut engine = Engine::new(&setup.device, &setup.queue, &setup.adapter, scene.clone(), None, None);
     engine.tunnel.million_cells = million_cells;
     engine.render.resize(300, 180);
     wait_for_build(&mut engine).unwrap();
     engine.request(scene, Change::Tunnel);
     wait_for_build(&mut engine).unwrap();
     engine
+}
+
+/// Writes the loads of real flows to the folder in `KUTTA3D_RECORD`, one line per 0.1 chord
+/// passages, for the tests of the steadiness in metrics.rs.
+#[test]
+#[ignore = "writes test data"]
+fn record_histories() {
+    let Ok(folder) = std::env::var("KUTTA3D_RECORD") else { return };
+    let run = |e: &mut Engine, passages: f32| {
+        for _ in 0..e.steps_for(passages) / 8 {
+            advance(e, 8).unwrap();
+        }
+    };
+    let write = |e: &mut Engine, name: &str| {
+        let mut text = String::new();
+        let (mut dt, mut sum) = (0.0, glam::Vec4::ZERO);
+        for (d, v) in e.metrics.recorded.drain(..) {
+            dt += d;
+            sum += v * d as f32;
+            if dt >= 0.1 {
+                let v = sum / dt as f32;
+                text += &format!("{dt:.4} {:.4} {:.4} {:.4} {:.4}\n", v.x, v.y, v.z, v.w);
+                (dt, sum) = (0.0, glam::Vec4::ZERO);
+            }
+        }
+        std::fs::write(format!("{folder}/{name}.txt"), text).unwrap();
+    };
+    let mut e = engine("wing", 8);
+    run(&mut e, 25.0);
+    write(&mut e, "wing_6");
+    e.alpha = 12.0;
+    e.wander = crate::engine::SWEEP_WANDER;
+    e.attitude_changed();
+    run(&mut e, 11.0);
+    e.metrics.recorded.clear();
+    e.alpha = 6.0;
+    e.wander = 0.0;
+    e.attitude_changed();
+    run(&mut e, 25.0);
+    write(&mut e, "after_sweep");
+    e.alpha = 40.0;
+    e.attitude_changed();
+    run(&mut e, 40.0);
+    write(&mut e, "wing_40");
+    e.alpha = 16.0;
+    e.attitude_changed();
+    run(&mut e, 30.0);
+    write(&mut e, "wing_16");
+    drop(e);
+    let mut e = engine("sphere", 8);
+    run(&mut e, 40.0);
+    write(&mut e, "sphere");
+    let mut e = engine("car", 8);
+    run(&mut e, 25.0);
+    write(&mut e, "car");
+}
+
+/// The two below take minutes and check nothing: they print what the README says. Set KUTTA3D_MEASURE.
+fn is_measuring() -> bool {
+    std::env::var_os("KUTTA3D_MEASURE").is_some()
+}
+
+/// Drag of blunt bodies, cells along them and the time of a step, over the free space.
+#[test]
+#[ignore = "measures"]
+fn free_space_of_blunt_bodies() {
+    if !is_measuring() {
+        return;
+    }
+    for name in ["sphere", "cylinder", "car", "propeller"] {
+        for margin in [1.0, 1.5, 2.0] {
+            let mut e = engine(name, 8);
+            e.tunnel.margin = Some(margin);
+            e.request(e.scene.clone(), Change::Tunnel);
+            wait_for_build(&mut e).unwrap();
+            let (mut sum, mut n) = (glam::Vec4::ZERO, 0.0);
+            for passages in 0..30 {
+                for _ in 0..e.steps_for(1.0) / 8 {
+                    advance(&mut e, 8).unwrap();
+                }
+                if passages >= 10 {
+                    (sum, n) = (sum + e.metrics.mean, n + 1.0);
+                }
+            }
+            println!("{name} margin {margin}: cells {:.0}, CL {:.3} CD {:.3} Cm {:.3}, Re {:.0}, step {:?} ms", e.cells_per_chord(), sum.x / n, sum.y / n, sum.z / n, e.effective_re(), e.controller.step_ms());
+        }
+    }
+}
+
+/// Thrust (below zero) of the propeller over its blade angle.
+#[test]
+#[ignore = "measures"]
+fn thrust_of_the_propeller() {
+    if !is_measuring() {
+        return;
+    }
+    for pitch in [22.0, 45.0, 50.0, 55.0, 60.0] {
+        for spin in [0.5, -0.5] {
+            let mut e = engine("propeller", 5);
+            let mut scene = (*e.scene).clone();
+            let Shape::Propeller { pitch_deg, .. } = &mut scene.objects[0].shape else { panic!() };
+            *pitch_deg = pitch;
+            scene.objects[0].spin = spin;
+            e.request(Arc::new(scene), Change::Scene);
+            wait_for_build(&mut e).unwrap();
+            for _ in 0..e.steps_for(30.0) / 8 {
+                advance(&mut e, 8).unwrap();
+            }
+            println!("pitch {pitch} spin {spin}: CD {:.3} Cm {:.3} rate {:.2} limited {} cells {:.0}", e.metrics.mean.y, e.metrics.mean.z, e.anim_rate, e.wall_limited, e.cells_per_chord());
+        }
+    }
+}
+
+/// Attitude, tunnel and free space of a scene file reach the first tunnel, and a blunt body gets
+/// more space than a wing unless somebody chose.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_setup_of_a_file_is_there_from_the_start() {
+    let mut wing = engine("wing", 1);
+    advance(&mut wing, 8).unwrap();
+    let sphere = engine("sphere", 1);
+    assert_eq!((wing.tunnel.margin_for(&wing.scene), sphere.tunnel.margin_for(&sphere.scene)), (1.0, 2.0));
+    let setup = crate::setup::Setup { alpha: 11.0, re: 2e6, margin: Some(1.7), turbulence: 0.0, ..Default::default() };
+    let gpu = gpu::Cards::new(&k3d_sim::gpu::Wanted::from_env(), false).open().ok().unwrap();
+    let mut e = Engine::new(&gpu.device, &gpu.queue, &gpu.adapter, wing.scene.clone(), Some(&setup), Some(1));
+    wait_for_build(&mut e).unwrap();
+    advance(&mut e, 8).unwrap();
+    assert_eq!((e.alpha, e.turbulence, e.tunnel.margin_for(&e.scene)), (11.0, 0.0, 1.7));
+    assert!(e.sim.as_ref().unwrap().domain().dx > 1.2 * wing.sim.as_ref().unwrap().domain().dx);
+    // The grid cannot follow: what is shown is the number that it resolves.
+    assert!(e.re_limited() && e.effective_re() < 5e5 && !wing.re_limited() && wing.effective_re() == 1e5);
 }
 
 fn wait_for_gpu(engine: &mut Engine) {
@@ -41,10 +172,10 @@ fn the_fast_analysis_on_the_wing_is_cheap() {
     e.render.resize(1600, 900);
     e.tick(8, 16.0, None);
     let request = analysis::Request {
-        scene: e.scene.clone(), playhead: 0.0, alpha: e.alpha, beta: e.beta, re: e.re, settings: Settings::default(),
+        scene: e.scene.clone(), playhead: 0.0, alpha: e.alpha, beta: e.beta, settings: Settings::default(),
     };
     e.lattice.report = Some(Arc::new(analysis::report_for(request).unwrap()));
-    let all = k3d_render::Lattice { loads: true, forces: true, span: true, downwash: true, transition: true, points: true };
+    let all = k3d_render::Lattice { loads: true, forces: true, span: true, downwash: true, transition: true, points: true, friction: false };
     for turning in [false, true] {
         let mut round = |on: bool| {
             e.view.lattice = if on { all } else { Default::default() };

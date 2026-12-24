@@ -19,6 +19,7 @@ mod gpu;
 mod headless;
 mod history;
 mod i18n;
+mod import;
 mod input;
 mod metrics;
 mod overlay;
@@ -30,6 +31,7 @@ mod reshape;
 mod script;
 mod section_editor;
 mod settings;
+mod setup;
 mod theme;
 mod timeline;
 mod tuning;
@@ -51,14 +53,15 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let loaded = match &options.scene {
-        Some(path) => files::load(path),
+        Some(path) => files::open(path),
         None => presets::get(&options.preset)
+            .map(|scene| (scene, Default::default()))
             .ok_or_else(|| i18n::Message::with_detail("Bilinmeyen hazır sahne", "unknown preset", &options.preset)),
     };
     // The window opens with the default wing and shows the error; a capture fails.
-    let (scene, error) = match loaded {
-        Ok(scene) => (scene, None),
-        Err(e) if options.shot.is_none() => (presets::get("wing").ok_or("default preset missing")?, Some(e)),
+    let ((scene, extras), error) = match loaded {
+        Ok(loaded) => (loaded, None),
+        Err(e) if options.shot.is_none() => ((presets::get("wing").ok_or("default preset missing")?, Default::default()), Some(e)),
         Err(e) => return Err(e.text(i18n::Lang::English).into()),
     };
     let scene = Arc::new(scene);
@@ -68,7 +71,7 @@ fn run() -> Result<(), String> {
         let setup = cards.open().map_err(|e| e.text(i18n::Lang::English).to_string())?;
         return match (&options.film, &options.out, &options.shot) {
             (Some(plan), Some(out), _) => film::run(&setup, &options, plan, out),
-            (_, _, Some(path)) => headless::shot(&setup, scene, &options, path),
+            (_, _, Some(path)) => headless::shot(&setup, scene, &extras, &options, path),
             _ => Ok(()),
         };
     }
@@ -103,11 +106,12 @@ fn run() -> Result<(), String> {
             ..Default::default()
         };
         native.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::Existing(setup);
-        let (options, settings, scene, error) = (options.clone(), settings.clone(), scene.clone(), error.clone());
+        let (options, settings, error) = (options.clone(), settings.clone(), error.clone());
+        let opened = app::Opened { scene: scene.clone(), extras: extras.clone(), error };
         let window = eframe::run_native(
             "Kutta 3D",
             native,
-            Box::new(move |cc| Ok(Box::new(app::Studio::new(cc, options, settings, scene, error, started)?))),
+            Box::new(move |cc| Ok(Box::new(app::Studio::new(cc, options, settings, opened, started)?))),
         );
         match window {
             // The card computes but cannot show anything on this screen; another one may.

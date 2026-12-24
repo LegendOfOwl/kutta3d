@@ -5,6 +5,7 @@ use crate::{
     engine::Engine,
     gpu,
     i18n::Lang,
+    setup::Extras,
 };
 use eframe::egui_wgpu::WgpuSetupExisting;
 use k3d_geom::scene::Scene;
@@ -17,11 +18,14 @@ use std::{
 const STEPS_PER_FRAME: u64 = 8;
 const PASSAGES_PER_SECOND: f32 = 1.5;
 
-pub fn shot(setup: &WgpuSetupExisting, scene: Arc<Scene>, options: &Options, path: &Path) -> Result<(), String> {
-    let mut engine = Engine::new(&setup.device, &setup.queue, &setup.adapter, scene, options.cells);
+pub fn shot(setup: &WgpuSetupExisting, scene: Arc<Scene>, extras: &Extras, options: &Options, path: &Path) -> Result<(), String> {
+    let mut engine = Engine::new(&setup.device, &setup.queue, &setup.adapter, scene, extras.setup.as_ref(), options.cells);
     let [width, height] = options.size.unwrap_or(DEFAULT_SIZE);
     engine.render.resize(width, height);
     wait_for_build(&mut engine)?;
+    if let Some(k) = &extras.camera {
+        engine.camera = k.camera();
+    }
     let mut remaining = engine.steps_for(options.seconds * PASSAGES_PER_SECOND);
     loop {
         let steps = remaining.min(STEPS_PER_FRAME);
@@ -33,8 +37,9 @@ pub fn shot(setup: &WgpuSetupExisting, scene: Arc<Scene>, options: &Options, pat
     }
     gpu::save(&engine, path)?;
     let m = engine.metrics.mean;
+    let [pressure, friction] = engine.drag_parts.unwrap_or_default();
     println!(
-        "{} | {:.1} M cells, {:.1} cells per chord | {} steps | CL {:.3} CD {:.3} | {}",
+        "{} | {:.1} M cells, {:.1} cells per chord | {} steps | CL {:.3} CD {:.3} (pressure {pressure:.4}, wall-law friction {friction:.4}) | {}",
         setup.adapter.get_info().name,
         engine.sim.as_ref().map_or(0.0, |s| s.domain().cells() as f32 / 1e6),
         engine.cells_per_chord(),

@@ -271,7 +271,7 @@ fn sphere(gpu: &Gpu, ground: bool) -> Flow {
 }
 
 fn still(camera: Camera, view: &ViewSettings) -> Frame<'_> {
-    Frame { camera, view, world: &[], visible: &[], selected: None, flow_cells: 1.2, time: 0.0, arrows: &[] }
+    Frame { camera, view, world: &[], visible: &[], selected: None, flow_cells: 1.2, time: 0.0, arrows: &[], friction_range: 0.015 }
 }
 
 fn main() {
@@ -294,7 +294,7 @@ fn main() {
 
     let f = wing(&gpu, 11.0);
     r.set_parts(&f.parts);
-    r.bind_fields(&Fields { domain: f.domain, macro_view: &f.macro_view, derived_view: &f.derived_view, geo: &f.geo });
+    r.bind_fields(&Fields { domain: f.domain, macro_view: &f.macro_view, derived_view: &f.derived_view, geo: &f.geo, shear: None });
     let (lo, hi) = r.bounds(&f.world, &[]).unwrap();
     let mut base = ViewSettings::default();
     base.fit(&f.domain, lo, hi);
@@ -418,7 +418,7 @@ fn main() {
         }
         let f = sphere(&gpu, ground);
         r.set_parts(&f.parts);
-        r.bind_fields(&Fields { domain: f.domain, macro_view: &f.macro_view, derived_view: &f.derived_view, geo: &f.geo });
+        r.bind_fields(&Fields { domain: f.domain, macro_view: &f.macro_view, derived_view: &f.derived_view, geo: &f.geo, shear: None });
         let (lo, hi) = r.bounds(&f.world, &[]).unwrap();
         let mut v = ViewSettings::default();
         v.fit(&f.domain, lo, hi);

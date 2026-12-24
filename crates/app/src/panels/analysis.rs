@@ -1,18 +1,22 @@
 //! The analysis window: sections, wing, span loads and stability, next to what the flow
 //! simulation measures.
 
+use super::{grouped, measure};
 use crate::{
-    analysis::{Report, SectionReport},
+    analysis::{MOST_KEPT, Problem, Report, SectionReport, TrimProblem, same_re},
     app::Studio,
     export::Table,
     i18n::Lang,
     plots::{self, Chart, Series},
-    theme::{self, LOG, PLAIN, SERIES, Unit},
+    theme::{self, LOG, PLAIN, SERIES},
 };
 use eframe::egui::*;
-use k3d_aero::{foil::Solution, wing::Kind};
+use k3d_aero::{
+    foil::Solution,
+    wing::{Kind, VlmResult},
+};
 
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Page {
     #[default]
     Wing,
@@ -21,7 +25,8 @@ pub enum Page {
     Stability,
 }
 
-const SIDE: f32 = 236.0;
+const SIDE: f32 = 250.0;
+const PLACE: Pos2 = pos2(300.0, 84.0);
 
 pub fn show(app: &mut Studio, ctx: &Context) {
     if !app.panels.analysis {
@@ -29,12 +34,15 @@ pub fn show(app: &mut Studio, ctx: &Context) {
     }
     let l = app.lang;
     let mut open = true;
+    // Inside the picture also in a small window; the title bar and the margins need the rest.
+    let room = ctx.content_rect().size() - PLACE.to_vec2() - vec2(44.0, 92.0);
     Window::new(l.t("Analiz", "Analysis"))
         .id(Id::unique("analysis"))
         .open(&mut open)
-        .default_pos([310.0, 100.0])
-        .default_size([980.0, 640.0])
+        .default_pos(PLACE)
+        .default_size(vec2(980.0, 640.0).min(room))
         .min_size([720.0, 420.0])
+        .max_size((ctx.content_rect().size() - vec2(44.0, 120.0)).max(vec2(720.0, 420.0)))
         .collapsible(true)
         .show(ctx, |ui| {
             Panel::left("analysis settings").exact_size(SIDE).resizable(false).show(ui, |ui| {
@@ -56,12 +64,15 @@ pub fn show(app: &mut Studio, ctx: &Context) {
                 });
                 ui.separator();
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    let Some(report) = &app.analysis.report else {
-                        theme::note(ui, waiting(app, l));
+                    let Some(report) = &app.analysis.report.clone() else {
+                        theme::note(ui, &waiting(app, l));
                         return;
                     };
                     match app.analysis_page {
-                        Page::Wing => wing(app, report, ui),
+                        Page::Wing => {
+                            keep_bar(app, ui);
+                            wing(app, report, ui)
+                        }
                         Page::Section => section(report, ui, l),
                         Page::Span => span(app, report, ui),
                         Page::Stability => stability(report, ui, l),
@@ -99,21 +110,68 @@ fn export_menu(app: &mut Studio, ui: &mut Ui) {
     theme::mark(ui, name, menu.response.rect);
 }
 
-fn waiting(app: &Studio, l: Lang) -> &'static str {
+/// Keep the present curves to compare the next ones with, and the key of those kept.
+fn keep_bar(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    ui.horizontal_wrapped(|ui| {
+        let help = l.t(
+            "Eğriler soluk çizgi olarak kalır; kanadı değiştirip karşılaştırın. En çok dört eğri, sonra en eskisi gider. CSV'ye de yazılır.",
+            "The curves stay as pale lines; change the wing and compare. Up to four, then the oldest goes. They are in the CSV as well.",
+        );
+        if theme::button(ui, l.t("Bu eğriyi sakla", "Keep this curve")).on_hover_text(help).clicked() {
+            app.analysis.keep();
+        }
+        if app.analysis.kept.is_empty() {
+            return;
+        }
+        if theme::button(ui, l.t("Saklananları sil", "Clear kept")).clicked() {
+            app.analysis.kept.clear();
+        }
+        for (name, color) in kept_names(app, l).iter().zip(theme::KEPT) {
+            ui.label(RichText::new(format!("• {name}")).size(12.0).color(color));
+        }
+    });
+}
+
+/// Section, span and Reynolds number of every kept curve; equal ones get a number.
+fn kept_names(app: &Studio, l: Lang) -> Vec<String> {
+    let mut names: Vec<String> = vec![];
+    for report in app.analysis.kept.iter().take(MOST_KEPT) {
+        let name = report.title(l);
+        let same = names.iter().filter(|n| n.starts_with(&name)).count();
+        names.push(if same > 0 { format!("{name} ({})", same + 1) } else { name });
+    }
+    names
+}
+
+fn waiting(app: &Studio, l: Lang) -> String {
     match &app.analysis.error {
-        Some(e) if e == "no wing" => l.t("Bu sahnede kanat yok; analiz yalnız kanatlar içindir.", "There is no wing in this scene; the analysis is for wings only."),
-        Some(_) => l.t("Bu kesit veya kanat için çözüm bulunamadı.", "No solution was found for this section or wing."),
-        None => l.t("Hesaplanıyor…", "Calculating…"),
+        Some(Problem::NoWing) => l.t("Bu sahnede kanat yok; analiz yalnız kanatlar içindir.", "There is no wing in this scene; the analysis is for wings only.").into(),
+        Some(Problem::Section(name, re)) => {
+            let [a, b] = re.map(|r| l.short_re(r as f32));
+            match l {
+                Lang::Turkish => format!("{name} kesiti için Re {a} ile {b} arasında çözüm bulunamadı. Kesiti ya da gerçek boyut ve hızı değiştirin."),
+                Lang::English => format!("No solution was found for the section {name} between Re {a} and {b}. Change the section, or the real size and speed."),
+            }
+        }
+        Some(Problem::Other(_)) => l.t("Bu kanat için çözüm bulunamadı. Biçimi olağandışı olabilir: açıklığı, sivrilmeyi ve ok açısını denetleyin.", "No solution was found for this wing. Its shape may be unusual: check span, taper and sweep.").into(),
+        None => l.t("Hesaplanıyor…", "Calculating…").into(),
     }
 }
 
 fn settings(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
-    ui.spacing_mut().item_spacing.y = 5.0;
-    theme::caption(ui, l.t("Koşullar", "Conditions"));
-    let unit = Unit { suffix: "", decimals: 0, logarithmic: true };
-    if theme::slider(ui, "Reynolds", &mut app.engine.re, 2.0e4..=1.0e7, unit) {
-        app.flow_conditions_changed();
+    ui.spacing_mut().item_spacing.y = 4.0;
+    theme::caption(ui, l.t("Gerçek boyut ve hız", "Real size and speed"));
+    measure::real_size(app, ui);
+    let (real, tunnel) = (app.analysis.settings.re(), app.engine.effective_re());
+    let help = l.t(
+        "Gerçek veter ve hızdan, deniz seviyesindeki havayla. Bu penceredeki her değer bu sayıdadır; yeşil simülasyon noktaları tünelin sayısındadır.",
+        "From the real chord and speed in air at sea level. Every value in this window is at this number; the green dots of the simulation are at that of the tunnel.",
+    );
+    theme::row(ui, "Re", grouped(real)).on_hover_text(help);
+    if !same_re(real, tunnel) {
+        theme::note(ui, &format!("{} {}.", l.t("Tünelin Re sayısı", "Re of the tunnel"), grouped(tunnel)));
     }
     let s = &mut app.analysis.settings;
     let help = l.t(
@@ -123,19 +181,23 @@ fn settings(app: &mut Studio, ui: &mut Ui) {
     ui.scope(|ui| theme::slider(ui, "Ncrit", &mut s.ncrit, 1.0..=14.0, PLAIN)).response.on_hover_text(help);
     let help = l.t("Bu noktada akış türbülansa zorlanır; 1 = serbest geçiş.", "The flow is tripped here; 1 = free transition.");
     ui.scope(|ui| theme::slider(ui, l.t("Geçiş, x/c", "Trip, x/c"), &mut s.trip, 0.02..=1.0, PLAIN)).response.on_hover_text(help);
-    theme::caption(ui, l.t("Gerçek uçak", "Real airplane"));
-    theme::slider(ui, l.t("Veter, m", "Chord, m"), &mut s.chord_m, 0.05..=10.0, LOG);
-    theme::slider(ui, l.t("Hız, m/s", "Speed, m/s"), &mut s.speed, 2.0..=150.0, LOG);
     theme::checkbox(ui, &mut s.stability, l.t("Denge ve stabilite", "Trim and stability"));
     if s.stability {
-        theme::slider(ui, l.t("Kütle, kg", "Mass, kg"), &mut s.mass, 0.05..=50000.0, LOG);
-        theme::slider(ui, l.t("Ağırlık m., %", "C. of g., %"), &mut s.cg, -20.0..=120.0, PLAIN);
+        theme::slider(ui, l.t("Kütle", "Mass"), &mut s.mass, 0.05..=50000.0, theme::Unit { suffix: " kg", ..LOG });
+        let help = l.t("Ortalama veterin hücum kenarından, veterin yüzdesi", "From the leading edge of the mean chord, per cent of it");
+        ui.scope(|ui| theme::slider(ui, l.t("Ağırlık merk.", "C. of gravity"), &mut s.cg, -20.0..=120.0, theme::PERCENT)).response.on_hover_text(help);
     }
     lattice_switches(&mut app.engine.view.lattice, ui, l);
     ui.separator();
+    results(app, ui);
+}
+
+fn results(app: &Studio, ui: &mut Ui) {
+    let l = app.lang;
     let Some(r) = &app.analysis.report else { return };
+    ui.spacing_mut().item_spacing.y = 1.0;
     if let Some(now) = &r.now {
-        theme::caption(ui, &format!("α = {:.1}°", r.request.alpha));
+        theme::caption(ui, &l.digits(format!("α = {:.1}°, Re {}", r.request.alpha, l.short_re(r.request.settings.re()))));
         let (c, d) = (now.coef, now.derived(&r.plane));
         let row = |ui: &mut Ui, name: &str, text: String| {
             theme::row(ui, name, text);
@@ -151,8 +213,9 @@ fn settings(app: &mut Studio, ui: &mut Ui) {
         row(ui, l.t("Kaldırma", "Lift"), format!("{:.1} N", 0.5 * now.flight.rho * now.flight.speed.powi(2) * r.plane.reference.area * c.cl));
     }
     if let Some((np, margin)) = r.neutral {
-        theme::row(ui, l.t("Nötr nokta", "Neutral point"), format!("{np:.0} %"));
-        theme::row(ui, l.t("Statik marj", "Static margin"), format!("{margin:+.0} %"));
+        theme::row(ui, l.t("Nötr nokta", "Neutral point"), l.percent(np, 0));
+        let sign = if margin >= 0.0 { "+" } else { "" };
+        theme::row(ui, l.t("Statik marj", "Static margin"), format!("{sign}{}", l.percent(margin, 0)));
     }
     if let Some(a) = r.first_stall {
         theme::row(ui, l.t("İlk kopma", "First stall"), format!("α ≈ {a:.0}°"));
@@ -165,12 +228,19 @@ fn settings(app: &mut Studio, ui: &mut Ui) {
         "Panel yöntemi, sınır tabaka ve girdap ağı. Tutunmuş akışta güvenilirdir; perdövites sonrası yaklaşıktır.",
         "Panel method, boundary layers and vortex lattice. Reliable in attached flow, approximate beyond stall.",
     ));
-    theme::note(ui, &format!("{:.0} ms{}", r.milliseconds, if app.analysis.is_busy() { " …" } else { "" }));
+    if app.analysis.is_busy() {
+        theme::note(ui, l.t("Yeniden hesaplanıyor…", "Calculating again…"));
+    }
 }
 
 /// What of the results is drawn on the wing itself. Also in the layers tab.
 pub fn lattice_switches(on: &mut k3d_render::Lattice, ui: &mut Ui, l: Lang) {
-    theme::caption(ui, l.t("Hızlı hesap, kanat üzerinde", "Fast analysis on the wing"));
+    let title = l.t("Kanat üzerinde göster", "Show on the wing");
+    theme::foldout(ui, title, |ui| switches(on, ui, l));
+}
+
+fn switches(on: &mut k3d_render::Lattice, ui: &mut Ui, l: Lang) {
+    let before = *on;
     for (on, name, help) in [
         (
             &mut on.loads,
@@ -178,6 +248,14 @@ pub fn lattice_switches(on: &mut k3d_render::Lattice, ui: &mut Ui, l: Lang) {
             l.t(
                 "Üst ve alt yüzey arasındaki basınç farkı, ortalama yüzeyde. Kanat saydamlaşır.",
                 "Pressure difference between upper and lower side, on the mean surface. The wing turns to glass.",
+            ),
+        ),
+        (
+            &mut on.friction,
+            l.t("Yüzey sürtünmesi", "Skin friction"),
+            l.t(
+                "Kesit hesabından, üst ve alt yüzeyde Cf ve türbülansa geçiş çizgisi. Kanatlarda simülasyonunkinden güvenilirdir.",
+                "Cf on both sides from the section solution, with the transition line. On wings more reliable than that of the simulation.",
             ),
         ),
         (
@@ -214,6 +292,12 @@ pub fn lattice_switches(on: &mut k3d_render::Lattice, ui: &mut Ui, l: Lang) {
     ] {
         theme::checkbox(ui, on, name).on_hover_text(help);
     }
+    // Both paint the wing.
+    if on.friction && !before.friction {
+        on.loads = false;
+    } else if on.loads && !before.loads {
+        on.friction = false;
+    }
 }
 
 fn chart(ui: &mut Ui, title: &str, x: (&str, &str), series: Vec<Series>, from_zero: bool) {
@@ -234,28 +318,38 @@ fn wing(app: &Studio, r: &Report, ui: &mut Ui) {
     let attached = || r.attached();
     let line = || r.line.iter().filter(|p| p.converged);
     let measured = &app.engine.metrics.polar;
+    let tunnel = app.engine.effective_re();
+    let dots = if same_re(tunnel, r.request.settings.re()) {
+        l.t("simülasyon", "simulation").to_string()
+    } else {
+        format!("{}, Re {}", l.t("simülasyon", "simulation"), l.short_re(tunnel))
+    };
+    // Below the new ones, without a name in the plot: that stands above.
+    let kept = |f: &dyn Fn(&VlmResult) -> (f64, f64)| -> Vec<Series> {
+        app.analysis.kept.iter().zip(theme::KEPT).map(|(k, color)| series("", color, k.attached().map(f))).collect()
+    };
     let simulated = |f: &dyn Fn(&crate::metrics::PolarPoint) -> f32| Series {
-        name: l.t("simülasyon", "simulation"),
+        name: &dots,
         points: measured.iter().map(|(a, p)| [*a as f32, f(p)]).collect(),
         dots: true,
         color: SERIES[2],
     };
     ui.columns(2, |c| {
-        let mut s = vec![series(all, SERIES[0], attached().map(|p| (p.flight.alpha, p.coef.cl)))];
+        let mut s = kept(&|p| (p.flight.alpha, p.coef.cl));
+        s.push(series(all, SERIES[0], attached().map(|p| (p.flight.alpha, p.coef.cl))));
         s.push(series(alone, SERIES[1], line().map(|p| (p.flight.alpha, p.cl))));
         s.push(simulated(&|p| p.cl));
         chart(&mut c[0], "CL – α", alpha, s, false);
-        let s = vec![
-            series(all, SERIES[0], attached().map(|p| (p.coef.cd, p.coef.cl))),
-            series(alone, SERIES[1], line().map(|p| (p.cd, p.cl))),
-        ];
+        let mut s = kept(&|p| (p.coef.cd, p.coef.cl));
+        s.push(series(all, SERIES[0], attached().map(|p| (p.coef.cd, p.coef.cl))));
+        s.push(series(alone, SERIES[1], line().map(|p| (p.cd, p.cl))));
         chart(&mut c[1], "CL – CD", ("CD", "CD"), s, false);
-        let s = vec![
-            series(all, SERIES[0], attached().map(|p| (p.flight.alpha, p.coef.cl / p.coef.cd))),
-            series(alone, SERIES[1], line().map(|p| (p.flight.alpha, p.cl / p.cd))),
-        ];
+        let mut s = kept(&|p| (p.flight.alpha, p.coef.cl / p.coef.cd));
+        s.push(series(all, SERIES[0], attached().map(|p| (p.flight.alpha, p.coef.cl / p.coef.cd))));
+        s.push(series(alone, SERIES[1], line().map(|p| (p.flight.alpha, p.cl / p.cd))));
         chart(&mut c[0], "L/D – α", alpha, s, false);
-        let mut s = vec![series(all, SERIES[0], attached().map(|p| (p.flight.alpha, p.coef.cm)))];
+        let mut s = kept(&|p| (p.flight.alpha, p.coef.cm));
+        s.push(series(all, SERIES[0], attached().map(|p| (p.flight.alpha, p.coef.cm))));
         s.push(simulated(&|p| p.cm));
         chart(&mut c[1], "Cm – α", alpha, s, false);
         let s = vec![
@@ -264,7 +358,9 @@ fn wing(app: &Studio, r: &Report, ui: &mut Ui) {
             series(l.t("profil", "profile"), SERIES[2], attached().map(|p| (p.coef.cl, p.coef.cdv))),
         ];
         chart(&mut c[0], l.t("Sürükleme dökümü", "Drag build-up"), ("CL", "CL"), s, true);
-        let s = vec![series(all, SERIES[0], attached().filter(|p| p.coef.cl > 0.0).map(|p| (p.flight.alpha, p.coef.cl.powf(1.5) / p.coef.cd)))];
+        let sink = |p: &VlmResult| (p.flight.alpha, p.coef.cl.max(0.0).powf(1.5) / p.coef.cd);
+        let mut s = kept(&sink);
+        s.push(series(all, SERIES[0], attached().filter(|p| p.coef.cl > 0.0).map(sink)));
         chart(&mut c[1], l.t("CL^1,5/CD (en az çökme)", "CL^1.5/CD (minimum sink)"), alpha, s, true);
     });
 }
@@ -289,13 +385,14 @@ fn section(r: &Report, ui: &mut Ui, l: Lang) {
     for s in &r.sections {
         let f = s.foil.facts();
         ui.separator();
+        let percent = |v: f64, decimals: usize| l.percent(v as f32 * 100.0, decimals);
         ui.label(RichText::new(format!(
-            "{}   {} {:.1} % @ {:.0} %   {} {:.1} % @ {:.0} %",
+            "{}   {} {} (x = {})   {} {} (x = {})",
             s.name,
-            l.t("kalınlık", "thickness"), f.thickness * 100.0, f.thickness_x * 100.0,
-            l.t("kamburluk", "camber"), f.camber * 100.0, f.camber_x * 100.0,
+            l.t("kalınlık", "thickness"), percent(f.thickness, 1), percent(f.thickness_x, 0),
+            l.t("kamburluk", "camber"), percent(f.camber, 1), percent(f.camber_x, 0),
         )).strong());
-        let names: Vec<String> = s.polars.iter().map(|p| format!("Re {}", short(p.conditions.re))).collect();
+        let names: Vec<String> = s.polars.iter().map(|p| format!("Re {}", l.short_re(p.conditions.re as f32))).collect();
         let lines = |f: &dyn Fn(&k3d_aero::foil::Point) -> (f64, f64)| -> Vec<Series> {
             s.polars.iter().zip(&names).enumerate().map(|(i, (p, n))| series(n, shade(i, s.polars.len()), p.points.iter().map(f))).collect()
         };
@@ -313,17 +410,14 @@ fn shade(i: usize, n: usize) -> Color32 {
     SERIES[0].lerp_to_gamma(SERIES[1], i as f32 / (n.max(2) - 1) as f32)
 }
 
-fn short(re: f64) -> String {
-    if re >= 9.95e5 { format!("{:.1}M", re / 1e6) } else { format!("{:.0}k", re / 1e3) }
-}
-
 /// Pressure along the chord, suction upwards, over the section with its displacement thickness.
 fn pressure(ui: &mut Ui, root: &SectionReport, d: &Solution, l: Lang) {
     let p = &d.point;
-    ui.label(RichText::new(format!(
-        "{}   α {:.1}°   cl {:.3}   cd {:.5}   cm {:+.3}   {} {:.0} % / {:.0} %",
-        root.name, p.alpha, p.cl, p.cd, p.cm, l.t("geçiş", "transition"), p.xtr[0] * 100.0, p.xtr[1] * 100.0,
-    )).strong());
+    let [top, bottom] = p.xtr.map(|x| l.percent(x as f32 * 100.0, 0));
+    ui.label(RichText::new(l.digits(format!(
+        "{}   α {:.1}°   cl {:.3}   cd {:.5}   cm {:+.3}   {} {top} / {bottom}",
+        root.name, p.alpha, p.cl, p.cd, p.cm, l.t("geçiş", "transition"),
+    ))).strong());
     let xy = |cp: &[f64]| d.x.iter().zip(cp).map(|(x, c)| (*x, -*c)).collect::<Vec<_>>().into_iter();
     let s = vec![
         series(l.t("sürtünmesiz", "inviscid"), theme::MUTED, xy(&d.cp_inviscid)),
@@ -386,9 +480,9 @@ fn span(app: &Studio, r: &Report, ui: &mut Ui) {
     let stalled = now.strips.iter().filter(|s| s.beyond_clmax).count();
     if stalled > 0 {
         let text = format!(
-            "{} {:.0} %",
+            "{} {}",
             l.t("Kesitinin taşıyabileceğinden fazla kaldırma istenen şerit:", "Strips asked for more lift than their section can give:"),
-            100.0 * stalled as f32 / now.strips.len() as f32
+            l.percent(100.0 * stalled as f32 / now.strips.len() as f32, 0)
         );
         ui.label(RichText::new(text).color(theme::WARNING));
     }
@@ -403,10 +497,23 @@ fn stability(r: &Report, ui: &mut Ui, l: Lang) {
             ));
             return;
         }
-        Some(Err(_)) => {
+        Some(Err(why)) => {
+            let title = l.t("Denge bulunamadı", "No balance found");
+            ui.label(RichText::new(title).color(theme::WARNING));
+            if let TrimProblem::Stalled { alpha, cl, elevator } = why {
+                let stall = r.first_stall.map_or("–".into(), |a| format!("{a:.0}°"));
+                theme::note(ui, &l.digits(match l {
+                    Lang::Turkish => format!("Denge için α {alpha:.0}° ve CL {cl:.2} gerekiyor; kanat {stall} dolayında kopmaya başlar. Kopmanın ötesinde bu yöntem geçerli değildir, bu yüzden sayı verilmez."),
+                    Lang::English => format!("Balance needs α {alpha:.0}° and CL {cl:.2}, but the wing begins to stall at about {stall}. The method is not valid beyond that, so no numbers are given."),
+                }));
+                if *elevator {
+                    theme::note(ui, l.t("Kütleyi azaltın ya da hızı artırın.", "Reduce the mass or fly faster."));
+                    return;
+                }
+            }
             theme::note(ui, l.t(
-                "Bu kütle ve ağırlık merkeziyle dengeli düz uçuş bulunamadı. Kuyruksuz bir kanatta ağırlık merkezi nötr noktanın önünde olmalı ve kesit burun yukarı moment vermelidir.",
-                "No balanced level flight was found for this mass and centre of gravity. A wing without a tail needs its centre of gravity ahead of the neutral point and a section with a nose-up moment.",
+                "Kuyruksuz bir kanatta ağırlık merkezi nötr noktanın önünde olmalı ve kesit burun yukarı moment vermelidir.",
+                "A wing without a tail needs its centre of gravity ahead of the neutral point and a section with a nose-up moment.",
             ));
             return;
         }
@@ -414,8 +521,9 @@ fn stability(r: &Report, ui: &mut Ui, l: Lang) {
     };
     theme::caption(ui, l.t("Düz uçuşta denge", "Balanced level flight"));
     let deflection = trim.deflection.map_or(String::new(), |d| format!("   {} {d:+.1}°", l.t("irtifa dümeni", "elevator")));
-    ui.label(format!("α {:.2}°   {:.1} m/s   CL {:.3}{deflection}", trim.flight.alpha, trim.flight.speed, trim.result.coef.cl));
+    ui.label(l.digits(format!("α {:.2}°   {:.1} m/s   CL {:.3}{deflection}", trim.flight.alpha, trim.flight.speed, trim.result.coef.cl)));
     theme::caption(ui, l.t("Uçuş modları", "Flight modes"));
+    let split = s.modes.iter().filter(|m| m.name == "short period").count() > 1;
     Grid::new("modes").num_columns(6).spacing([22.0, 6.0]).striped(true).show(ui, |ui| {
         for h in [
             l.t("Mod", "Mode"),
@@ -428,20 +536,32 @@ fn stability(r: &Report, ui: &mut Ui, l: Lang) {
             ui.label(RichText::new(h).size(12.0).color(theme::MUTED));
         }
         ui.end_row();
+        let mut part = 0;
         for m in &s.modes {
-            ui.label(mode_name(&m.name, l));
+            if split && m.name == "short period" {
+                part += 1;
+                ui.label(format!("{} {part}/2", mode_name(&m.name, l)));
+            } else {
+                ui.label(mode_name(&m.name, l));
+            }
             let im = if m.root.im.abs() > 1e-9 { format!(" ± {:.2}i", m.root.im.abs()) } else { String::new() };
-            ui.monospace(format!("{:+.3}{im}", m.root.re));
-            ui.monospace(if m.frequency > 0.0 { format!("{:.2}", m.frequency) } else { "–".into() });
-            ui.monospace(if m.frequency > 0.0 { format!("{:.2}", m.damping) } else { "–".into() });
+            ui.monospace(l.digits(format!("{:+.3}{im}", m.root.re)));
+            ui.monospace(if m.frequency > 0.0 { l.digits(format!("{:.2}", m.frequency)) } else { "–".into() });
+            ui.monospace(if m.frequency > 0.0 { l.digits(format!("{:.2}", m.damping)) } else { "–".into() });
             let stable = m.root.re <= 0.0;
             let time = if stable { m.time_to_half } else { m.time_to_double };
-            ui.monospace(time.map_or("–".into(), |t| format!("{t:.2} s")));
+            ui.monospace(time.map_or("–".into(), |t| l.digits(format!("{t:.2} s"))));
             let (text, color) = if stable { (l.t("kararlı", "stable"), theme::TEXT) } else { (l.t("kararsız", "unstable"), theme::WARNING) };
             ui.label(RichText::new(text).color(color));
             ui.end_row();
         }
     });
+    if split {
+        theme::note(ui, l.t(
+            "Kısa periyot burada tek bir salınım değildir: iki ayrı harekete bölündüğü için iki satırdır.",
+            "The short period is not one oscillation here: it has split into two separate motions, hence two rows.",
+        ));
+    }
     let d = &s.derivatives;
     theme::caption(ui, l.t("Türevler, 1/rad", "Derivatives, 1/rad"));
     Grid::new("derivatives").num_columns(6).spacing([22.0, 5.0]).show(ui, |ui| {
@@ -453,7 +573,7 @@ fn stability(r: &Report, ui: &mut Ui, l: Lang) {
         ] {
             for (name, value) in row {
                 ui.label(name);
-                ui.monospace(format!("{value:+.3}"));
+                ui.monospace(l.digits(format!("{value:+.3}")));
             }
             ui.end_row();
         }

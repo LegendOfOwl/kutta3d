@@ -277,7 +277,7 @@ fn reshape_controls(app: &mut Studio, ui: &mut Ui) {
     let before = r.now.clone();
     let c = &mut r.now;
     let factor = Unit { suffix: " ×", ..PLAIN };
-    let percent = Unit { suffix: " %", decimals: 1, ..PLAIN };
+    let percent = theme::PERCENT;
     let help = l.t(
         "Kesitin arkasını menteşeden büker; pozitif açı aşağıdır. Bütün açıklıkta geçerlidir. Açıklığın bir bölümü için soldaki kumanda yüzeylerini kullanın.",
         "Bends the rear of the section about the hinge, down for positive angles, along the whole span. For a part of the span use the control surfaces on the left.",
@@ -288,7 +288,7 @@ fn reshape_controls(app: &mut Studio, ui: &mut Ui) {
     theme::slider(ui, l.t("Kamburluk oranı", "Camber"), &mut c.camber, 0.0..=3.0, factor);
     let help = l.t("Firar kenarının kalınlığı, veterin yüzdesi", "Thickness of the trailing edge, per cent of the chord");
     ui.scope(|ui| theme::slider(ui, l.t("Firar kenarı", "Trailing edge"), &mut c.gap, 0.0..=4.0, percent)).response.on_hover_text(help);
-    let help = l.t("Kesiti aşağıdaki NACA kesitine doğru değiştirir; %100 tam o kesittir.", "Changes the section toward the NACA section below; 100 % is that section itself.");
+    let help = l.t("Kesiti aşağıdaki NACA kesitine doğru değiştirir; %100 tam o kesittir.", "Changes the section toward the NACA section below; 100% is that section itself.");
     ui.scope(|ui| {
         theme::slider(ui, l.t("Karışım", "Blend"), &mut c.share, 0.0..=100.0, Unit { decimals: 0, ..percent });
         ui.horizontal(|ui| {
@@ -417,6 +417,28 @@ fn edit_buttons(app: &mut Studio, ui: &mut Ui) {
     if theme::button(ui, l.t("Dosyadan…", "From file…")).on_hover_text(".dat, .svg").clicked() {
         load_outline(app);
     }
+    let help = l.t("Kesiti .dat olarak kaydeder; XFLR5 ve XFOIL okur.", "Saves the section as .dat, which XFLR5 and XFOIL read.");
+    if theme::button(ui, l.t("Dosyaya…", "To file…")).on_hover_text(help).clicked() {
+        save_outline(app);
+    }
+}
+
+/// The section as it is in the scene, in the order of Selig.
+fn save_outline(app: &mut Studio) {
+    let Some(editor) = &app.section_editor else { return };
+    let Some(profile) = app.scene().objects.get(editor.object).and_then(|o| profile_of(&o.shape, editor.section)).cloned() else { return };
+    let name = match &profile {
+        Profile::Naca(code) => format!("NACA {code}"),
+        Profile::Custom(_) => app.lang.t("kesit", "section").to_string(),
+    };
+    let dialog = rfd::FileDialog::new().add_filter("DAT", &["dat"]).set_file_name(format!("{}.dat", name.replace(' ', "")));
+    let Some(path) = dialog.save_file() else { return };
+    // The name that somebody gave the file is a better one than ours.
+    let name = path.file_stem().map_or(name.clone(), |s| if matches!(profile, Profile::Naca(_)) { name } else { s.to_string_lossy().into() });
+    app.show_message(match files::write_atomically(&path, profile::to_dat(&profile, &name).as_bytes()) {
+        Ok(()) => Message::new("Kesit kaydedildi.", "The section was saved."),
+        Err(e) => files::cannot_save(e),
+    });
 }
 
 /// Switch between a corner and a curve that follows the neighbours.
@@ -641,7 +663,7 @@ fn draw_grid(ui: &Ui, rect: Rect, canvas: Canvas) {
     for i in lines(low.y, high.y) {
         painter.hline(rect.x_range(), canvas.to_screen(Point::new(0.0, i as f32 * step)).y, line(i == 0));
     }
-    let text = format!("{step} c");
+    let text = theme::digits(ui.ctx(), format!("{step} c"));
     let corner = rect.right_bottom() - vec2(8.0, 6.0);
     painter.text(corner, Align2::RIGHT_BOTTOM, text, FontId::monospace(11.0), theme::MUTED);
 }
@@ -698,12 +720,12 @@ fn draw_status(app: &Studio, ui: &Ui, rect: Rect) {
             let insert = l.t("çift tıkla: düğüm ekle", "double-click: insert node");
             let nodes = l.t("düğüm", "nodes");
             match thickness(&profile::flatten(&editor.nodes)) {
-                Some((t, x)) => format!(
+                Some((t, x)) => l.digits(format!(
                     "{} {nodes} · {} {} (x = {x:.2} c) · {insert}",
                     editor.nodes.len(),
                     l.t("kalınlık", "thickness"),
                     l.percent(t * 100.0, 1)
-                ),
+                )),
                 None => insert.to_string(),
             }
         }

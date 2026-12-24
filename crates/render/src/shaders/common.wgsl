@@ -25,11 +25,12 @@ struct Globals {
   dye2: vec4f,        // optical depth, size (world), colour, whole lives gone by
   post: vec4f,        // exposure, bloom, vignette, outline
   misc: vec4f,        // body colour mode, floor y, ground, grid period
+  oil: vec4f,         // end of the friction scale, 1 if there is friction, friction lines, points per line
   air: vec4f,         // grid of air: columns, rows, clock 0..1, advance (cells of flow)
   air2: vec4f,        // spacing of its points (world), points per mesh, life (cells of flow), rows of the upright sheet
   air3: vec4f,        // upright sheet: lowest y, z; flat sheet: y, first z
   air4: vec4f,        // opacity of the lines, of the cells
-  ramps: array<vec4f, 36>,  // speed, pressure, signed vorticity, its magnitude; sRGB
+  ramps: array<vec4f, 45>,  // speed, pressure, signed vorticity, its magnitude, friction; sRGB
   stream_c: array<vec4f, 3>, // streamlines at wind speed (w: gain), slower, faster; these and the next linear
   tint: array<vec4f, 2>,
   mist: array<vec4f, 2>,
@@ -39,6 +40,7 @@ struct Globals {
 @group(0) @binding(2) var macro_t: texture_3d<f32>;
 @group(0) @binding(3) var derived_t: texture_3d<f32>;
 @group(0) @binding(4) var<storage, read> geo: array<u32>;
+@group(0) @binding(5) var<storage, read> shear: array<vec2u>;
 
 fn mirrored() -> bool { return g.origin.w > 0.5; }
 fn has_flow() -> bool { return g.hi.w > 0.5; }
@@ -155,6 +157,33 @@ fn flow_fluid(p: vec3f) -> vec4f {
   return vec4f(sum.xy, sum.z * flip(p), sum.w);
 }
 
+// Wall shear over the dynamic pressure of the wind at a point p of a body with the normal n;
+// w = 0 where there is none. Only wall cells hold a value, so this is their mean with their
+// own weights and those of a quadratic B-spline. Cells below the surface belong to the other side of something thin.
+fn shear_at(p: vec3f, n: vec3f) -> vec4f {
+  let behind = mirrored() && p.z < 0.0;
+  let m = vec3f(1.0, 1.0, select(1.0, -1.0, behind));
+  let c = cell_of(p);
+  let at = c + n * m * 0.5;
+  let base = vec3i(round(at));
+  let last = vec3i(g.n.xyz) - 1;
+  var sum = vec4f(0.0);
+  for (var k = 0; k < 27; k++) {
+    let q = base + vec3i(k % 3, k / 3 % 3, k / 9) - 1;
+    if any(q < vec3i(0)) || any(q > last) { continue; }
+    let fade = clamp(1.0 + dot(vec3f(q) - c, n * m) / 0.4, 0.0, 1.0);
+    if fade == 0.0 { continue; }
+    let s = shear[geo_index(q)];
+    let zw = unpack2x16float(s.y);
+    if zw.y == 0.0 { continue; }
+    let d = abs(vec3f(q) - at);
+    let w = select(0.5 * (1.5 - d) * (1.5 - d), 0.75 - d * d, d < vec3f(0.5));
+    sum += fade * zw.y * w.x * w.y * w.z * vec4f(unpack2x16float(s.x), zw.x, 1.0);
+  }
+  if sum.w < 1e-5 { return vec4f(0.0); }
+  return vec4f(sum.xyz / sum.w * m, 1.0);
+}
+
 fn to_linear(c: vec3f) -> vec3f {
   return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
 }
@@ -170,6 +199,12 @@ fn ramp(k: u32, t: f32) -> vec3f {
 fn speed_map(t: f32) -> vec3f { return ramp(0u, t); }
 fn cp_map(cp: f32) -> vec3f { return ramp(1u, cp / 3.0 + 0.5); }
 fn vort_map(w: f32) -> vec3f { return ramp(2u, w * 0.5 + 0.5); }
+// Friction: from the middle up along the wind, down where it runs against it.
+fn friction_map(t: vec3f) -> vec3f {
+  let size = length(t);
+  let along = 2.0 * smoothstep(-0.2, 0.0, t.x / max(size, 1e-9)) - 1.0;
+  return ramp(4u, size / g.oil.x * along * 0.5 + 0.5);
+}
 fn amount_map(w: f32) -> vec3f { return ramp(3u, w); }
 // The two senses of rotation, for dye, smoke lines and vortex surfaces, and paler for smoke.
 fn tint(s: f32) -> vec3f { return select(g.tint[0].rgb, g.tint[1].rgb, s < 0.0); }

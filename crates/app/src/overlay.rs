@@ -4,7 +4,10 @@
 //! wing itself and from the matrices the model is drawn with, so the graphics sit on the wing at
 //! every attitude, also while the analysis is still busy with the last change.
 
-use crate::{analysis::Report, theme};
+use crate::{
+    analysis::{FRICTION_POINTS, Report, friction_x},
+    theme,
+};
 use eframe::egui::Color32;
 use glam::{Mat4, Vec3};
 use k3d_geom::{
@@ -12,7 +15,7 @@ use k3d_geom::{
     types::Part,
     wing::Skin,
 };
-use k3d_render::{Field, InkVertex, Lattice, Overlay, Palette, SheetVertex, Stroke, field_color};
+use k3d_render::{Field, InkVertex, Lattice, Overlay, Palette, SheetVertex, Stroke, field_color, friction_color, friction_range};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -61,7 +64,6 @@ pub struct Seen<'a> {
     pub palette: Palette,
     pub alpha: f32,
     pub beta: f32,
-    pub re: f32,
     pub playhead: f32,
     pub pivot: Vec3,
     pub chord: f32,
@@ -80,10 +82,14 @@ pub enum Point {
 #[derive(Clone, Default)]
 pub struct Notes {
     pub trust: Trust,
+    /// Reynolds number of all these values.
+    pub re: f32,
     /// A wing that is not symmetric about the plane of the main wing.
     pub tilted: bool,
     pub load_range: Option<f32>,
-    /// Every part is glass, so its own colours cannot be seen.
+    /// End of the scale of skin friction.
+    pub friction_range: Option<f32>,
+    /// Every part is glass or covered, so its own colours cannot be seen.
     pub all_glass: bool,
     /// Largest load, cl c / mean chord, and likewise of the two drags.
     pub span_peaks: Option<[f32; 3]>,
@@ -115,6 +121,8 @@ struct Fit {
 #[derive(Default)]
 pub struct LatticeView {
     pub report: Option<Arc<Report>>,
+    /// Reynolds number of the real airplane as it is set now.
+    pub re: f32,
     pub notes: Notes,
     /// Counts changes of the graphics.
     pub version: u64,
@@ -158,7 +166,7 @@ impl LatticeView {
     fn judge(&mut self, seen: &Seen, r: &Report) -> Trust {
         let q = &r.request;
         let same_scene = self.fit.as_ref().is_some_and(|f| f.same_scene);
-        if same_scene && (q.alpha, q.beta, q.re) == (seen.alpha, seen.beta, seen.re) {
+        if same_scene && (q.alpha, q.beta, q.settings.re()) == (seen.alpha, seen.beta, self.re) {
             self.late_since = None;
         } else if self.late_since.get_or_insert_with(Instant::now).elapsed() > PATIENCE {
             return Trust::Late;
@@ -233,11 +241,20 @@ fn ink(c: Color32, alpha: f32) -> [f32; 4] {
 /// None when the parts on screen are not those of the report.
 fn draw(r: &Report, skins: &[Skin], seen: &Seen, trust: Trust, same_scene: bool) -> Option<(Overlay, Notes)> {
     let mut out = Overlay::default();
-    let mut notes = Notes { trust, tilted: r.tilted, ..Default::default() };
+    let mut notes = Notes { trust, re: r.request.settings.re(), tilted: r.tilted, ..Default::default() };
     let strips = strips(r, skins, seen)?;
     let on = seen.layers;
     let strength = trust.strength();
-    if on.loads {
+    if on.friction {
+        // Of a new report, or none until it comes.
+        let range = friction_range(r.request.settings.re());
+        if friction(r, &strips, seen, range, strength, &mut out) {
+            notes.friction_range = Some(range);
+            notes.all_glass = seen.parts.iter().zip(seen.visible).all(|(p, visible)| r.objects.contains(&p.object) || !visible);
+        }
+    }
+    // The friction covers the wing, so the loads inside it would not be seen.
+    if on.loads && !on.friction {
         out.glass = seen.parts.iter().map(|p| r.objects.contains(&p.object)).collect();
         notes.all_glass = out.glass.iter().zip(seen.visible).all(|(glass, visible)| *glass || !visible);
         notes.load_range = Some(sheet(r, &strips, seen.palette, strength, &mut out));
@@ -255,7 +272,7 @@ fn draw(r: &Report, skins: &[Skin], seen: &Seen, trust: Trust, same_scene: bool)
     if on.downwash {
         notes.downwash = Some(downwash(r, &strips, &surfaces, seen.chord, strength, &mut out));
     }
-    if on.transition {
+    if on.transition || notes.friction_range.is_some() {
         notes.transition = true;
         transition(r, &strips, &surfaces, seen.chord, strength, &mut out);
     }
@@ -290,6 +307,9 @@ fn draw(r: &Report, skins: &[Skin], seen: &Seen, trust: Trust, same_scene: bool)
     Some((out, notes))
 }
 
+/// How far the friction hovers over the wing, chords; the transition line has to clear it.
+const SHEET_LIFT: f32 = 0.005;
+
 /// Coloured panels on the mean surface. The colours are those of the pressure legend for the
 /// upper minus the lower side, so suction that lifts has the colour of suction in both. Returns the scale's end.
 fn sheet(r: &Report, strips: &[Strip], palette: Palette, strength: f32, out: &mut Overlay) -> f32 {
@@ -317,6 +337,40 @@ fn sheet(r: &Report, strips: &[Strip], palette: Palette, strength: f32, out: &mu
         }
     }
     range
+}
+
+/// Friction of the sections on both sides of the wing, just off its surface. Along the wind it
+/// takes the upper half of a scale around zero, against it the lower one.
+fn friction(r: &Report, strips: &[Strip], seen: &Seen, range: f32, strength: f32, out: &mut Overlay) -> bool {
+    let (Some(values), Some(now)) = (&r.friction, &r.now) else { return false };
+    let half = |k: usize| (now.strips[k].surface, now.strips[k].port);
+    // At an edge between two strips the mean of both, so that the colours run on.
+    let beyond = |k: usize, edge: f32| {
+        [k.checked_sub(1), Some(k + 1)].into_iter().flatten().find(|n| {
+            *n < strips.len() && half(*n) == half(k) && strips[*n].edge.iter().any(|e| (e - edge).abs() < 1e-5)
+        })
+    };
+    for (k, strip) in strips.iter().enumerate() {
+        let Some(own) = &values[k] else { continue };
+        let ends = strip.edge.map(|e| beyond(k, e).and_then(|n| values[n].as_ref()).unwrap_or(own));
+        for (i, side) in [(0, 1.0), (1, -1.0)] {
+            let corner = |s: usize, t: usize| {
+                let x = friction_x(t);
+                let cf = 0.5 * (own[i][t] + ends[s][i][t]);
+                let c = friction_color(seen.palette, cf, range).map(|c| f32::from(c) / 255.0);
+                let grey = 0.36 * (c[0] + c[1] + c[2]) / 3.0;
+                let skin = strip.at(strip.edge[s], x, side);
+                // Away from the inside, around the nose too.
+                let off = (skin - strip.at(strip.edge[s], x.max(0.08), 0.0)).normalize_or_zero() * SHEET_LIFT * seen.chord;
+                SheetVertex { pos: skin + off, uv: [0.5; 2], color: c.map(|c| grey + (c - grey) * strength) }
+            };
+            for t in 1..FRICTION_POINTS {
+                let (a, b, c, d) = (corner(0, t - 1), corner(1, t - 1), corner(1, t), corner(0, t));
+                out.sheet.extend([a, b, c, a, c, d]);
+            }
+        }
+    }
+    true
 }
 
 /// A curve over a base line with a faint fill between them.
@@ -441,7 +495,7 @@ fn transition(r: &Report, strips: &[Strip], surfaces: &[std::ops::Range<usize>],
                 .map(|k| {
                     let (s, x) = (&strips[k], now.strips[k].xtr[i].clamp(0.0, 1.0) as f32);
                     let skin = s.at(s.mid, x, side);
-                    turns(k).then(|| skin + (skin - s.at(s.mid, x, 0.0)).normalize_or_zero() * 0.004 * chord)
+                    turns(k).then(|| skin + (skin - s.at(s.mid, x, 0.0)).normalize_or_zero() * (SHEET_LIFT + 0.002) * chord)
                 })
                 .collect();
             for w in line.windows(2) {
@@ -483,7 +537,7 @@ mod tests {
 
         fn report(&self) -> Arc<Report> {
             let q = Request {
-                scene: self.scene.clone(), playhead: 0.0, alpha: self.alpha, beta: self.beta, re: 1e6, settings: Settings::default(),
+                scene: self.scene.clone(), playhead: 0.0, alpha: self.alpha, beta: self.beta, settings: Settings::at_re(1e6),
             };
             Arc::new(report_for(q).unwrap())
         }
@@ -493,6 +547,7 @@ mod tests {
         }
 
         fn follow(&self, view: &mut LatticeView, layers: Lattice) -> Option<Option<Overlay>> {
+            view.re = Settings::at_re(1e6).re();
             view.follow(&Seen {
                 scene: &self.scene,
                 parts: &self.parts,
@@ -502,7 +557,6 @@ mod tests {
                 palette: self.palette,
                 alpha: self.alpha,
                 beta: self.beta,
-                re: 1e6,
                 playhead: 0.0,
                 pivot: self.scene.pivot(),
                 chord: self.scene.reference().chord,
@@ -545,7 +599,7 @@ mod tests {
     }
 
     const LOADS: Lattice =
-        Lattice { loads: true, forces: false, span: false, downwash: false, transition: false, points: false };
+        Lattice { loads: true, forces: false, span: false, downwash: false, transition: false, points: false, friction: false };
 
     #[test]
     fn panels_lie_in_the_wing_at_every_attitude() {
@@ -603,11 +657,31 @@ mod tests {
     }
 
     #[test]
+    fn friction_lies_on_the_surface() {
+        let model = Model::new(bent(0.5), 5.0, 0.0);
+        let q = Request {
+            scene: model.scene.clone(), playhead: 0.0, alpha: 5.0, beta: 0.0, settings: Settings { friction: true, ..Settings::at_re(1e6) },
+        };
+        let on = Lattice { friction: true, loads: true, ..Default::default() };
+        // A report without friction, then one with it.
+        let mut view = LatticeView { report: Some(model.report()), ..Default::default() };
+        let o = model.follow(&mut view, on).unwrap().unwrap();
+        assert!(o.sheet.is_empty() && o.glass.is_empty() && view.notes.friction_range.is_none());
+        view.report = Some(Arc::new(report_for(q).unwrap()));
+        let o = model.follow(&mut view, on).unwrap().unwrap();
+        assert!(view.notes.friction_range.is_some() && view.notes.transition && view.notes.load_range.is_none());
+        assert!(o.sheet.len() > 20_000, "{}", o.sheet.len());
+        let worst = o.sheet.iter().step_by(97).map(|v| model.distance(0, v.pos)).fold(0.0, f32::max);
+        println!("{} corners, {worst:.4} from the surface at most", o.sheet.len());
+        assert!(worst < 0.012, "{worst}");
+    }
+
+    #[test]
     fn a_late_analysis_does_not_leave_the_wing() {
         let mut model = Model::new(bent(0.0), 3.0, 0.0);
         let mut view = LatticeView { report: Some(model.report()), ..Default::default() };
         assert!(model.follow(&mut view, Lattice::default()).is_none(), "nothing is drawn while all is off");
-        let all = Lattice { loads: true, forces: true, span: true, downwash: true, transition: true, points: true };
+        let all = Lattice { loads: true, forces: true, span: true, downwash: true, transition: true, points: true, friction: false };
         let clock = Instant::now();
         model.follow(&mut view, all).unwrap().unwrap();
         println!("{:.3} ms", clock.elapsed().as_secs_f32() * 1e3);

@@ -42,6 +42,8 @@ pub struct Lattice {
     pub transition: bool,
     /// Centre of pressure, neutral point, centre of gravity.
     pub points: bool,
+    /// Skin friction of the sections on both sides.
+    pub friction: bool,
 }
 
 impl Lattice {
@@ -66,6 +68,8 @@ pub enum BodyColor {
     Cp,
     /// Speed just outside the wall, about two cells off.
     Speed,
+    /// Skin friction by the wall law, see `Fields::shear`.
+    Friction,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,6 +77,15 @@ pub enum BodyColor {
 pub struct Body {
     pub show: bool,
     pub color: BodyColor,
+    /// Short lines along the wall shear, as oil shows them.
+    pub friction_lines: bool,
+}
+
+impl Body {
+    /// Whether the solver has to deliver the wall shear.
+    pub fn needs_shear(&self) -> bool {
+        self.show && (self.friction_lines || self.color == BodyColor::Friction)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,7 +280,7 @@ impl Default for Studio {
 }
 impl Default for Body {
     fn default() -> Self {
-        Body { show: true, color: BodyColor::Neutral }
+        Body { show: true, color: BodyColor::Neutral, friction_lines: false }
     }
 }
 impl Default for Slice {

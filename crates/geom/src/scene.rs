@@ -815,6 +815,28 @@ impl Scene {
         wings.max_by(|a, b| a.0.both_sides.cmp(&b.0.both_sides).then(a.2.total_cmp(&b.2))).map(|(p, pose, _)| (p, pose))
     }
 
+    /// Box around the visible model at rest. Imported meshes count with their own box, which is
+    /// quick and, for a turned one, a little large. The rest is meshed, so not for every frame.
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+        let mut add = |p: Vec3| (lo, hi) = (lo.min(p), hi.max(p));
+        for o in self.objects.iter().filter(|o| o.visible) {
+            if let Shape::Model { mesh, size, up_z, .. } = &o.shape {
+                let m = o.pose_at(0.0).0.matrix();
+                let ext = mesh.hi - mesh.lo;
+                let half = 0.5 * finite_or(*size, 0.005).max(0.005) * ext / ext.max_element().max(1e-9);
+                let half = if *up_z { vec3(half.x, half.z, half.y) } else { half };
+                for i in 0..8 {
+                    let side = |bit: i32| if i & bit == 0 { -1.0 } else { 1.0 };
+                    add(m.transform_point3(half * vec3(side(1), side(2), side(4))));
+                }
+            } else {
+                rest_triangles(o, &o.build_meshes()).flatten().for_each(&mut add);
+            }
+        }
+        (lo.x <= hi.x).then_some((lo, hi))
+    }
+
     /// Visible vertices in model space (no angle of attack) at t = 0.
     fn rest_triangles(&self) -> Vec<[Vec3; 3]> {
         let mut out = vec![];
@@ -847,8 +869,14 @@ impl Scene {
         RefValues { area, chord: (hi.x - lo.x).max(1e-3), span, aspect: span * span / area, is_wing: false, z: (lo.z, hi.z) }
     }
 
+    pub fn has_wing(&self) -> bool {
+        self.objects.iter().any(|o| o.visible && matches!(o.shape, Shape::Wing(_)))
+    }
+
     /// Default rotation centre for angle of attack and moments: the quarter
-    /// point of the main wing's mean chord, else the middle of the model.
+    /// point of the main wing's mean chord, else the middle of the model. The middle of a
+    /// spinning body lies on its axis: blades reach further to one side than to the other, and
+    /// about any other point the thrust along the axis would look like a pitching moment.
     pub fn pivot(&self) -> Vec3 {
         if let Some((p, pose)) = self.main_wing() {
             return pose.matrix().transform_point3(wing::planform(p).quarter_mac);
@@ -858,7 +886,17 @@ impl Scene {
             return Vec3::ZERO;
         }
         let (lo, hi) = tris.iter().flatten().fold((Vec3::MAX, Vec3::MIN), |(a, b), p| (a.min(*p), b.max(*p)));
-        (lo + hi) * 0.5
+        self.middle(lo, hi)
+    }
+
+    /// Middle of the bounds, moved onto the axis of the only body that spins.
+    fn middle(&self, lo: Vec3, hi: Vec3) -> Vec3 {
+        let middle = lo * 0.5 + hi * 0.5;
+        let mut spinning = self.objects.iter().filter(|o| o.visible && (o.spin != 0.0 || matches!(o.shape, Shape::Propeller { .. })));
+        let (Some(o), None) = (spinning.next(), spinning.next()) else { return middle };
+        let pose = o.pose_at(0.0).0;
+        let axis = pose.matrix().transform_vector3(Vec3::X).normalize_or_zero();
+        pose.pos + axis * (middle - pose.pos).dot(axis)
     }
 
     /// Box around the model over the whole loop and the alpha range (about
@@ -872,7 +910,7 @@ impl Scene {
             // The fallback chord needs only the rest bounds, not the rasterized frontal area.
             let (lo, hi) = objects.iter().flat_map(|(o, pieces)| rest_triangles(o, pieces)).flatten()
                 .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
-            if lo.x <= hi.x { (lo * 0.5 + hi * 0.5, (hi.x - lo.x).max(1e-3)) } else { (Vec3::ZERO, 1.0) }
+            if lo.x <= hi.x { (self.middle(lo, hi), (hi.x - lo.x).max(1e-3)) } else { (Vec3::ZERO, 1.0) }
         };
         let mut breaks = vec![0.0, finite_or(self.loop_len, 0.0).max(0.0)];
         breaks.extend(objects.iter().flat_map(|(o, _)| o.keys.iter().map(|k| k.t)).filter(|t| t.is_finite()));

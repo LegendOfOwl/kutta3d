@@ -36,6 +36,7 @@ pub struct Present<'a> {
     pub scene: &'a Arc<Scene>,
     pub alpha: f32,
     pub beta: f32,
+    /// Of the real airplane.
     pub re: f32,
     pub playhead: f32,
     pub playing: bool,
@@ -53,7 +54,7 @@ pub fn judge(report: Option<&Report>, now: &Present) -> (Standing, bool) {
     let same_scene = Arc::ptr_eq(&q.scene, scene) || q.scene == *scene;
     let same_pose = |o: &k3d_geom::scene::Object| o.keys.is_empty() || o.pose_at(q.playhead) == o.pose_at(now.playhead);
     let posed = now.playing || scene.objects.iter().all(same_pose);
-    let late = !same_scene || !posed || (q.alpha, q.beta, q.re) != (now.alpha, now.beta, now.re);
+    let late = !same_scene || !posed || (q.alpha, q.beta, q.settings.re()) != (now.alpha, now.beta, now.re);
     let seen = || scene.objects.iter().filter(|o| o.visible);
     let standing = if now.moving || seen().any(|o| o.spin != 0.0 && matches!(o.shape, Shape::Wing(_))) {
         Standing::Moving
@@ -123,11 +124,11 @@ mod tests {
     use k3d_geom::{presets, scene::Object};
 
     fn present(scene: &Arc<Scene>, alpha: f32) -> Present<'_> {
-        Present { scene, alpha, beta: 0.0, re: 1e6, playhead: 0.0, playing: false, moving: false }
+        Present { scene, alpha, beta: 0.0, re: Settings::default().re(), playhead: 0.0, playing: false, moving: false }
     }
 
     fn report(scene: &Arc<Scene>, alpha: f32) -> Option<Report> {
-        report_for(Request { scene: scene.clone(), playhead: 0.0, alpha, beta: 0.0, re: 1e6, settings: Settings::default() }).ok()
+        report_for(Request { scene: scene.clone(), playhead: 0.0, alpha, beta: 0.0, settings: Settings::default() }).ok()
     }
 
     fn standing(scene: Scene, alpha: f32) -> Standing {

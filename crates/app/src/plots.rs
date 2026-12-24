@@ -10,6 +10,7 @@ const TOP: f32 = 22.0;
 const BOTTOM: f32 = 34.0;
 
 pub struct Series<'a> {
+    /// Empty: only a line for comparison, without a place in the key and the readout.
     pub name: &'a str,
     pub points: Vec<[f32; 2]>,
     /// Mark every point; for sparse data such as a polar.
@@ -103,21 +104,22 @@ pub fn show(ui: &mut Ui, chart: &Chart) {
         drop_spikes(&mut values);
     }
     let y = Scale::fit(values.into_iter(), chart.from_zero, 4.0);
+    let write = |text: String| theme::digits(ui.ctx(), text);
     let place = |p: [f32; 2]| {
         pos2(remap(p[0], x.low..=x.high, plot.x_range()), remap(p[1], y.low..=y.high, plot.bottom()..=plot.top()))
     };
-    draw_axes(ui, rect, plot, x, y, chart.x_label);
+    draw_axes(ui, rect, plot, x, y, chart.x_label, &write);
     let inside = ui.painter().with_clip_rect(plot.expand(4.0).intersect(ui.clip_rect()));
     for series in &chart.series {
         draw_series(&inside, series, &place);
     }
     legend(ui, plot, &chart.series);
     if let Some(pointer) = response.hover_pos() {
-        crosshair(ui, plot, chart, pointer, &place);
+        crosshair(ui, plot, chart, pointer, &place, &write);
     }
 }
 
-fn draw_axes(ui: &Ui, rect: Rect, plot: Rect, x: Scale, y: Scale, x_label: &str) {
+fn draw_axes(ui: &Ui, rect: Rect, plot: Rect, x: Scale, y: Scale, x_label: &str, write: &dyn Fn(String) -> String) {
     let painter = ui.painter();
     let font = FontId::monospace(11.0);
     let grid = Stroke::new(1.0, theme::RULE.gamma_multiply(0.7));
@@ -125,12 +127,12 @@ fn draw_axes(ui: &Ui, rect: Rect, plot: Rect, x: Scale, y: Scale, x_label: &str)
         let at = remap(value, y.low..=y.high, plot.bottom()..=plot.top());
         painter.hline(plot.x_range(), at, grid);
         let place = pos2(plot.left() - 6.0, at);
-        painter.text(place, Align2::RIGHT_CENTER, y.label(value), font.clone(), theme::MUTED);
+        painter.text(place, Align2::RIGHT_CENTER, write(y.label(value)), font.clone(), theme::MUTED);
     }
     for value in x.ticks() {
         let at = remap(value, x.low..=x.high, plot.x_range());
         painter.vline(at, plot.bottom()..=plot.bottom() + 3.0, grid);
-        painter.text(pos2(at, plot.bottom() + 5.0), Align2::CENTER_TOP, x.label(value), font.clone(), theme::MUTED);
+        painter.text(pos2(at, plot.bottom() + 5.0), Align2::CENTER_TOP, write(x.label(value)), font.clone(), theme::MUTED);
     }
     let place = pos2(plot.center().x, rect.bottom());
     painter.text(place, Align2::CENTER_BOTTOM, x_label, FontId::proportional(12.0), theme::MUTED);
@@ -147,23 +149,28 @@ fn draw_series(painter: &Painter, series: &Series, place: &impl Fn([f32; 2]) -> 
     painter.add(Shape::line(path, Stroke::new(1.6, series.color)));
 }
 
-/// Names above the plot, each beside a piece of its line. A single series needs none.
+/// Names above the plot, each beside a piece of its line. A single series needs none. What does
+/// not fit beside the others is left out; the readout under the pointer names it.
 fn legend(ui: &Ui, plot: Rect, series: &[Series]) {
     if series.len() < 2 {
         return;
     }
     let mut x = plot.left();
     let y = plot.top() - 12.0;
-    for s in series {
+    for s in series.iter().filter(|s| !s.name.is_empty()) {
+        let galley = ui.painter().layout_no_wrap(s.name.into(), FontId::proportional(12.0), theme::TEXT);
+        if x + 17.0 + galley.size().x > plot.right() + RIGHT {
+            break;
+        }
         ui.painter().hline(x..=x + 12.0, y, Stroke::new(2.0, s.color));
-        let place = pos2(x + 17.0, y);
-        let text = ui.painter().text(place, Align2::LEFT_CENTER, s.name, FontId::proportional(12.0), theme::TEXT);
-        x = text.right() + 14.0;
+        let width = galley.size().x;
+        ui.painter().galley(pos2(x + 17.0, y - 0.5 * galley.size().y), galley, theme::TEXT);
+        x += 17.0 + width + 14.0;
     }
 }
 
 /// Snap to the nearest x and read all series there.
-fn crosshair(ui: &Ui, plot: Rect, chart: &Chart, pointer: Pos2, place: &impl Fn([f32; 2]) -> Pos2) {
+fn crosshair(ui: &Ui, plot: Rect, chart: &Chart, pointer: Pos2, place: &impl Fn([f32; 2]) -> Pos2, write: &dyn Fn(String) -> String) {
     let nearest = |s: &Series| {
         s.points
             .iter()
@@ -176,7 +183,7 @@ fn crosshair(ui: &Ui, plot: Rect, chart: &Chart, pointer: Pos2, place: &impl Fn(
     let x = place(first).x;
     painter.vline(x, plot.y_range(), Stroke::new(1.0, theme::MUTED));
     let mut text = format!("{} {:.2}", chart.x_short, first[0]);
-    for series in &chart.series {
+    for series in chart.series.iter().filter(|s| !s.name.is_empty()) {
         if let Some(p) = nearest(series) {
             painter.with_clip_rect(plot.expand(5.0)).circle(
                 place(p),
@@ -190,7 +197,7 @@ fn crosshair(ui: &Ui, plot: Rect, chart: &Chart, pointer: Pos2, place: &impl Fn(
     let least = plot.left() - LEFT + 6.0;
     let most = plot.right() + 6.0;
     // Long values wrap instead of leaving the panel.
-    let galley = painter.layout(text, FontId::proportional(12.0), theme::TEXT, most - least);
+    let galley = painter.layout(write(text), FontId::proportional(12.0), theme::TEXT, most - least);
     let left = place_centered(x, galley.size().x, least, most);
     let place = Rect::from_min_size(pos2(left, plot.top() - 20.0), galley.size());
     painter.rect_filled(place.expand2(vec2(5.0, 2.0)), 3.0, Color32::from_rgb(38, 47, 56));

@@ -144,11 +144,11 @@ pub fn run(setup: &WgpuSetupExisting, options: &Options, plan: &Path, out: &Path
 
 fn shoot(setup: &WgpuSetupExisting, film: &Film, shot: &Shot, still: Option<f32>, out: &Path) -> Result<(), String> {
     let clock = std::time::Instant::now();
-    let scene = match &shot.scene {
-        Some(path) => files::load(path).map_err(|e| e.text(Lang::English).to_string())?,
-        None => presets::get(&shot.preset).ok_or("unknown preset")?,
+    let (scene, extras) = match &shot.scene {
+        Some(path) => files::open(path).map_err(|e| e.text(Lang::English).to_string())?,
+        None => (presets::get(&shot.preset).ok_or("unknown preset")?, Default::default()),
     };
-    let mut engine = Engine::new(&setup.device, &setup.queue, &setup.adapter, Arc::new(scene), shot.cells);
+    let mut engine = Engine::new(&setup.device, &setup.queue, &setup.adapter, Arc::new(scene), extras.setup.as_ref(), shot.cells);
     let [w, h] = film.size.map(|n| n & !1);
     engine.render.resize(w, h);
     if let Some(alphas) = shot.tracks.get("alpha") {

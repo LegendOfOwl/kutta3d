@@ -9,7 +9,7 @@ use crate::{
 };
 use eframe::egui::*;
 use glam::{Vec2 as Point, Vec3};
-use k3d_render::{BodyColor, Field, field_color, field_range};
+use k3d_render::{BodyColor, Field, field_color, field_range, friction_color, friction_range};
 
 const ORBIT_SPEED: f32 = 0.008;
 const ZOOM_SPEED: f32 = 0.002;
@@ -48,6 +48,29 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
         axis_triad(app, ui, rect);
         legends(app, ui, rect);
         hint(app, ui, rect);
+    }
+    if app.welcome && !app.panels.hidden {
+        welcome(app.lang, ui, rect);
+    }
+}
+
+/// On the very first start, until the first click or key.
+fn welcome(l: Lang, ui: &Ui, rect: Rect) {
+    let lines = [
+        l.t("Sürükleyerek çevresinde dönün, tekerlekle yaklaşın.", "Drag to look around, scroll to come closer."),
+        l.t("Yukarı ve aşağı ok hücum açısını değiştirir.", "The up and down arrows change the angle of attack."),
+        l.t("Kendi modelinizi pencereye bırakın; sayılar için A tuşu.", "Drop your own model on the window; press A for numbers."),
+    ];
+    let painter = ui.painter();
+    let font = FontId::proportional(16.0);
+    let lines = lines.map(|t| painter.layout_no_wrap(t.into(), font.clone(), theme::TEXT));
+    let width = lines.iter().map(|g| g.size().x).fold(0.0, f32::max);
+    const STEP: f32 = 28.0;
+    let back = Align2::CENTER_BOTTOM.anchor_size(rect.center_bottom() - vec2(0.0, 84.0), vec2(width, 3.0 * STEP));
+    painter.rect_filled(back.expand2(vec2(22.0, 12.0)), 6.0, OVERLAY_FILL);
+    for (i, galley) in lines.into_iter().enumerate() {
+        let at = pos2(back.center().x - 0.5 * galley.size().x, back.top() + STEP * i as f32 + 4.0);
+        painter.galley(at, galley, theme::TEXT);
     }
 }
 
@@ -191,7 +214,7 @@ fn legends(app: &Studio, ui: &Ui, rect: Rect) {
     let slices = [view.slices.x, view.slices.y, view.slices.z];
     let body = match view.body.color {
         _ if app.engine.lattice.notes.all_glass => None,
-        BodyColor::Neutral => None,
+        BodyColor::Neutral | BodyColor::Friction => None,
         BodyColor::Cp => Some(Field::Cp),
         BodyColor::Speed => Some(Field::Speed),
     };
@@ -213,13 +236,22 @@ fn legends(app: &Studio, ui: &Ui, rect: Rect) {
         color_scale(ui, corner, l.t("Yük: üst − alt yüzey Cp", "Load: upper − lower Cp"), [-end, end], color);
         corner.y -= 54.0;
     }
+    // The colours below zero mark friction against the wind.
+    let shear = app.engine.sim.as_ref().filter(|s| s.params().shear && view.body.color == BodyColor::Friction && !notes.all_glass);
+    let simulated = shear.map(|s| (l.t("Sürtünme Cf, simülasyon", "Friction Cf, simulation"), friction_range(s.effective_re())));
+    let analysed = notes.friction_range.map(|end| (l.t("Sürtünme Cf, hızlı hesap", "Friction Cf, fast analysis"), end));
+    for (name, end) in simulated.into_iter().chain(analysed) {
+        let color = |v: f32| friction_color(view.palette, v, end);
+        color_scale(ui, corner, name, [-end, end], color);
+        corner.y -= 54.0;
+    }
     lattice_key(notes, l, ui, corner);
 }
 
 /// Names and largest values of the curves on the wing, and whether they can be believed.
 fn lattice_key(notes: &Notes, l: Lang, ui: &Ui, bottom_right: Pos2) {
     let mut rows: Vec<(Option<Color32>, String, String)> = vec![];
-    let mut line = |color, name: &str, value: String| rows.push((Some(color), name.into(), value));
+    let mut line = |color, name: &str, value: String| rows.push((Some(color), name.into(), l.digits(value)));
     if let Some([lift, induced, profile]) = notes.span_peaks {
         line(theme::LATTICE_LIFT, l.t("Kaldırma, cl·c / ort. veter", "Lift, cl·c / mean chord"), format!("{lift:.2}"));
         line(theme::LATTICE_INDUCED, l.t("İndüklenen sürükleme", "Induced drag"), format!("{induced:.4}"));
@@ -253,7 +285,7 @@ fn lattice_key(notes: &Notes, l: Lang, ui: &Ui, bottom_right: Pos2) {
     let (left, right) = (back.left() + 10.0, back.right() - 10.0);
     let mut y = back.top() + 6.0 + ROW * 0.5;
     let small = FontId::proportional(12.0);
-    painter.text(pos2(left, y), Align2::LEFT_CENTER, l.t("Hızlı hesap", "Fast analysis"), small.clone(), theme::TEXT);
+    painter.text(pos2(left, y), Align2::LEFT_CENTER, format!("{}, Re {}", l.t("Hızlı hesap", "Fast analysis"), l.short_re(notes.re)), small.clone(), theme::TEXT);
     if peaks {
         painter.text(pos2(right, y), Align2::RIGHT_CENTER, l.t("en çok", "largest"), small.clone(), theme::MUTED);
     }
@@ -277,7 +309,7 @@ fn lattice_notes(app: &Studio, ui: &Ui, view: Projection, labelled: bool) {
     let painter = ui.painter();
     let small = FontId::proportional(12.0);
     let write = |at: Pos2, align: Align2, text: String, color: Color32| {
-        let galley = painter.layout_no_wrap(text, small.clone(), color);
+        let galley = painter.layout_no_wrap(l.digits(text), small.clone(), color);
         let place = align.anchor_size(at, galley.size());
         painter.rect_filled(place.expand2(vec2(5.0, 2.0)), 4.0, OVERLAY_FILL);
         painter.galley(place.min, galley, color);
@@ -358,7 +390,7 @@ fn color_scale(ui: &Ui, bottom_right: Pos2, name: &str, [low, high]: [f32; 2], c
         (bar.right(), Align2::RIGHT_TOP, high),
     ] {
         let place = pos2(x, bar.bottom() + 3.0);
-        painter.text(place, align, format!("{value}"), FontId::monospace(11.0), theme::MUTED);
+        painter.text(place, align, theme::digits(ui.ctx(), format!("{value}")), FontId::monospace(11.0), theme::MUTED);
     }
 }
 

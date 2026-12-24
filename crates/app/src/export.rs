@@ -5,11 +5,12 @@ use crate::{
     analysis::{Report, SectionReport},
     app::Studio,
     files,
-    i18n::Message,
+    i18n::{Lang, Message},
 };
 use std::{
     fmt::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,7 +48,7 @@ fn conditions(r: &Report, title: &str) -> String {
          # Source: fast analysis (section panel method with boundary layers, vortex lattice), not the flow simulation\n\
          # Re {:.0} on the mean chord, Mach 0, Ncrit {:.1}, {trip}\n\
          # Speed {:.3} m/s, reference area {:.5} m2, mean chord {:.5} m, span {:.5} m, moments about the quarter mean chord\n",
-        q.scene.name.replace(['\n', '\r'], " "), q.re, s.ncrit, s.speed, a.area, a.chord, a.span,
+        q.scene.name.replace(['\n', '\r'], " "), s.re(), s.ncrit, s.speed, a.area, a.chord, a.span,
     );
     if r.ignores_bodies {
         out += "# Bodies other than wings are not counted\n";
@@ -61,19 +62,34 @@ fn conditions(r: &Report, title: &str) -> String {
     out
 }
 
-pub fn wing_polar(r: &Report) -> String {
+/// With curves kept for comparison the table has a first column that says which one a row is of.
+pub fn wing_polar(r: &Report, kept: &[Arc<Report>]) -> String {
     let mut out = conditions(r, "polar of all wings");
-    if let Some(a) = r.first_stall {
-        let _ = writeln!(out, "# First stall at {a:.0} deg; the method is not valid beyond, so higher angles are left out");
+    let stall = |out: &mut String, r: &Report| {
+        if let Some(a) = r.first_stall {
+            let _ = writeln!(out, "# First stall at {a:.0} deg; the method is not valid beyond, so higher angles are left out");
+        }
+    };
+    stall(&mut out, r);
+    for (i, k) in kept.iter().enumerate() {
+        out += &conditions(k, &format!("kept curve {} ({})", i + 1, k.title(Lang::English)));
+        stall(&mut out, k);
     }
+    out += if kept.is_empty() { "" } else { "curve," };
     out += "alpha_deg,CL,CD,CDi,CDv,Cm,L/D\n";
-    for p in r.attached() {
-        let c = p.coef;
-        let _ = writeln!(
-            out,
-            "{:.2},{:.5},{:.6},{:.6},{:.6},{:.5},{:.3}",
-            p.flight.alpha, c.cl, c.cd, c.cdi, c.cdv, c.cm, c.cl / c.cd.max(1e-9)
-        );
+    let named = kept.iter().enumerate().map(|(i, k)| (field(&format!("kept {}", i + 1)), &**k));
+    for (name, r) in std::iter::once(("present".to_string(), r)).chain(named) {
+        for p in r.attached() {
+            let c = p.coef;
+            if !kept.is_empty() {
+                out += &format!("{name},");
+            }
+            let _ = writeln!(
+                out,
+                "{:.2},{:.5},{:.6},{:.6},{:.6},{:.5},{:.3}",
+                p.flight.alpha, c.cl, c.cd, c.cdi, c.cdv, c.cm, c.cl / c.cd.max(1e-9)
+            );
+        }
     }
     out
 }
@@ -119,9 +135,8 @@ pub fn section_polars(r: &Report) -> String {
     out
 }
 
-/// The label of an edited section has a sign that other programs may not know.
 fn section_name(s: &SectionReport, i: usize) -> String {
-    if s.name.is_ascii() { s.name.clone() } else { ["root section", "tip section"][i.min(1)].into() }
+    if s.foil_is_custom() { ["root section", "tip section"][i.min(1)].into() } else { s.name.clone() }
 }
 
 /// Name and content of one file per polar, named as XFLR5 does.
@@ -152,7 +167,7 @@ impl Studio {
     pub fn export_analysis(&mut self, table: Table) {
         let Some(report) = self.analysis.report.clone() else { return };
         let csv = match table {
-            Table::WingPolar => Some(wing_polar(&report)),
+            Table::WingPolar => Some(wing_polar(&report, &self.analysis.kept)),
             Table::Span => span_loads(&report),
             Table::SectionPolars => Some(section_polars(&report)),
             Table::SectionTexts => None,
@@ -179,11 +194,10 @@ mod tests {
     use crate::analysis::{Request, Settings, report_for};
     use k3d_aero::foil::Polar;
     use k3d_geom::presets;
-    use std::sync::Arc;
 
     fn report(preset: &str, alpha: f32) -> Report {
         let scene = Arc::new(presets::get(preset).unwrap());
-        report_for(Request { scene, playhead: 0.0, alpha, beta: 0.0, re: 1e6, settings: Settings::default() }).unwrap()
+        report_for(Request { scene, playhead: 0.0, alpha, beta: 0.0, settings: Settings::at_re(1e6) }).unwrap()
     }
 
     /// Column names and rows, as any reader of CSV sees them.
@@ -203,7 +217,7 @@ mod tests {
     #[test]
     fn the_wing_polar_reads_back() {
         let r = report("wing", 4.0);
-        let csv = wing_polar(&r);
+        let csv = wing_polar(&r, &[]);
         assert!(csv.contains("Re 1000000 ") && csv.contains("not the flow simulation") && csv.contains("First stall at"));
         let (names, rows) = read(&csv);
         assert_eq!(names, ["alpha_deg", "CL", "CD", "CDi", "CDv", "Cm", "L/D"]);
@@ -215,6 +229,23 @@ mod tests {
             assert!((v[5] - p.coef.cm).abs() < 1e-5);
         }
         assert!(number(rows.last().unwrap()[0]) <= f64::from(r.first_stall.unwrap()));
+    }
+
+    #[test]
+    fn kept_curves_are_in_the_table() {
+        let (r, a, b) = (report("wing", 4.0), Arc::new(report("winglet", 4.0)), Arc::new(report("airliner", 3.0)));
+        let kept = [a.clone(), b.clone()];
+        let csv = wing_polar(&r, &kept);
+        assert!(csv.contains(&a.title(Lang::English)) && !csv.contains(&a.title(Lang::Turkish)), "{}", a.title(Lang::English));
+        let (names, rows) = read(&csv);
+        assert_eq!(names, ["curve", "alpha_deg", "CL", "CD", "CDi", "CDv", "Cm", "L/D"]);
+        for (name, r) in [("present", &r), ("kept 1", &*a), ("kept 2", &*b)] {
+            let own: Vec<_> = rows.iter().filter(|row| row[0] == name).collect();
+            assert_eq!(own.len(), r.attached().count());
+            for (row, p) in own.iter().zip(r.attached()) {
+                assert!((number(row[2]) - p.coef.cl).abs() < 1e-5 && (number(row[3]) - p.coef.cd).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

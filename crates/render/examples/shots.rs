@@ -3,6 +3,7 @@
 //!     SHOTS=out cargo run --release -p k3d-render --example shots -- preset=wing alpha=10 cells=4 only=default,behind
 //!
 //! `full=1` simulates both halves, `thr` is the Q threshold, `zoom` < 1 moves closer.
+//! `laminar=1` gives the walls a laminar layer, `yaw`, `pitch`, `back` and `pal` are for the friction shots.
 //! `t` is the settling time in reference lengths of flow, `cells` in millions.
 
 mod common;
@@ -37,7 +38,7 @@ fn main() {
     let parts: Vec<Part> = scene.build(domain.dx, &mut BakeCache::default());
     let world = scene.transforms(0.0, alpha, beta, scene.pivot());
     let visible = vec![true; parts.len()];
-    let p = SimParams { u: 0.08, re: num("re", 2e5), cs: 0.12, turbulence: 0.01 * num("turb", 0.0), ..Default::default() };
+    let p = SimParams { u: 0.08, re: num("re", 2e5), cs: 0.12, turbulence: 0.01 * num("turb", 0.0), laminar: num("laminar", 0.0) > 0.0, shear: num("shear", 1.0) > 0.0, ..Default::default() };
     let mut sim = Solver::new(&gpu.dev, &gpu.queue, domain, p);
     sim.set_parts(&parts.iter().map(|p| p.sdf.clone()).collect::<Vec<_>>());
     sim.set_moment_ref(scene.pivot());
@@ -58,14 +59,15 @@ fn main() {
     let t0 = std::time::Instant::now();
     r.set_parts(&parts);
     println!("set_parts {:.1} ms", t0.elapsed().as_secs_f32() * 1e3);
-    r.bind_fields(&Fields { domain, macro_view: sim.macro_view(), derived_view: sim.derived_view(), geo: sim.geo_buffer() });
+    r.bind_fields(&Fields { domain, macro_view: sim.macro_view(), derived_view: sim.derived_view(), geo: sim.geo_buffer(), shear: Some(sim.shear_buffer()) });
     let (lo, hi) = r.bounds(&world, &visible).unwrap();
     let mut base = ViewSettings::default();
     base.fit(&domain, lo, hi);
     base.vortices.threshold = num("thr", base.vortices.threshold);
     let force: Vec3 = loads.parts.iter().map(|p| p.force).sum();
     let area = scene.reference().area;
-    println!("CL {:.3} CD {:.3}", force.y / area, force.x / area);
+    let own = |f: &dyn Fn(&k3d_sim::PartLoad) -> Vec3| loads.parts.iter().map(f).sum::<Vec3>().x / area;
+    println!("CL {:.3} CD {:.3} (pressure {:.4}, friction by the wall law {:.4})", force.y / area, force.x / area, own(&|p| p.pressure), own(&|p| p.friction));
     let (c, l) = (scene.pivot(), domain.ref_len);
     let arrows = [
         Arrow { from: c, to: c + vec3(0.0, force.y / area * 1.6 * l, 0.0), color: [0.35, 0.92, 0.62] },
@@ -84,11 +86,13 @@ fn main() {
             (v.smoke.on, v.dye.on, v.vortices.on, v.arrows.show, v.post.bloom) = (false, false, false, false, 0.0);
         };
         type Set<'a> = (&'a str, &'a dyn Fn(&mut ViewSettings));
-        let layers: [Set; 19] = [
+        let layers: [Set; 21] = [
             ("base (background, final)", &|_| {}),
             ("studio", &|v| v.studio = Studio::default()),
             ("body", &|v| v.body.show = true),
             ("body cp", &|v| (v.body.show, v.body.color) = (true, BodyColor::Cp)),
+            ("body friction", &|v| (v.body.show, v.body.color) = (true, BodyColor::Friction)),
+            ("body friction, lines", &|v| v.body = Body { show: true, color: BodyColor::Friction, friction_lines: true }),
             ("3 slices", &|v| (v.slices.x.on, v.slices.y.on, v.slices.z.on) = (true, true, true)),
             ("smoke 300k", &|v| v.smoke.on = true),
             ("smoke 1M", &|v| (v.smoke.on, v.smoke.particles) = (true, 1_000_000)),
@@ -114,7 +118,7 @@ fn main() {
                 let mut v = base.clone();
                 all_off(&mut v);
                 set(&mut v);
-                let f = Frame { camera, view: &v, world: &world, visible: &visible, selected: None, flow_cells: 1.6, time: 0.0, arrows: &arrows };
+                let f = Frame { camera, view: &v, world: &world, visible: &visible, selected: None, flow_cells: 1.6, time: 0.0, arrows: &arrows, friction_range: friction_range(sim.effective_re()) };
                 median_ms(&gpu, &mut r, &f);
                 println!("  {label:26} {:.2}", median_ms(&gpu, &mut r, &f));
             }
@@ -130,7 +134,7 @@ fn main() {
         let mut ms = vec![];
         for _ in 0..num("frames", 40.0) as u32 {
             sim.run(20);
-            let f = Frame { camera, view: &v, world: &world, visible: &visible, selected, flow_cells: 20.0 * p.u, time: 0.0, arrows: &arrows };
+            let f = Frame { camera, view: &v, world: &world, visible: &visible, selected, flow_cells: 20.0 * p.u, time: 0.0, arrows: &arrows, friction_range: friction_range(sim.effective_re()) };
             ms.push(gpu.frame(&mut r, &f));
         }
         ms.sort_by(f32::total_cmp);
@@ -139,7 +143,7 @@ fn main() {
         // `seq=N`: that many frames in a row as the window shows them, to look for flicker.
         for k in 0..num("seq", 0.0) as u32 {
             sim.run(5);
-            let f = Frame { camera, view: &v, world: &world, visible: &visible, selected, flow_cells: 5.0 * p.u, time: 0.0, arrows: &[] };
+            let f = Frame { camera, view: &v, world: &world, visible: &visible, selected, flow_cells: 5.0 * p.u, time: 0.0, arrows: &[], friction_range: friction_range(sim.effective_re()) };
             gpu.frame(&mut r, &f);
             gpu.save(&r, &format!("{preset}_{name}_seq{k}"));
         }
@@ -216,6 +220,18 @@ fn main() {
         off(v);
         v.body.color = BodyColor::Speed;
     });
+    let rub = |v: &mut ViewSettings, color: BodyColor, friction_lines: bool| {
+        off(v);
+        v.body = Body { show: true, color, friction_lines };
+        v.palette = [Palette::Classic, Palette::RedBlue, Palette::Uniform][num("pal", 0.0) as usize % 3];
+    };
+    let (yaw, pitch) = (num("yaw", -0.62), num("pitch", 0.5));
+    run("rub", cam(yaw, pitch, 0.6), None, &|v| rub(v, BodyColor::Friction, true));
+    run("rubbare", cam(yaw, pitch, 0.6), None, &|v| rub(v, BodyColor::Friction, false));
+    run("rubback", cam(num("back", 2.2), 0.4, 0.6), None, &|v| rub(v, BodyColor::Friction, true));
+    run("rubbelow", cam(yaw, -pitch, 0.6), None, &|v| rub(v, BodyColor::Friction, true));
+    run("oil", cam(yaw, pitch, 0.6), None, &|v| rub(v, BodyColor::Neutral, true));
+    run("oilcp", cam(yaw, pitch, 0.6), None, &|v| rub(v, BodyColor::Cp, true));
     run("stream", front, None, &|v| {
         off(v);
         v.streamlines.on = true;

@@ -39,6 +39,8 @@ pub fn get(name: &str) -> Option<Scene> {
                 "propeller",
                 Shape::Propeller { diameter: 2.0, blades: 3, chord: 0.22, pitch_deg: 22.0, hub: 0.32 },
             );
+            // The solver allows a tip speed of about 1.35 times the wind. At that pace no blade
+            // angle gives thrust (measured from 22 to 60 degrees): the wind turns the rotor.
             o.spin = 0.5;
             (vec![o], 2.0, false)
         }

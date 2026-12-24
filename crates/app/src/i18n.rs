@@ -32,14 +32,37 @@ impl Lang {
         }
     }
 
-    /// Turkish puts the sign first: %12,5 rather than 12,5 %.
+    /// Turkish puts the sign first: %12,5 rather than 12.5%.
     pub fn percent(self, value: f32, decimals: usize) -> String {
         let sign = if value < 0.0 { "−" } else { "" };
-        let digits = format!("{:.decimals$}", value.abs());
+        let digits = self.digits(format!("{:.decimals$}", value.abs()));
         match self {
             Lang::Turkish => format!("{sign}%{digits}"),
             Lang::English => format!("{sign}{digits}%"),
         }
+    }
+
+    /// Numbers on screen the way the language writes them: a decimal comma in Turkish. Files for
+    /// other programs always get a point and never come through here.
+    pub fn digits(self, text: impl Into<String>) -> String {
+        let text = text.into();
+        if self == Lang::English || !text.contains('.') {
+            return text;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let digit = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_some_and(char::is_ascii_digit);
+        let one = |(i, c): (usize, &char)| if *c == '.' && digit(i.checked_sub(1)) && digit(Some(i + 1)) { ',' } else { *c };
+        chars.iter().enumerate().map(one).collect()
+    }
+
+    /// 1.33 M, 290 k: short enough to stand beside a number.
+    pub fn short_re(self, re: f32) -> String {
+        self.digits(match re {
+            r if r >= 9.995e6 => format!("{:.0}M", r / 1e6),
+            r if r >= 9.995e5 => format!("{:.2}M", r / 1e6),
+            r if r >= 9.995e3 => format!("{:.0}k", r / 1e3),
+            r => format!("{r:.0}"),
+        })
     }
 
     /// Display name of a preset, object, or control. Names typed by the user pass through.
@@ -53,7 +76,9 @@ impl Lang {
             "sphere" => self.t("Küre", "Sphere"),
             "box" => self.t("Kutu", "Box"),
             "cylinder" => self.t("Silindir", "Cylinder"),
-            "propeller" => self.t("Pervane", "Propeller"),
+            "propeller" => self.t("Rüzgârla dönen pervane", "Windmilling propeller"),
+            // The name of what it is, not of the file; a car has no fuselage.
+            "body" => self.t("Gövde", "Body"),
             "neko" => "Neko",
             "flap_demo" => self.t("Flap hareketi", "Moving flap"),
             "aileron" => self.t("Kanatçık", "Aileron"),
@@ -61,7 +86,7 @@ impl Lang {
             "elevon" => "Elevon",
             "elevator" => self.t("İrtifa dümeni", "Elevator"),
             "rudder" => self.t("İstikamet dümeni", "Rudder"),
-            "body" | "fuselage" => self.t("Gövde", "Fuselage"),
+            "fuselage" => self.t("Gövde", "Fuselage"),
             "tailplane" => self.t("Yatay kuyruk", "Tailplane"),
             "engine R" => self.t("Sağ motor", "Right engine"),
             "engine L" => self.t("Sol motor", "Left engine"),
@@ -126,6 +151,16 @@ fn system_locale() -> String {
 #[cfg(test)]
 mod language_tests {
     use super::*;
+
+    #[test]
+    fn numbers_are_written_as_the_language_does() {
+        let (tr, en) = (Lang::Turkish, Lang::English);
+        assert_eq!(tr.digits("CL 0.45, α −3.5°. NACA 2412."), "CL 0,45, α −3,5°. NACA 2412.");
+        assert_eq!(en.digits("0.45"), "0.45");
+        assert_eq!((tr.percent(12.5, 1), en.percent(12.5, 1)), ("%12,5".into(), "12.5%".into()));
+        assert_eq!((tr.short_re(1_333_333.0), en.short_re(1e5)), ("1,33M".into(), "100k".into()));
+        assert_eq!((en.short_re(1e7), en.short_re(1.23e5), en.short_re(500.0)), ("10M".into(), "123k".into(), "500".into()));
+    }
 
     #[test]
     fn turkish_only_on_turkish_systems() {

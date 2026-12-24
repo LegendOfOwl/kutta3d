@@ -35,6 +35,8 @@ pub struct Coefficients {
     pub cdi: f64,
     /// Profile, from the sections.
     pub cdv: f64,
+    /// The part of `cdv` that is form drag, pressure on the sections; the rest is friction.
+    pub cdp: f64,
     pub cd: f64,
     /// Toward starboard.
     pub cy: f64,
@@ -635,7 +637,7 @@ impl<'a> Lattice<'a> {
         let mut strips = Vec::with_capacity(ncols);
         let mut force = [0.0; 3];
         let mut moment = [0.0; 3];
-        let mut viscous_drag = 0.0;
+        let (mut viscous_drag, mut form_drag) = (0.0, 0.0);
         for k in 0..ncols {
             let c = &self.cols[k];
             let area: f64 = self.area[k * nc..(k + 1) * nc].iter().sum();
@@ -664,17 +666,20 @@ impl<'a> Lattice<'a> {
                 beyond_clmax: false,
                 bending: 0.0,
             };
+            let mut pressure = 0.0;
             let surface = &self.plane.surfaces[c.surface];
             let provider = sections.get(surface.section).or(sections.last());
             if let Some(s) = provider
                 && let Some((p, beyond)) = at_cl(*s, c.mid.eta, re, cl)
             {
                 strip.cd = p.cd;
+                pressure = p.cdp;
                 strip.xtr = p.xtr;
                 strip.beyond_clmax = beyond;
             }
             let drag = mul(dir, 0.5 * f.rho * speed * speed * area * strip.cd);
             viscous_drag += dot(drag, stream);
+            form_drag += 0.5 * f.rho * speed * speed * area * pressure * dot(dir, stream);
             let total = add(col_force[k], drag);
             force = add(force, total);
             moment = add(moment, add(col_moment[k], cross(sub(at, reference.point), total)));
@@ -720,6 +725,7 @@ impl<'a> Lattice<'a> {
             cl: dot(force, lift_dir) / qs,
             cdi: induced_drag / qs,
             cdv: viscous_drag / qs,
+            cdp: form_drag / qs,
             cd: (induced_drag + viscous_drag) / qs,
             cy: dot(force, side) / qs,
             croll: moment[0] / (qs * reference.span),

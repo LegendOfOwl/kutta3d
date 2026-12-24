@@ -3,18 +3,21 @@
 use crate::{
     app::{Plot, Replace, Studio, Sweep},
     builder::Change,
+    camera_path::CameraKey,
     engine, files,
     film::{Film, Shot},
     history::History,
     i18n::Message,
+    import::How,
     remote::Command,
+    setup::Extras,
     section_editor::{self, Section, SectionEditor},
     timeline,
 };
 use eframe::egui::ViewportCommand;
 use k3d_geom::{
     presets,
-    profile::{self, Profile},
+    profile::{self, NacaProblem, Profile},
     scene::{Object, Pose, Scene},
 };
 use std::{path::PathBuf, sync::Arc};
@@ -36,11 +39,35 @@ pub enum Edit {
     Cosmetic,
 }
 
+fn naca_message(code: &str, problem: NacaProblem) -> Message {
+    let (tr, en) = match problem {
+        NacaProblem::Digits => (
+            "dört veya beş rakam olmalı, örneğin 2412 ya da 23012".to_string(),
+            "it needs four or five digits, such as 2412 or 23012".to_string(),
+        ),
+        NacaProblem::Thickness(t) => (
+            format!("son iki rakam kalınlıktır; %{t} çizilemez, %1 ile %60 arasında olmalı"),
+            format!("the last two digits are the thickness; {t}% cannot be drawn, it has to be from 1% to 60%"),
+        ),
+        NacaProblem::CamberPlace => (
+            "ikinci rakam en büyük kamburluğun yeridir ve 0 olamaz; kamburluksuz kesit 00 ile başlar".to_string(),
+            "the second digit is the place of the largest camber and cannot be 0; a section without camber begins with 00".to_string(),
+        ),
+        NacaProblem::MeanLine => (
+            "beş haneli kesitte ikinci ve üçüncü rakam 10, 20, 30, 40 veya 50 olmalı".to_string(),
+            "in a five-digit section the second and third digit have to be 10, 20, 30, 40 or 50".to_string(),
+        ),
+    };
+    Message::new(format!("NACA {code}: {tr}."), format!("NACA {code}: {en}."))
+}
+
 impl Studio {
     // ---- editing ----
 
     /// The one way to change the scene; keeps undo, engine and polar in step.
     pub fn edit(&mut self, kind: Edit, change: impl FnOnce(&mut Scene)) {
+        self.end_sweep();
+        self.note_setup();
         let engine_is_current = Arc::ptr_eq(&self.engine.scene, &self.history.scene);
         self.history.edit(self.engine.editing, change);
         let scene = self.history.scene.clone();
@@ -53,17 +80,27 @@ impl Studio {
         }
         self.engine.request(scene, Change::Geometry);
         self.engine.metrics.polar.clear();
-        self.sweep = None;
     }
 
     pub fn undo(&mut self) {
-        if self.history.undo() {
-            self.after_history_jump();
-        }
+        self.jump(History::undo);
     }
 
     pub fn redo(&mut self) {
-        if self.history.redo() {
+        self.jump(History::redo);
+    }
+
+    fn jump(&mut self, step: fn(&mut History) -> bool) {
+        self.end_sweep();
+        self.note_setup();
+        let (scene, setup) = (self.history.scene.clone(), self.history.setup.clone());
+        if !step(&mut self.history) {
+            return;
+        }
+        if self.history.setup != setup {
+            self.apply_setup(&setup);
+        }
+        if !Arc::ptr_eq(&self.history.scene, &scene) {
             self.after_history_jump();
         }
     }
@@ -78,7 +115,6 @@ impl Studio {
         self.cancel_drags();
         self.engine.request(self.history.scene.clone(), Change::Geometry);
         self.engine.metrics.polar.clear();
-        self.sweep = None;
         let selected = self.selected.filter(|i| *i < self.scene().objects.len());
         // Keep the section editor open, on the outline that is current now.
         let editor = self.section_editor.take();
@@ -186,11 +222,8 @@ impl Studio {
             self.replace_scene(Replace::Preset(code));
             return;
         }
-        if profile::naca(&code, 8).is_none() {
-            self.show_message(Message::new(
-                "Geçersiz NACA kodu. Dört veya beş rakam yazın, örneğin 2412 ya da 23012.",
-                "Invalid NACA code. Type four or five digits, such as 2412 or 23012.",
-            ));
+        if let Some(problem) = profile::naca_problem(&code) {
+            self.show_message(naca_message(&code, problem));
             return;
         }
         let section = self.section_editor.as_ref().map_or(Section::Root, |e| e.section);
@@ -229,8 +262,16 @@ impl Studio {
 
     /// Alpha set by hand: ends a running sweep.
     pub fn choose_alpha(&mut self, alpha: f32) {
-        self.sweep = None;
+        self.end_sweep();
         self.set_alpha(alpha);
+    }
+
+    /// Back to where the sweep began.
+    fn end_sweep(&mut self) {
+        if let Some(sweep) = self.sweep.take() {
+            self.engine.playing = sweep.was_playing;
+            self.set_alpha(sweep.previous_alpha);
+        }
     }
 
     pub fn set_beta(&mut self, beta: f32) {
@@ -273,10 +314,8 @@ impl Studio {
     }
 
     pub fn toggle_sweep(&mut self) {
-        if let Some(sweep) = self.sweep.take() {
-            self.engine.playing = sweep.was_playing;
-            self.set_alpha(sweep.previous_alpha);
-            return;
+        if self.sweep.is_some() {
+            return self.end_sweep();
         }
         let sweep =
             Sweep { alphas: -6..=18, step: 2, previous_alpha: self.engine.alpha, was_playing: self.engine.playing };
@@ -304,6 +343,7 @@ impl Studio {
     /// UDP commands and the demo motion.
     pub fn apply_remote(&mut self, frame_seconds: f32) {
         for command in self.remote.receive() {
+            self.driven_setup = true;
             match command {
                 Command::Alpha(v) => self.choose_alpha(v),
                 Command::Speed(v) => self.set_speed(v),
@@ -345,9 +385,14 @@ impl Studio {
 
     // ---- files ----
 
+    /// Unsaved changes worth a question. Turning a preset that was never saved is only looking.
+    pub fn has_work_to_lose(&self) -> bool {
+        self.history.is_dirty() && !(self.file.is_none() && self.history.only_turned())
+    }
+
     /// Load or quit, after asking about unsaved changes.
     pub fn replace_scene(&mut self, with: Replace) {
-        if self.history.is_dirty() {
+        if self.has_work_to_lose() {
             self.guarded = Some(with);
         } else {
             self.replace_scene_now(with);
@@ -362,23 +407,16 @@ impl Studio {
             }
             Replace::Preset(name) => {
                 if let Some(scene) = presets::get(&name) {
-                    self.load_scene(scene, None);
+                    self.load_scene(scene, None, &Extras::default());
                 }
             }
-            Replace::File(path) => match files::load(&path) {
-                Ok(scene) => {
-                    let native = files::extension(&path) == files::OPEN_EXTENSIONS[0];
-                    self.load_scene(scene, native.then_some(path));
-                }
-                Err(e) => self.show_message(e),
-            },
+            Replace::File(path) => self.import_as(path, How::Replace),
         }
     }
 
-    fn load_scene(&mut self, scene: Scene, file: Option<PathBuf>) {
+    pub fn load_scene(&mut self, scene: Scene, file: Option<PathBuf>, extras: &Extras) {
         let scene = Arc::new(scene);
         self.file = file;
-        self.history = History::new(scene.clone());
         self.section_editor = None;
         self.cancel_drags();
         self.sweep = None;
@@ -387,28 +425,38 @@ impl Studio {
         self.engine.playing = true;
         self.engine.alpha = engine::default_alpha(&scene);
         self.engine.beta = 0.0;
+        // A choice for another model; the size of the card stays.
+        self.engine.tunnel.margin = None;
+        self.camera_path = Default::default();
+        if let Some(setup) = &extras.setup {
+            setup.put_into(&mut self.engine);
+            setup.put_into_analysis(&mut self.analysis.settings);
+            self.camera_path.keys.clone_from(&setup.camera_path);
+        }
+        self.look_when_loaded(extras.camera);
+        if let Some(page) = extras.analysis {
+            (self.analysis_page, self.panels.analysis) = (page, true);
+        }
+        self.history = History::new(scene.clone(), self.setup());
         self.engine.metrics.polar.clear();
         self.panels.timeline |= scene.objects.iter().any(|o| !o.keys.is_empty());
         self.select((!scene.objects.is_empty()).then_some(0));
         self.engine.request(scene, Change::Scene);
     }
 
-    /// Open a scene, or add a model or outline to the current one.
-    pub fn import(&mut self, path: PathBuf) {
-        if files::is_scene(&path) {
-            self.replace_scene(Replace::File(path));
-            return;
-        }
-        match files::load(&path) {
-            Ok(scene) => self.add_objects(scene.objects),
-            Err(e) => self.show_message(e),
+    pub fn open_dialog(&mut self, how: How) {
+        let filter = self.lang.t("Sahneler ve modeller", "Scenes and models");
+        if let Some(path) = rfd::FileDialog::new().add_filter(filter, &files::OPEN_EXTENSIONS).pick_file() {
+            self.import_as(path, how);
         }
     }
 
-    pub fn open_dialog(&mut self) {
-        let filter = self.lang.t("Sahneler ve modeller", "Scenes and models");
-        if let Some(path) = rfd::FileDialog::new().add_filter(filter, &files::OPEN_EXTENSIONS).pick_file() {
-            self.import(path);
+    /// For the file of the scene.
+    pub fn extras(&self) -> Extras {
+        Extras {
+            setup: Some(self.setup()),
+            camera: Some(CameraKey::of(&self.engine.camera, 0.0)),
+            analysis: self.panels.analysis.then_some(self.analysis_page),
         }
     }
 
@@ -423,7 +471,8 @@ impl Studio {
                 .save_file()
         });
         let Some(path) = path else { return false };
-        match files::save(self.scene(), &path) {
+        self.note_setup();
+        match files::save(self.scene(), &self.extras(), &path) {
             Ok(()) => {
                 self.file = Some(path);
                 self.history.mark_saved();
@@ -474,7 +523,7 @@ impl Studio {
         let work = std::env::temp_dir().join(format!("kutta3d-film-{}", std::process::id()));
         std::fs::create_dir_all(&work).map_err(text)?;
         let scene = work.join("scene.k3d");
-        files::save(self.scene(), &scene).map_err(|e| e.text(self.lang).to_string())?;
+        files::save(self.scene(), &self.extras(), &scene).map_err(|e| e.text(self.lang).to_string())?;
         let e = &self.engine;
         let shot = Shot {
             name: path.file_stem().unwrap_or_default().to_string_lossy().into(),
@@ -531,7 +580,7 @@ impl Studio {
             std::process::exit(3);
         }
         let l = self.lang;
-        let dirty = self.history.is_dirty();
+        let dirty = self.has_work_to_lose();
         let lost = l.t(
             "Ekran kartı sürücüsü yanıt vermiyor, program kapanacak.",
             "The graphics driver stopped responding; the program has to close.",

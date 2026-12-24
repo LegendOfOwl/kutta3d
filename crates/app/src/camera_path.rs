@@ -31,6 +31,12 @@ impl CameraKey {
         CameraKey { t, target: c.target.to_array(), yaw, pitch, dist: c.dist, fov: c.fov_deg, roll }
     }
 
+    /// Whether a key from a file can be looked through.
+    pub fn is_sane(&self) -> bool {
+        let all = [self.t, self.yaw, self.pitch, self.dist, self.fov, self.roll];
+        all.iter().chain(&self.target).all(|v| v.is_finite()) && self.dist > 0.0 && (1.0..=170.0).contains(&self.fov) && self.t >= 0.0
+    }
+
     pub fn camera(&self) -> Camera {
         Camera {
             target: self.target.into(),

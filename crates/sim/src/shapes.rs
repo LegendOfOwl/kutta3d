@@ -52,6 +52,16 @@ pub fn cylinder(d: f32, half: f32, vox: f32) -> Arc<Sdf> {
     extrude(-r, r, half, vox, |p| p.length() - 0.5 * d)
 }
 
+/// A long plate along x from the origin on, `thick` high, with an elliptic nose `nose` long.
+pub fn plate(length: f32, thick: f32, nose: f32, half: f32, vox: f32) -> Arc<Sdf> {
+    let front = (0..=48).map(|i| {
+        let (s, c) = (std::f32::consts::PI * (i as f32 / 48.0 + 0.5)).sin_cos();
+        vec2(nose * (1.0 + c), 0.5 * thick * s)
+    });
+    let o: Vec<Vec2> = [vec2(length, 0.5 * thick)].into_iter().chain(front).chain([vec2(length, -0.5 * thick)]).collect();
+    extrude(vec2(0.0, -0.5 * thick), vec2(length, 0.5 * thick), half, vox, |p| polygon(p, &o))
+}
+
 /// Signed distance to a closed polygon.
 pub fn polygon(p: Vec2, o: &[Vec2]) -> f32 {
     let mut d = f32::MAX;

@@ -2,7 +2,7 @@
 
 use glam::{Mat4, Vec3, vec3};
 use k3d_geom::types::Domain;
-use k3d_sim::{Loads, Options, SimParams, Solver, gpu, gpu::Gpu, read_state, shapes};
+use k3d_sim::{Loads, Options, SimParams, Solver, gpu, gpu::Gpu, read_shear, read_state, shapes};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 fn device() -> MutexGuard<'static, Gpu> {
@@ -146,6 +146,67 @@ fn half_model_equals_full_model() {
     let sum: f32 = f.span.iter().map(|v| v.y).sum::<f32>() / 20.0;
     assert!((sum - b.force.y).abs() < 1e-3 * b.force.y, "span loads must integrate to the lift");
     assert!((h.span[3].y - f.span[35].y).abs() < 5e-3 * f.span[35].y);
+}
+
+/// Working out the friction must not touch the flow, with 16-bit and with 32-bit storage, and a
+/// half model reports that of the whole.
+#[test]
+fn friction_only_reads_the_flow() {
+    let g = device();
+    let run = |friction: bool, compact: bool, symmetric: bool| {
+        let d = domain([96, 64, if symmetric { 32 } else { 64 }], 20.0, symmetric, false);
+        let p = SimParams { friction, shear: friction, ..params(1e5) };
+        let mut s = Solver::with_options(&g.device, &g.queue, d, p, Options { compact, ..Default::default() });
+        s.set_parts(&[shapes::wing("2412", 2.0, 0.025)]);
+        for k in 0..30 {
+            // Also while the body moves.
+            s.set_transforms(&[Mat4::from_rotation_z(-0.1 - 0.001 * k as f32)], &[true], false);
+            s.run(10);
+        }
+        let l = s.run(10);
+        (read_state(&s), l.parts[0])
+    };
+    for compact in [true, false] {
+        let ((a, with), (b, without)) = (run(true, compact, true), run(false, compact, true));
+        assert!(a == b, "compact {compact}: the flow changed");
+        assert_eq!((with.force, with.moment, with.pressure), (without.force, without.moment, without.pressure));
+        assert!(without.friction == Vec3::ZERO && with.friction.x > 0.0);
+        let (_, whole) = run(true, compact, false);
+        assert!((with.friction.x / whole.friction.x - 1.0).abs() < 0.01, "{} {}", with.friction, whole.friction);
+        println!("compact {compact}: friction area {:.4} of a wing of area 2", with.friction.x);
+        assert!((0.01..0.04).contains(&with.friction.x));
+    }
+}
+
+/// Friction along a plate against Blasius and Schultz-Grunow, and its sum against the field.
+#[test]
+fn friction_of_a_plate() {
+    let g = device();
+    let cells = 48.0f32;
+    let d = domain([156, 144, 4], cells, false, false);
+    for (re, law, within) in [(1e3f32, 0.664 * (600f32).powf(-0.5), 0.1), (1e6, 0.370 * 6e5f32.log10().powf(-2.584), 0.15)] {
+        let p = SimParams { shear: true, ..params(re) };
+        let mut s = Solver::with_options(&g.device, &g.queue, d, p, Options { periodic: [false, false, true], ..Default::default() });
+        s.set_parts(&[shapes::plate(1.15, 0.05, 0.15, 1.0, 0.25 * d.dx)]);
+        s.set_transforms(&[Mat4::from_translation(vec3(0.0, 0.3 * d.dx, 0.0))], &[true], true);
+        for _ in 0..180 {
+            s.run(20);
+        }
+        let l = s.run(20);
+        let shear = read_shear(&s);
+        let mean = |from: f32, to: f32| {
+            let inside = |i: usize| (from..to).contains(&(d.origin.x + (i % d.n[0] as usize) as f32 * d.dx));
+            let (sum, weight) = shear.iter().enumerate().filter(|(i, _)| inside(*i)).fold((0.0, 0.0), |a, (_, t)| (a.0 + t[3] * t[0], a.1 + t[3]));
+            sum / weight
+        };
+        let cf = mean(0.55, 0.65);
+        // Both sides over the whole length; the nose adds a little area.
+        let area = 2.0 * 1.15 * 4.0 * d.dx;
+        let whole = l.parts[0].friction.x / area;
+        println!("Re_x {:.0e}: Cf {cf:.5}, theory {law:.5}; mean {:.5}, from the sum {whole:.5}", 0.6 * re, mean(0.0, 1.15));
+        assert!((cf / law - 1.0).abs() < within, "{cf} {law}");
+        assert!((whole / mean(0.0, 1.15) - 1.0).abs() < 0.2, "{whole} {}", mean(0.0, 1.15));
+    }
 }
 
 /// Several batches recorded into one submission keep their own uniforms, and an

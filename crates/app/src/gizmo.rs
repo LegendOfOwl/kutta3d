@@ -294,7 +294,7 @@ fn show_value(ui: &Ui, app: &Studio, drag: &GizmoDrag, at: Pos2) {
         _ => format!("× {:.2}", pose.scale),
     };
     let painter = ui.painter();
-    let galley = painter.layout_no_wrap(text, FontId::monospace(13.0), theme::TEXT);
+    let galley = painter.layout_no_wrap(app.lang.digits(text), FontId::monospace(13.0), theme::TEXT);
     let place = Rect::from_min_size(at + vec2(16.0, 14.0), galley.size()).expand2(vec2(6.0, 3.0));
     painter.rect_filled(place, 3.0, theme::PANEL);
     painter.galley(place.min + vec2(6.0, 3.0), galley, theme::TEXT);

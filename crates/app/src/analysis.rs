@@ -11,6 +11,7 @@ use k3d_geom::{
     scene::{Object, Scene, Shape},
     wing::{WingParams, stations},
 };
+use crate::i18n::Lang;
 use glam::{Mat4, Vec3};
 use std::sync::{Arc, mpsc};
 
@@ -18,25 +19,52 @@ use std::sync::{Arc, mpsc};
 pub const ALPHAS: std::ops::RangeInclusive<i32> = -6..=18;
 /// Reynolds numbers of the section polars, as shares of the range that the wing covers.
 const RE_POINTS: usize = 5;
+/// Air at sea level.
+pub const AIR_DENSITY: f32 = 1.225;
+pub const AIR_VISCOSITY: f32 = 1.5e-5;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Settings {
     pub ncrit: f32,
     /// Forced transition, x/c on both sides; 1 = free.
     pub trip: f32,
-    /// Mean chord and speed of the real airplane.
+    /// Mean chord and speed of the real airplane. They give its Reynolds number, at which
+    /// everything here is calculated; the tunnel of the flow simulation has its own.
     pub chord_m: f32,
     pub speed: f32,
     pub stability: bool,
     pub mass: f32,
     /// Centre of gravity behind the leading edge of the mean chord, per cent of it.
     pub cg: f32,
+    /// Also solve the sections of the wing for the friction on both sides.
+    pub friction: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { ncrit: 9.0, trip: 1.0, chord_m: 1.0, speed: 20.0, stability: false, mass: 20.0, cg: 25.0 }
+        // A model airplane at the Reynolds number at which the tunnel starts.
+        Settings { ncrit: 9.0, trip: 1.0, chord_m: 0.15, speed: 10.0, stability: false, mass: 0.3, cg: 25.0, friction: false }
     }
+}
+
+impl Settings {
+    /// Reynolds number of the real airplane on its mean chord.
+    pub fn re(&self) -> f32 {
+        self.speed * self.chord_m / AIR_VISCOSITY
+    }
+
+    #[cfg(test)]
+    pub fn at_re(re: f32) -> Self {
+        Settings { chord_m: 1.0, speed: re * AIR_VISCOSITY, ..Default::default() }
+    }
+}
+
+/// Kept curves beside the present ones; more could not be told apart.
+pub const MOST_KEPT: usize = 4;
+
+/// Whether two Reynolds numbers are the same for a reader.
+pub fn same_re(a: f32, b: f32) -> bool {
+    (a / b.max(1e-3) - 1.0).abs() < 0.005
 }
 
 #[derive(Clone, PartialEq)]
@@ -45,9 +73,30 @@ pub struct Request {
     pub playhead: f32,
     pub alpha: f32,
     pub beta: f32,
-    /// On the mean chord.
-    pub re: f32,
     pub settings: Settings,
+}
+
+/// Why there are no results.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Problem {
+    NoWing,
+    /// Name of the section, and the Reynolds numbers tried.
+    Section(String, [f64; 2]),
+    Other(String),
+}
+
+impl From<String> for Problem {
+    fn from(e: String) -> Self {
+        Problem::Other(e)
+    }
+}
+
+/// Why there is no balanced level flight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrimProblem {
+    NotFound,
+    /// The wing would have to fly beyond its first stall, where the method knows nothing.
+    Stalled { alpha: f32, cl: f32, elevator: bool },
 }
 
 pub struct SectionReport {
@@ -55,6 +104,23 @@ pub struct SectionReport {
     pub foil: Foil,
     pub polars: Vec<Polar>,
 }
+
+impl SectionReport {
+    /// Drawn or imported: its label has a sign that other programs may not know.
+    pub fn foil_is_custom(&self) -> bool {
+        !self.name.is_ascii()
+    }
+}
+
+/// Places along the chord at which the friction of a strip is known, close together at both ends.
+pub const FRICTION_POINTS: usize = 49;
+
+pub fn friction_x(i: usize) -> f32 {
+    0.5 * (1.0 - (std::f32::consts::PI * i as f32 / (FRICTION_POINTS - 1) as f32).cos())
+}
+
+/// Cf at `friction_x` on the upper and the lower side, below zero where it points upstream.
+pub type Friction = [[f32; FRICTION_POINTS]; 2];
 
 pub struct Report {
     pub request: Request,
@@ -67,9 +133,12 @@ pub struct Report {
     /// Main wing alone, with stall.
     pub line: Vec<LineResult>,
     pub now: Option<VlmResult>,
+    /// Friction of every strip of `now`, with `Settings::friction`. None where the section has no
+    /// attached solution at the lift asked for.
+    pub friction: Option<Vec<Option<Friction>>>,
     /// Neutral point behind the leading edge of the mean chord and static margin, per cent of it.
     pub neutral: Option<(f32, f32)>,
-    pub stability: Option<Result<(Trim, Stability), String>>,
+    pub stability: Option<Result<(Trim, Stability), TrimProblem>>,
     /// Angle at which the first part of a surface asks for more lift than its section can give.
     pub first_stall: Option<f32>,
     /// Scene object of every surface.
@@ -107,6 +176,14 @@ impl Report {
     /// lift.
     pub fn attached(&self) -> impl Iterator<Item = &VlmResult> {
         self.polar.iter().filter(|p| self.first_stall.is_none_or(|a| p.flight.alpha as f32 <= a))
+    }
+
+    /// Section, span and Reynolds number: enough to tell kept curves apart.
+    pub fn title(&self, l: Lang) -> String {
+        let name = |s: &SectionReport| if s.foil_is_custom() { l.t("özel kesit", "own section").to_string() } else { s.name.clone() };
+        let sections: Vec<String> = self.sections.iter().map(name).collect();
+        let span = l.digits(format!("{:.2} m", self.plane.reference.span));
+        format!("{}, {span}, Re {}", sections.join(" / "), l.short_re(self.request.settings.re()))
     }
 
     /// A point of the airplane, before turning to the wind, in the scene.
@@ -304,7 +381,7 @@ fn mass(s: &Settings, plane: &Airplane, lead: f64) -> Mass {
 /// Kept between requests: section polars are the slow part and rarely change.
 type Cache = Vec<((Profile, [u64; 3]), Arc<Vec<Polar>>)>;
 
-fn section_polars(cache: &mut Cache, profile: &Profile, re: [f64; 2], s: &Settings) -> Result<Arc<Vec<Polar>>, String> {
+fn section_polars(cache: &mut Cache, profile: &Profile, re: [f64; 2], s: &Settings) -> Result<Arc<Vec<Polar>>, Problem> {
     let key = (profile.clone(), [re[0].to_bits(), re[1].to_bits(), (u64::from(s.ncrit.to_bits()) << 32) | u64::from(s.trip.to_bits())]);
     if let Some(i) = cache.iter().position(|c| c.0 == key) {
         let hit = cache.remove(i);
@@ -312,7 +389,7 @@ fn section_polars(cache: &mut Cache, profile: &Profile, re: [f64; 2], s: &Settin
         cache.push(hit);
         return Ok(polars);
     }
-    let foil = Foil::new(&outline(profile))?;
+    let foil = Foil::new(&outline(profile)).map_err(|_| Problem::Section(profile.label(), re))?;
     let conditions: Vec<Conditions> = (0..RE_POINTS)
         .map(|i| Conditions {
             re: (re[0].ln() + (re[1] / re[0]).ln() * i as f64 / (RE_POINTS - 1) as f64).exp(),
@@ -324,7 +401,7 @@ fn section_polars(cache: &mut Cache, profile: &Profile, re: [f64; 2], s: &Settin
     let alphas: Vec<f64> = (-24..=40).map(|i| f64::from(i) * 0.5).collect();
     let polars = Arc::new(foil::polars(&foil, &conditions, &alphas));
     if polars.iter().all(|p| p.points.is_empty()) {
-        return Err(format!("no solution for section {}", profile.label()));
+        return Err(Problem::Section(profile.label(), re));
     }
     cache.push((key, polars.clone()));
     // Enough for an airplane and a few steps of undo.
@@ -332,6 +409,91 @@ fn section_polars(cache: &mut Cache, profile: &Profile, re: [f64; 2], s: &Settin
         cache.remove(0);
     }
     Ok(polars)
+}
+
+/// Friction on the outline of a section. Each side of the solution starts at the stagnation
+/// point; the piece up to the nose lies on the other surface, and there the air runs upstream.
+fn section_friction(s: &Solution) -> Friction {
+    let nose = |side: &foil::Side| (0..side.x.len()).min_by(|a, b| side.x[*a].total_cmp(&side.x[*b])).unwrap_or(0);
+    [0, 1].map(|k| {
+        let (own, other) = (&s.sides[k], &s.sides[1 - k]);
+        let front = (0..nose(other)).map(|i| (other.x[i], -other.cf[i]));
+        let mut curve: Vec<(f64, f64)> = front.chain((nose(own)..own.x.len()).map(|i| (own.x[i], own.cf[i]))).collect();
+        curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+        std::array::from_fn(|i| {
+            let x = f64::from(friction_x(i));
+            let j = curve.partition_point(|p| p.0 < x).clamp(1, curve.len().max(2) - 1);
+            let (Some(a), Some(b)) = (curve.get(j - 1), curve.get(j)) else { return 0.0 };
+            (a.1 + (b.1 - a.1) * ((x - a.0) / (b.0 - a.0).max(1e-9)).clamp(0.0, 1.0)) as f32
+        })
+    })
+}
+
+/// Sections solved per half of a surface; the strips between them are interpolated.
+const FRICTION_STATIONS: usize = 9;
+
+/// Friction of every strip from section solutions at its own Reynolds number and lift.
+fn friction(parts: &[Lifting], now: &VlmResult, s: &Settings) -> Vec<Option<Friction>> {
+    let foils: Vec<[Option<Foil>; 2]> = parts
+        .iter()
+        .map(|p| {
+            let tip = p.params.tip.as_ref().filter(|t| **t != p.params.root);
+            [Some(&p.params.root), tip].map(|e| Foil::new(&outline(e?)).ok())
+        })
+        .collect();
+    let strips = &now.strips;
+    // Runs of strips of one half, and in each the ones to solve.
+    let mut runs: Vec<(std::ops::Range<usize>, Vec<usize>)> = vec![];
+    for run in (0..strips.len()).collect::<Vec<_>>().chunk_by(|a, b| (strips[*a].surface, strips[*a].port) == (strips[*b].surface, strips[*b].port)) {
+        let last = run.len() - 1;
+        let mut picked: Vec<usize> = (0..FRICTION_STATIONS).map(|i| run[(i * last + (FRICTION_STATIONS - 1) / 2) / (FRICTION_STATIONS - 1)]).collect();
+        picked.dedup();
+        runs.push((run[0]..run[last] + 1, picked));
+    }
+    // Both halves of a wing in straight flight ask for the same.
+    let key = |k: usize| (strips[k].surface, (strips[k].cl * 1e6).round() as i64, strips[k].re.round() as i64, (strips[k].eta * 1e6).round() as i64);
+    let mut jobs: Vec<usize> = runs.iter().flat_map(|r| r.1.iter().copied()).collect();
+    jobs.sort_by_key(|k| key(*k));
+    jobs.dedup_by_key(|k| key(*k));
+    let solve = |k: usize| -> Option<Friction> {
+        let strip = &strips[k];
+        let c = Conditions { re: strip.re, ncrit: f64::from(s.ncrit), trip: [f64::from(s.trip); 2], ..Default::default() };
+        let at = |f: &Foil| foil::at_cl(f, strip.cl, &c).map(|s| section_friction(&s));
+        let [root, tip] = &foils[strip.surface];
+        let root = at(root.as_ref()?)?;
+        let Some(tip) = tip else { return Some(root) };
+        Some(blend(&root, &at(tip)?, strip.eta as f32))
+    };
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len().max(1));
+    let solved: Vec<(usize, Option<Friction>)> = std::thread::scope(|scope| {
+        let work: Vec<_> = (0..threads)
+            .map(|t| {
+                let (jobs, solve) = (&jobs, &solve);
+                scope.spawn(move || jobs.iter().skip(t).step_by(threads).map(|k| (*k, solve(*k))).collect::<Vec<_>>())
+            })
+            .collect();
+        work.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+    });
+    let find = |k: usize| solved.iter().find(|j| key(j.0) == key(k)).and_then(|j| j.1);
+    let mut out = vec![None; strips.len()];
+    for (run, picked) in runs {
+        for k in run {
+            let i = picked.partition_point(|p| *p <= k).clamp(1, picked.len().max(2) - 1);
+            let (a, b) = (picked[i - 1], *picked.get(i).unwrap_or(&picked[i - 1]));
+            let t = if b > a { (k - a) as f32 / (b - a) as f32 } else { 0.0 };
+            out[k] = match (find(a), find(b)) {
+                (Some(a), Some(b)) => Some(blend(&a, &b, t)),
+                (Some(a), None) if t < 0.5 => Some(a),
+                (None, Some(b)) if t >= 0.5 => Some(b),
+                _ => None,
+            };
+        }
+    }
+    out
+}
+
+fn blend(a: &Friction, b: &Friction, t: f32) -> Friction {
+    std::array::from_fn(|side| std::array::from_fn(|i| a[side][i] + (b[side][i] - a[side][i]) * t))
 }
 
 /// Round limits, so that a small edit finds the polars of the last one.
@@ -342,11 +504,11 @@ fn re_range(low: f64, high: f64) -> [f64; 2] {
     [low.exp(), high.max(low + step).exp()]
 }
 
-fn run(q: Request, cache: &mut Cache) -> Result<Report, String> {
+fn run(q: Request, cache: &mut Cache) -> Result<Report, Problem> {
     let clock = std::time::Instant::now();
     let r = q.scene.reference();
     if !r.is_wing {
-        return Err("no wing".into());
+        return Err(Problem::NoWing);
     }
     let s = &q.settings;
     let scale = f64::from(s.chord_m) / f64::from(r.chord.max(1e-6));
@@ -366,9 +528,9 @@ fn run(q: Request, cache: &mut Cache) -> Result<Report, String> {
         point: [pivot[0], pivot[1], 0.0],
     };
     let mut plane = Airplane { surfaces: parts.iter().map(|p| p.surface.clone()).collect(), reference, mass: None };
-    let nu = f64::from(s.speed) * f64::from(s.chord_m) / f64::from(q.re.max(1.0));
+    let nu = f64::from(AIR_VISCOSITY);
     // The scene turns the nose toward +z for positive sideslip; there the wind comes from -z.
-    let base = Flight { alpha: f64::from(q.alpha), beta: f64::from(-q.beta), speed: f64::from(s.speed), nu, ..Default::default() };
+    let base = Flight { alpha: f64::from(q.alpha), beta: f64::from(-q.beta), speed: f64::from(s.speed), nu, rho: f64::from(AIR_DENSITY), ..Default::default() };
 
     let mut tables = vec![];
     let mut sections = vec![];
@@ -415,27 +577,28 @@ fn run(q: Request, cache: &mut Cache) -> Result<Report, String> {
     let neutral = wing::neutral_point(&plane, &straight, &options).ok().map(|(x, _)| (percent(x), percent(x) - s.cg));
     let stability = s.stability.then(|| {
         plane.mass = Some(mass(s, &plane, lead));
-        balance(&plane, &sources, &straight, &options)
+        balance(&plane, &sources, &straight, &options, first_stall)
     });
-    let conditions = Conditions { re: f64::from(q.re), ncrit: f64::from(s.ncrit), trip: [f64::from(s.trip); 2], ..Default::default() };
+    let conditions = Conditions { re: f64::from(s.re()), ncrit: f64::from(s.ncrit), trip: [f64::from(s.trip); 2], ..Default::default() };
     let detail = sections.first().and_then(|r| foil::solve(&r.foil, f64::from(q.alpha), &conditions));
+    let friction = now.as_ref().filter(|_| s.friction).map(|now| friction(&parts, now, s));
     let ignores_bodies = q.scene.objects.iter().any(|o| o.visible && !matches!(o.shape, Shape::Wing(_)));
     let objects = parts.iter().map(|p| p.object).collect();
     let milliseconds = clock.elapsed().as_secs_f32() * 1e3;
     Ok(Report {
-        request: q, sections, detail, plane, polar, line, now, neutral, stability, first_stall, objects, rows, edges, scale, middle,
+        request: q, sections, detail, plane, polar, line, now, friction, neutral, stability, first_stall, objects, rows, edges, scale, middle,
         tilted, ignores_bodies, milliseconds,
     })
 }
 
 #[cfg(test)]
-pub fn report_for(q: Request) -> Result<Report, String> {
+pub fn report_for(q: Request) -> Result<Report, Problem> {
     static POLARS: std::sync::Mutex<Cache> = std::sync::Mutex::new(Cache::new());
     run(q, &mut POLARS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Level flight, with the elevator if there is one, and the modes about it.
-fn balance(plane: &Airplane, sections: &[&dyn Sections], base: &Flight, o: &Options) -> Result<(Trim, Stability), String> {
+fn balance(plane: &Airplane, sections: &[&dyn Sections], base: &Flight, o: &Options, first_stall: Option<f32>) -> Result<(Trim, Stability), TrimProblem> {
     let elevator = plane
         .surfaces
         .iter()
@@ -443,24 +606,30 @@ fn balance(plane: &Airplane, sections: &[&dyn Sections], base: &Flight, o: &Opti
         .filter(|(_, s)| s.kind == Kind::Tail)
         .find_map(|(i, s)| s.control.iter().position(|c| !c.anti).map(|k| (i, k)));
     let start = Flight { alpha: 3.0, ..*base };
-    let trim = wing::trim(plane, sections, &start, elevator, o)?;
+    let trim = wing::trim(plane, sections, &start, elevator, o).map_err(|_| TrimProblem::NotFound)?;
+    let alpha = trim.flight.alpha as f32;
+    if first_stall.is_some_and(|a| alpha >= a) || stalls(&trim.result) {
+        return Err(TrimProblem::Stalled { alpha, cl: trim.result.coef.cl as f32, elevator: elevator.is_some() });
+    }
     let mut trimmed = plane.clone();
     if let (Some((i, k)), Some(d)) = (elevator, trim.deflection) {
         trimmed.surfaces[i].control[k].deflection = d;
     }
-    let stability = wing::stability(&trimmed, sections, &trim.flight, o)?;
+    let stability = wing::stability(&trimmed, sections, &trim.flight, o).map_err(|_| TrimProblem::NotFound)?;
     Ok((trim, stability))
 }
 
 /// Owns the worker thread and the newest results.
 pub struct Analysis {
     requests: mpsc::Sender<Request>,
-    results: mpsc::Receiver<Result<Report, String>>,
+    results: mpsc::Receiver<Result<Report, Problem>>,
     asked: Option<Request>,
     busy: bool,
     pub settings: Settings,
     pub report: Option<Arc<Report>>,
-    pub error: Option<String>,
+    /// Curves to compare with, oldest first.
+    pub kept: Vec<Arc<Report>>,
+    pub error: Option<Problem>,
 }
 
 impl Analysis {
@@ -475,18 +644,30 @@ impl Analysis {
                     request = newer;
                 }
                 let work = std::panic::AssertUnwindSafe(|| run(request, &mut cache));
-                let result = std::panic::catch_unwind(work).unwrap_or_else(|_| Err("the analysis failed".into()));
+                let result = std::panic::catch_unwind(work).unwrap_or_else(|_| Err(Problem::Other("the analysis failed".into())));
                 if outbox.send(result).is_err() {
                     break;
                 }
             }
         });
-        Analysis { requests, results, asked: None, busy: false, settings: Settings::default(), report: None, error: None }
+        Analysis { requests, results, asked: None, busy: false, settings: Settings::default(), report: None, kept: vec![], error: None }
+    }
+
+    /// Keep the curves shown now. The same ones only once.
+    pub fn keep(&mut self) {
+        let Some(report) = self.report.clone() else { return };
+        if self.kept.iter().any(|k| Arc::ptr_eq(k, &report)) {
+            return;
+        }
+        self.kept.push(report);
+        if self.kept.len() > MOST_KEPT {
+            self.kept.remove(0);
+        }
     }
 
     /// Ask for what the scene is now, unless that was the last question. Returns whether new
     /// results came in.
-    pub fn follow(&mut self, scene: &Arc<Scene>, playhead: f32, [alpha, beta, re]: [f32; 3]) -> bool {
+    pub fn follow(&mut self, scene: &Arc<Scene>, playhead: f32, [alpha, beta]: [f32; 2]) -> bool {
         let mut news = false;
         while let Ok(result) = self.results.try_recv() {
             (self.busy, news) = (false, true);
@@ -497,9 +678,9 @@ impl Analysis {
         }
         // One question at a time: during a drag the answers keep coming instead of piling up.
         if !self.busy {
-            let request = Request { scene: scene.clone(), playhead, alpha, beta, re, settings: self.settings };
+            let request = Request { scene: scene.clone(), playhead, alpha, beta, settings: self.settings };
             let same = self.asked.as_ref().is_some_and(|a| {
-                (a.playhead, a.alpha, a.beta, a.re, a.settings) == (playhead, alpha, beta, re, self.settings)
+                (a.playhead, a.alpha, a.beta, a.settings) == (playhead, alpha, beta, self.settings)
                     && (Arc::ptr_eq(&a.scene, scene) || a.scene == *scene)
             });
             if !same {
@@ -520,14 +701,60 @@ mod tests {
     use super::*;
     use k3d_geom::presets;
 
-    fn report(preset: &str, alpha: f32, settings: Settings) -> Result<Report, String> {
+    fn report(preset: &str, alpha: f32, settings: Settings) -> Result<Report, Problem> {
         let scene = Arc::new(presets::get(preset).unwrap());
-        run(Request { scene, playhead: 0.0, alpha, beta: 0.0, re: 1e6, settings }, &mut Cache::new())
+        run(Request { scene, playhead: 0.0, alpha, beta: 0.0, settings }, &mut Cache::new())
+    }
+
+    /// Chord and speed decide alone: any pair with the same product gives the same coefficients,
+    /// and the section report is at that very number.
+    #[test]
+    fn the_real_airplane_has_one_reynolds_number() {
+        let at = |chord_m: f32, speed: f32| report("wing", 4.0, Settings { chord_m, speed, ..Default::default() }).unwrap();
+        let (a, b, other) = (at(1.0, 15.0), at(0.5, 30.0), at(0.15, 10.0));
+        assert!(same_re(a.request.settings.re(), 1e6) && same_re(b.request.settings.re(), 1e6));
+        assert!(same_re(Settings::default().re(), 1e5) && !same_re(1e5, 1.01e5));
+        let c = |r: &Report| r.now.as_ref().unwrap().coef;
+        assert!((c(&a).cl - c(&b).cl).abs() < 1e-5 && (c(&a).cd - c(&b).cd).abs() < 1e-6, "{:?} {:?}", c(&a), c(&b));
+        // The strips use the viscosity of air, nothing calculated backwards.
+        let strips = &a.now.as_ref().unwrap().strips;
+        let area = |f: &dyn Fn(&wing::Strip) -> f64| strips.iter().map(|s| f(s) * s.width * s.chord).sum::<f64>();
+        let mean = area(&|s| s.re) / area(&|_| 1.0);
+        assert!((mean / 1e6 - 1.0).abs() < 0.05, "{mean}");
+        // The large number of the panel is `now`; the window plots `polar`. One condition, one value.
+        let plotted = a.polar.iter().find(|p| p.flight.alpha == 4.0).unwrap().coef;
+        assert!((plotted.cl - c(&a).cl).abs() < 1e-9 && (plotted.cd - c(&a).cd).abs() < 1e-9);
+        // Thinner layers at the higher number: less drag.
+        assert!(c(&other).cd > 1.15 * c(&a).cd, "{:?}", c(&other));
+    }
+
+    #[test]
+    fn the_ends_of_the_sliders_answer() {
+        for (chord_m, speed) in [(0.05, 2.0), (0.05, 6.0), (10.0, 150.0)] {
+            let settings = Settings { chord_m, speed, ..Default::default() };
+            let r = report("wing", 3.0, settings).unwrap();
+            let c = r.now.unwrap().coef;
+            println!("Re {}: {c:?}", settings.re());
+            assert!((0.2..0.6).contains(&c.cl) && c.cd > 0.0);
+        }
+    }
+
+    /// A tailless wing balances only at an angle that it cannot fly.
+    #[test]
+    fn no_balance_beyond_the_stall() {
+        let settings = Settings { stability: true, chord_m: 1.0, speed: 20.0, mass: 20.0, ..Default::default() };
+        let r = report("wing", 4.0, settings).unwrap();
+        let Some(Err(TrimProblem::Stalled { alpha, cl, elevator: false })) = r.stability else { panic!() };
+        assert!(alpha > r.first_stall.unwrap() && cl > 1.5, "{alpha} {cl}");
+        // With an elevator the weight decides: the same airplane light and far too heavy.
+        let at = |mass| report("airliner", 3.0, Settings { mass, speed: 25.0, ..settings }).unwrap().stability.unwrap();
+        assert!(at(60.0).is_ok());
+        assert!(matches!(at(400.0), Err(TrimProblem::Stalled { elevator: true, .. } | TrimProblem::NotFound)));
     }
 
     #[test]
     fn the_default_wing_has_sensible_numbers() {
-        let r = report("wing", 4.0, Settings::default()).unwrap();
+        let r = report("wing", 4.0, Settings::at_re(1e6)).unwrap();
         let c = r.now.as_ref().unwrap().coef;
         println!("{c:?} {:?} {} ms", r.neutral, r.milliseconds);
         // Lifting-line theory gives about 0.45 for a 2412 wing of aspect ratio 6 at 4 degrees.
@@ -538,8 +765,46 @@ mod tests {
     }
 
     #[test]
+    fn the_friction_on_the_wing_adds_up_to_its_drag() {
+        let settings = Settings { friction: true, ..Settings::at_re(1e6) };
+        for (preset, alpha) in [("wing", 4.0), ("winglet", 2.0), ("airliner", 3.0)] {
+            let r = report(preset, alpha, settings).unwrap();
+            let now = r.now.as_ref().unwrap();
+            let strips = r.friction.as_ref().unwrap();
+            assert_eq!(strips.len(), now.strips.len());
+            let known = strips.iter().filter(|s| s.is_some()).count();
+            // Along the chord, not along the surface: a few per cent less than the friction drag.
+            let own = |s: &Friction| -> f32 {
+                s.iter().map(|side| (1..FRICTION_POINTS).map(|i| 0.5 * (side[i] + side[i - 1]) * (friction_x(i) - friction_x(i - 1))).sum::<f32>()).sum()
+            };
+            let (mut sum, mut area) = (0.0, 0.0);
+            for (f, s) in strips.iter().zip(&now.strips) {
+                if let Some(f) = f {
+                    sum += f64::from(own(f)) * s.width * s.chord;
+                    area += s.width * s.chord;
+                }
+            }
+            let whole: f64 = now.strips.iter().map(|s| s.width * s.chord).sum();
+            let (mine, polars) = (sum / area, (now.coef.cdv - now.coef.cdp) * r.plane.reference.area / whole);
+            println!("{preset}: {known} of {} strips, friction {mine:.5}, from the polars {polars:.5}, {} ms", strips.len(), r.milliseconds);
+            assert!(known * 10 >= strips.len() * 9);
+            assert!((mine / polars - 1.0).abs() < 0.12, "{mine} {polars}");
+        }
+        // What it costs once the section polars are known.
+        let scene = Arc::new(presets::get("airliner").unwrap());
+        let time = |friction: bool, alpha: f32| {
+            let settings = Settings { friction, ..Settings::at_re(1e6) };
+            let r = report_for(Request { scene: scene.clone(), playhead: 0.0, alpha, beta: 0.0, settings }).unwrap();
+            assert_eq!(r.friction.is_some(), friction);
+            r.milliseconds
+        };
+        time(false, 2.0);
+        println!("airliner: {} ms without, {} ms with the friction", time(false, 3.0), time(true, 3.0));
+    }
+
+    #[test]
     fn the_airliner_is_an_airplane() {
-        let settings = Settings { stability: true, mass: 60.0, speed: 25.0, ..Default::default() };
+        let settings = Settings { stability: true, mass: 60.0, speed: 25.0, chord_m: 1.0, ..Default::default() };
         let r = report("airliner", 3.0, settings).unwrap();
         let kinds: Vec<Kind> = r.plane.surfaces.iter().map(|s| s.kind).collect();
         assert_eq!(kinds, [Kind::Main, Kind::Tail, Kind::Fin]);
@@ -555,7 +820,7 @@ mod tests {
     fn a_flap_adds_lift_and_a_car_is_refused() {
         let mut scene = presets::get("wing").unwrap();
         let lift = |scene: &Scene| {
-            let q = Request { scene: Arc::new(scene.clone()), playhead: 0.0, alpha: 2.0, beta: 0.0, re: 1e6, settings: Settings::default() };
+            let q = Request { scene: Arc::new(scene.clone()), playhead: 0.0, alpha: 2.0, beta: 0.0, settings: Settings::at_re(1e6) };
             run(q, &mut Cache::new()).unwrap().now.unwrap().coef.cl
         };
         let plain = lift(&scene);
@@ -569,7 +834,7 @@ mod tests {
         let mut scene = presets::get("wing").unwrap();
         let Shape::Wing(p) = &mut scene.objects[0].shape else { panic!() };
         p.sweep_deg = 30.0;
-        let q = Request { scene: Arc::new(scene), playhead: 0.0, alpha: 11.0, beta: 0.0, re: 1e5, settings: Settings::default() };
+        let q = Request { scene: Arc::new(scene), playhead: 0.0, alpha: 11.0, beta: 0.0, settings: Settings::default() };
         let r = report_for(q).unwrap();
         assert!(r.now.as_ref().unwrap().strips.iter().any(|s| s.beyond_clmax) && !r.is_stalled());
         assert!((13.0..=15.0).contains(&r.first_stall.unwrap()), "{:?}", r.first_stall);
@@ -579,7 +844,7 @@ mod tests {
     fn a_wing_moved_sideways_flies_the_same() {
         let mut scene = presets::get("wing").unwrap();
         let get = |scene: &Scene| {
-            let q = Request { scene: Arc::new(scene.clone()), playhead: 0.0, alpha: 5.0, beta: 0.0, re: 1e6, settings: Settings::default() };
+            let q = Request { scene: Arc::new(scene.clone()), playhead: 0.0, alpha: 5.0, beta: 0.0, settings: Settings::at_re(1e6) };
             run(q, &mut Cache::new()).unwrap()
         };
         let centred = get(&scene);

@@ -1,6 +1,7 @@
 //! Colours, text sizes and the few widgets that every panel uses.
 
-use eframe::egui::*;
+use crate::i18n::Lang;
+use eframe::egui::{style::NumberFormatter, *};
 
 pub const ACCENT: Color32 = Color32::from_rgb(76, 198, 255);
 pub const TEXT: Color32 = Color32::from_rgb(224, 232, 240);
@@ -12,6 +13,13 @@ pub const RULE: Color32 = Color32::from_rgb(48, 60, 71);
 /// Plot lines. Checked for contrast and colour-blind separation on `PANEL`.
 pub const SERIES: [Color32; 3] =
     [Color32::from_rgb(58, 159, 212), Color32::from_rgb(208, 138, 60), Color32::from_rgb(120, 190, 120)];
+/// Curves kept for comparison: pale, so that the present ones stand out.
+pub const KEPT: [Color32; 4] = [
+    Color32::from_rgb(150, 160, 172),
+    Color32::from_rgb(178, 142, 178),
+    Color32::from_rgb(172, 164, 118),
+    Color32::from_rgb(120, 164, 160),
+];
 /// The fast analysis on the wing; the first three as in its plots.
 pub const LATTICE_LIFT: Color32 = Color32::from_rgb(92, 188, 236);
 pub const LATTICE_INDUCED: Color32 = Color32::from_rgb(226, 160, 84);
@@ -58,6 +66,39 @@ pub fn install(ctx: &Context) {
     });
 }
 
+/// Numbers in fields, plots and rows follow the language from here on.
+pub fn set_language(ctx: &Context, l: Lang) {
+    if language(ctx) == Some(l) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(Id::unique("language"), l));
+    let format = move |value: f64, decimals: std::ops::RangeInclusive<usize>| match value.round() {
+        // Large whole numbers in groups of three, as in the rows.
+        whole if value.abs() >= 1e4 && (*decimals.start() == 0 || whole == value) => crate::panels::grouped(whole as f32),
+        _ => l.digits(emath::format_with_decimals_in_range(value, decimals)),
+    };
+    ctx.global_style_mut(|style| style.number_formatter = NumberFormatter::new(format));
+}
+
+fn language(ctx: &Context) -> Option<Lang> {
+    ctx.data(|d| d.get_temp(Id::unique("language")))
+}
+
+/// Numbers in a text the way the language of the window writes them.
+pub fn digits(ctx: &Context, text: impl Into<String>) -> String {
+    language(ctx).unwrap_or_default().digits(text)
+}
+
+/// What somebody typed into a number field: with a point or a comma, whatever the language.
+pub fn parse_number(text: &str) -> Option<f64> {
+    let plain = |c: char| match c {
+        '−' => '-',
+        ',' => '.',
+        c => c,
+    };
+    text.chars().filter(|c| !c.is_whitespace() && *c != '%').map(plain).collect::<String>().parse().ok()
+}
+
 pub fn frame() -> Frame {
     Frame::new().fill(PANEL).inner_margin(Margin::symmetric(14, 10))
 }
@@ -89,9 +130,10 @@ pub fn foldout(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
 
 /// Name on the left, value on the right.
 pub fn row(ui: &mut Ui, name: &str, value: impl Into<String>) -> Response {
+    let value = digits(ui.ctx(), value);
     ui.horizontal(|ui| {
         ui.label(name);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.monospace(value.into()));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.monospace(value));
     })
     .response
 }
@@ -108,12 +150,14 @@ pub fn marked(ctx: &Context, name: &str) -> Option<Rect> {
 /// Number format of a slider row.
 #[derive(Clone, Copy)]
 pub struct Unit {
+    /// "%" goes to the side of the number where the language puts it.
     pub suffix: &'static str,
     pub decimals: usize,
     pub logarithmic: bool,
 }
 
 pub const PLAIN: Unit = Unit { suffix: "", decimals: 2, logarithmic: false };
+pub const PERCENT: Unit = Unit { suffix: "%", decimals: 1, logarithmic: false };
 pub const DEGREES: Unit = Unit { suffix: "°", decimals: 1, logarithmic: false };
 pub const LOG: Unit = Unit { suffix: "", decimals: 2, logarithmic: true };
 
@@ -137,7 +181,11 @@ pub fn slider(ui: &mut Ui, name: &str, value: &mut f32, range: std::ops::RangeIn
             } else {
                 f64::from(range.end() - range.start()) / 400.0
             };
-            let mut number = DragValue::new(value).range(range).speed(speed).suffix(unit.suffix);
+            let mut number = DragValue::new(value).range(range).speed(speed).custom_parser(parse_number);
+            number = match (unit.suffix, language(ui.ctx())) {
+                ("%", Some(Lang::Turkish)) => number.prefix("%"),
+                (suffix, _) => number.suffix(suffix),
+            };
             if unit.logarithmic {
                 number = number.max_decimals(unit.decimals);
             } else {

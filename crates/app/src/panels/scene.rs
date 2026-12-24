@@ -95,7 +95,7 @@ fn add_menu(app: &mut Studio, ui: &mut Ui) {
         }
         ui.separator();
         if ui.button(l.t("Model veya kesit dosyası…", "Model or outline file…")).clicked() {
-            app.open_dialog();
+            app.open_dialog(crate::import::How::Add);
         }
         ui.label(RichText::new(drop_hint(l)).size(12.0).color(theme::MUTED));
     });

@@ -11,5 +11,5 @@ pub mod shapes;
 mod solver;
 
 #[doc(hidden)]
-pub use solver::{half, read_geo, read_layer, read_state};
+pub use solver::{half, read_geo, read_layer, read_shear, read_state};
 pub use solver::{Loads, Options, PartLoad, SimParams, Solver, TAU_MIN};

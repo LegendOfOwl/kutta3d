@@ -1,30 +1,55 @@
-//! Undo and redo by whole-scene snapshots. Snapshots share memory until they are edited.
+//! Undo and redo by snapshots of the whole scene and its setup. They share memory until edited.
 
+use crate::setup::Setup;
 use k3d_geom::scene::Scene;
 use std::sync::Arc;
 
 const MAX_UNDO: usize = 100;
 
+#[derive(Clone)]
+struct Snapshot {
+    scene: Arc<Scene>,
+    setup: Arc<Setup>,
+}
+
+impl PartialEq for Snapshot {
+    fn eq(&self, o: &Self) -> bool {
+        self.setup == o.setup && (Arc::ptr_eq(&self.scene, &o.scene) || self.scene == o.scene)
+    }
+}
+
 pub struct History {
     pub scene: Arc<Scene>,
-    saved: Arc<Scene>,
-    undo: Vec<Arc<Scene>>,
-    redo: Vec<Arc<Scene>>,
+    pub setup: Arc<Setup>,
+    saved: Snapshot,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
     /// The last edit came from a drag that is still going on.
     dragging: bool,
 }
 
 impl History {
-    pub fn new(scene: Arc<Scene>) -> Self {
-        History { scene: scene.clone(), saved: scene, undo: vec![], redo: vec![], dragging: false }
+    pub fn new(scene: Arc<Scene>, setup: Setup) -> Self {
+        let setup = Arc::new(setup);
+        History { scene: scene.clone(), setup: setup.clone(), saved: Snapshot { scene, setup }, undo: vec![], redo: vec![], dragging: false }
+    }
+
+    fn now(&self) -> Snapshot {
+        Snapshot { scene: self.scene.clone(), setup: self.setup.clone() }
     }
 
     pub fn is_dirty(&self) -> bool {
-        !Arc::ptr_eq(&self.saved, &self.scene) && self.saved != self.scene
+        self.saved != self.now()
+    }
+
+    /// Only the attitude differs from what was saved or loaded.
+    pub fn only_turned(&self) -> bool {
+        let same = Setup { alpha: self.saved.setup.alpha, beta: self.saved.setup.beta, ..(*self.setup).clone() };
+        same == *self.saved.setup && (Arc::ptr_eq(&self.scene, &self.saved.scene) || self.scene == self.saved.scene)
     }
 
     pub fn mark_saved(&mut self) {
-        self.saved = self.scene.clone();
+        self.saved = self.now();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -37,15 +62,34 @@ impl History {
 
     /// Change the scene. All edits of one drag become a single undo step.
     pub fn edit(&mut self, during_drag: bool, change: impl FnOnce(&mut Scene)) {
+        self.step(during_drag);
+        change(Arc::make_mut(&mut self.scene));
+    }
+
+    /// The same for the setup, which has changed already.
+    pub fn record(&mut self, during_drag: bool, setup: Setup) {
+        self.step(during_drag);
+        self.setup = Arc::new(setup);
+    }
+
+    fn step(&mut self, during_drag: bool) {
         if !(self.dragging && during_drag) {
-            self.undo.push(self.scene.clone());
+            self.undo.push(self.now());
             if self.undo.len() > MAX_UNDO {
                 self.undo.remove(0);
             }
         }
         self.dragging = during_drag;
         self.redo.clear();
-        change(Arc::make_mut(&mut self.scene));
+    }
+
+    /// Something other than the user changed the setup: no undo step, nothing to save.
+    pub fn adopt(&mut self, setup: Setup) {
+        let was_saved = !self.is_dirty();
+        self.setup = Arc::new(setup);
+        if was_saved {
+            self.mark_saved();
+        }
     }
 
     pub fn end_drag(&mut self) {
@@ -56,14 +100,16 @@ impl History {
     pub fn undo(&mut self) -> bool {
         self.dragging = false;
         let Some(earlier) = self.undo.pop() else { return false };
-        self.redo.push(std::mem::replace(&mut self.scene, earlier));
+        self.redo.push(self.now());
+        (self.scene, self.setup) = (earlier.scene, earlier.setup);
         true
     }
 
     pub fn redo(&mut self) -> bool {
         self.dragging = false;
         let Some(later) = self.redo.pop() else { return false };
-        self.undo.push(std::mem::replace(&mut self.scene, later));
+        self.undo.push(self.now());
+        (self.scene, self.setup) = (later.scene, later.setup);
         true
     }
 }
@@ -72,9 +118,13 @@ impl History {
 mod tests {
     use super::*;
 
+    fn history() -> History {
+        History::new(Default::default(), Setup::default())
+    }
+
     #[test]
     fn one_drag_is_one_step() {
-        let mut h = History::new(Default::default());
+        let mut h = history();
         for x in 1..8 {
             h.edit(true, |s| s.loop_len = x as f32);
         }
@@ -93,10 +143,37 @@ mod tests {
 
     #[test]
     fn two_drags_are_two_steps() {
-        let mut h = History::new(Default::default());
+        let mut h = history();
         h.edit(true, |s| s.loop_len = 1.0);
         h.end_drag();
         h.edit(true, |s| s.loop_len = 2.0);
         assert!(h.undo() && h.scene.loop_len == 1.0);
+    }
+
+    #[test]
+    fn the_angle_is_part_of_it() {
+        let mut h = history();
+        let at = |alpha: f32| Setup { alpha, ..Default::default() };
+        for a in 1..=9 {
+            h.record(true, at(a as f32));
+        }
+        h.end_drag();
+        assert!(h.is_dirty() && h.only_turned());
+        let scene = h.scene.clone();
+        h.record(true, at(12.0));
+        h.end_drag();
+        h.edit(false, |s| s.ground = true);
+        assert!(h.is_dirty() && !h.only_turned() && h.undo() && h.setup.alpha == 12.0 && !h.scene.ground);
+        // Undoing an angle leaves the very scene in place, so nothing is built again.
+        assert!(h.undo() && h.setup.alpha == 9.0 && Arc::ptr_eq(&h.scene, &scene));
+        assert!(h.undo() && h.setup.alpha == 0.0 && !h.is_dirty() && !h.undo());
+        assert!(h.redo() && h.redo() && h.redo() && h.scene.ground && h.setup.alpha == 12.0);
+        // What a demo leaves behind is not the user's work.
+        let mut h = history();
+        h.adopt(at(3.0));
+        assert!(!h.is_dirty() && !h.can_undo());
+        h.record(false, at(4.0));
+        h.adopt(at(5.0));
+        assert!(h.is_dirty());
     }
 }

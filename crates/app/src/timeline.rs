@@ -146,7 +146,7 @@ fn controls(app: &mut Studio, ui: &mut Ui) {
             app.engine.playing ^= true;
             app.playback.running |= app.engine.playing;
         }
-        ui.monospace(format!("{:5.2} s", app.engine.playhead));
+        ui.monospace(app.lang.digits(format!("{:5.2} s", app.engine.playhead)));
         theme::gap(ui);
         key_controls(app, ui);
         theme::gap(ui);
@@ -205,7 +205,7 @@ fn pose_clipboard(app: &mut Studio, ui: &mut Ui) {
 fn loop_length(app: &mut Studio, ui: &mut Ui) {
     let mut length = app.scene().loop_len;
     ui.label(app.lang.t("Döngü", "Loop"));
-    let field = DragValue::new(&mut length).range(0.0..=600.0).speed(0.05).fixed_decimals(1).suffix(" s");
+    let field = DragValue::new(&mut length).range(0.0..=600.0).speed(0.05).fixed_decimals(1).suffix(" s").custom_parser(theme::parse_number);
     if ui.add(field.update_while_editing(false)).changed() {
         app.engine.playhead = app.engine.playhead.min(length);
         app.edit(Edit::Pose, |s| s.loop_len = length);
@@ -343,7 +343,7 @@ fn draw_ruler(ui: &Ui, rect: Rect, axis: TimeAxis) {
         let x = axis.x(time);
         painter.vline(x, rect.top() + RULER_HEIGHT - 5.0..=rect.bottom(), Stroke::new(1.0, theme::RULE));
         let place = pos2(x, rect.top() + RULER_HEIGHT - 8.0);
-        painter.text(place, Align2::CENTER_BOTTOM, format!("{time:.decimals$}"), FontId::monospace(11.0), theme::MUTED);
+        painter.text(place, Align2::CENTER_BOTTOM, theme::digits(ui.ctx(), format!("{time:.decimals$}")), FontId::monospace(11.0), theme::MUTED);
     }
 }
 

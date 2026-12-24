@@ -19,6 +19,9 @@ use crate::{
 };
 use crate::{
     analysis::Analysis,
+    camera_path::CameraKey,
+    import::Import,
+    setup::{Extras, Setup},
     panels::camera::CameraPath,
     readout::{Present, Readout},
 };
@@ -81,10 +84,11 @@ pub struct Sweep {
     pub was_playing: bool,
 }
 
-/// Size and wind speed of a real wing, to turn coefficients into newtons.
-pub struct RealScale {
-    pub chord_m: f32,
-    pub wind_m_s: f32,
+/// What the program starts with.
+pub struct Opened {
+    pub scene: Arc<Scene>,
+    pub extras: Extras,
+    pub error: Option<Message>,
 }
 
 pub struct Studio {
@@ -102,7 +106,7 @@ pub struct Studio {
     pub timeline: TimelineState,
     pub naca_input: String,
     pub name_input: String,
-    pub real_scale: RealScale,
+
     pub sweep: Option<Sweep>,
     pub remote: Remote,
 
@@ -134,6 +138,14 @@ pub struct Studio {
     pub analysis_page: panels::analysis::Page,
     pub capture: Capture,
     pub camera_path: CameraPath,
+    /// Files on their way in.
+    pub imports: std::collections::VecDeque<Import>,
+    /// Where to look from once the scene is there.
+    look_from: Option<CameraKey>,
+    /// The next change of angle or speed comes from outside, not from the user.
+    pub driven_setup: bool,
+    /// Three lines for somebody who sees the program for the first time.
+    pub welcome: bool,
     /// A video being rendered by a second copy of the program.
     pub recording: Option<std::process::Child>,
     /// Keys pressed this frame that no text field wants.
@@ -159,10 +171,10 @@ impl Studio {
         cc: &eframe::CreationContext<'_>,
         options: Options,
         settings: Settings,
-        scene: Arc<Scene>,
-        load_error: Option<Message>,
+        opened: Opened,
         started: Instant,
     ) -> Result<Self, String> {
+        let Opened { scene, extras, error: load_error } = opened;
         let render_state = cc.wgpu_render_state.clone().ok_or("wgpu is not available")?;
         theme::install(&cc.egui_ctx);
         if let Some(scale) = options.scale {
@@ -174,8 +186,17 @@ impl Studio {
         let measured = settings.measured.filter(|m| m.card == card && !options.first_start);
         let chosen = options.cells.or(settings.million_cells.filter(|_| !options.first_start));
         let cells = chosen.or(measured.as_ref().map(|m| m.million_cells));
-        let mut engine = Engine::new(device, queue, adapter, scene.clone(), cells);
+        let mut engine = Engine::new(device, queue, adapter, scene.clone(), extras.setup.as_ref(), cells);
         let is_a_test = options.script.is_some() || options.ui_shot.is_some();
+        // Settings are written at the end of every run, always with the language.
+        let welcome = options.first_start || (!is_a_test && settings.english.is_none());
+        let mut analysis = Analysis::spawn();
+        let mut camera_path = CameraPath::default();
+        if let Some(setup) = &extras.setup {
+            setup.put_into_analysis(&mut analysis.settings);
+            camera_path.keys.clone_from(&setup.camera_path);
+        }
+        let setup = Setup::of(&engine, &analysis.settings, &camera_path.keys);
         let measure = chosen.is_none() && measured.is_none() && (!is_a_test || options.first_start);
         let tuner = measure.then(|| Tuner::new(engine.tunnel.million_cells));
         let software = info.device_type == wgpu::DeviceType::Cpu;
@@ -195,7 +216,7 @@ impl Studio {
         let file = options.scene.filter(|p| load_error.is_none() && files::extension(p) == files::OPEN_EXTENSIONS[0]);
         let mut studio = Studio {
             engine,
-            history: History::new(scene),
+            history: History::new(scene, setup),
             lang: if english { Lang::English } else { Lang::Turkish },
             selected: None,
             tool: Tool::Select,
@@ -207,7 +228,7 @@ impl Studio {
                 timeline: options.open == "timeline" || has_keys,
                 hidden: options.hide_ui,
                 help: options.open == "help",
-                analysis: options.open == "analysis",
+                analysis: options.open == "analysis" || extras.analysis.is_some(),
                 overlay: true,
             },
             left_tab: match options.open.as_str() {
@@ -220,7 +241,7 @@ impl Studio {
             timeline: TimelineState::default(),
             naca_input: String::new(),
             name_input: String::new(),
-            real_scale: RealScale { chord_m: 1.0, wind_m_s: 20.0 },
+
             sweep: None,
             remote: Remote::new(socket, options.demo),
             ctx: cc.egui_ctx.clone(),
@@ -238,11 +259,15 @@ impl Studio {
             fps: 0.0,
             viewport_texture,
             viewport_pixels: options.size.unwrap_or(DEFAULT_SIZE),
-            analysis: Analysis::spawn(),
+            analysis,
             readout: Readout::default(),
-            analysis_page: Default::default(),
+            analysis_page: extras.analysis.unwrap_or_default(),
             capture: Capture::default(),
-            camera_path: CameraPath::default(),
+            camera_path,
+            imports: Default::default(),
+            look_from: extras.camera,
+            driven_setup: false,
+            welcome,
             recording: None,
             pressed_keys: vec![],
             script,
@@ -295,6 +320,61 @@ impl Studio {
         seconds
     }
 
+    /// Angle, tunnel, real aircraft and camera path as they are now. A sweep and a demo only
+    /// borrow the angle.
+    pub fn setup(&self) -> Setup {
+        let mut now = Setup::of(&self.engine, &self.analysis.settings, &self.camera_path.keys);
+        if let Some(sweep) = &self.sweep {
+            now.alpha = sweep.previous_alpha;
+        }
+        now
+    }
+
+    /// Put what the controls changed since the last frame into the undo history.
+    pub fn note_setup(&mut self) {
+        if self.engine.driven {
+            self.driven_setup = true;
+            return;
+        }
+        let from_outside = std::mem::take(&mut self.driven_setup);
+        let now = self.setup();
+        if now == *self.history.setup {
+            return;
+        }
+        if from_outside {
+            self.history.adopt(now);
+        } else {
+            // Every key typed into a number field changes the value: one step for the number.
+            let held = self.engine.editing || self.ctx.text_edit_focused();
+            self.history.record(held, now);
+        }
+    }
+
+    /// Bring everything in line with the setup of the history, after `old`.
+    pub fn apply_setup(&mut self, old: &Setup) {
+        let new = self.history.setup.clone();
+        new.put_into(&mut self.engine);
+        new.put_into_analysis(&mut self.analysis.settings);
+        self.camera_path = CameraPath::new(new.camera_path.clone());
+        if (new.alpha, new.beta) != (old.alpha, old.beta) {
+            self.engine.attitude_changed();
+        }
+        if new.beta != old.beta {
+            self.set_beta(new.beta);
+        }
+        if (new.re, new.inlet_speed, new.turbulence) != (old.re, old.inlet_speed, old.turbulence) {
+            self.flow_conditions_changed();
+        }
+        if (new.margin, new.clearance) != (old.margin, old.clearance) {
+            self.change_tunnel();
+        }
+    }
+
+    /// Where to look from when the scene on its way is there; None frames the model.
+    pub fn look_when_loaded(&mut self, from: Option<CameraKey>) {
+        self.look_from = from;
+    }
+
     fn track_input(&mut self, ctx: &Context) {
         let (pointer_down, touched) = ctx.input(|i| {
             let touched = i
@@ -304,11 +384,12 @@ impl Studio {
             (i.pointer.primary_down(), touched)
         });
         self.engine.editing = pointer_down;
-        if !pointer_down {
+        if !pointer_down && !ctx.text_edit_focused() {
             self.history.end_drag();
         }
         if touched {
             self.remote.note_input();
+            self.welcome = false;
         }
     }
 
@@ -357,7 +438,7 @@ impl Studio {
 
     fn guard_window_close(&mut self, ctx: &Context) {
         let close = ctx.input(|i| i.viewport().close_requested());
-        if close && !self.quitting && self.history.is_dirty() {
+        if close && !self.quitting && self.has_work_to_lose() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.guarded = Some(Replace::Quit);
         }
@@ -439,7 +520,7 @@ impl Studio {
         if let Some(Some(time)) = sleep {
             ctx.request_repaint_after(time);
         }
-        if self.engine.has_plans() || self.capture.is_busy() || self.recording.is_some() || self.analysis.is_busy() || self.readout.is_waiting() || self.remote.is_active() {
+        if self.is_importing() || self.engine.has_plans() || self.capture.is_busy() || self.recording.is_some() || self.analysis.is_busy() || self.readout.is_waiting() || self.remote.is_active() {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
         if let Some((_, since)) = &self.toast {
@@ -459,35 +540,45 @@ impl eframe::App for Studio {
 
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let seconds = self.measure_frame_time();
+        theme::set_language(ctx, self.lang);
         if self.first_flow.is_some() && std::mem::take(&mut self.go_fullscreen) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
             self.frame_when_sized = true;
         }
+        self.note_setup();
         self.track_input(ctx);
         self.track_window(ctx);
         self.guard_window_close(ctx);
         self.accept_dropped_files(ctx);
+        self.finish_imports();
         self.handle_shortcuts();
         self.apply_remote(seconds);
         self.resize_viewport();
         if self.engine.update() {
-            self.frame_when_sized = true;
+            match self.look_from.take() {
+                Some(key) => (self.engine.camera, self.frame_when_sized) = (key.camera(), false),
+                None => self.frame_when_sized = true,
+            }
         }
         if self.engine.lost {
             self.quit_after_device_loss();
         }
         self.advance_sweep();
         self.engine.wander = if self.sweep.is_some() { SWEEP_WANDER } else { 0.0 };
+        // Only what the measurement panel shows.
+        self.engine.split_drag = !self.panels.hidden && self.panels.right && !self.readout.fast;
+        self.analysis.settings.friction = self.engine.view.lattice.friction;
         if !self.panels.hidden || self.engine.view.lattice.any() {
             let e = &mut self.engine;
-            if self.analysis.follow(&e.scene, if e.playing { 0.0 } else { e.playhead }, [e.alpha, e.beta, e.re]) {
+            e.lattice.re = self.analysis.settings.re();
+            if self.analysis.follow(&e.scene, if e.playing { 0.0 } else { e.playhead }, [e.alpha, e.beta]) {
                 e.lattice.report = self.analysis.report.clone();
             }
             let present = Present {
                 scene: &e.scene,
                 alpha: e.alpha,
                 beta: e.beta,
-                re: e.re,
+                re: self.analysis.settings.re(),
                 playhead: e.playhead,
                 playing: e.playing,
                 moving: e.metrics.is_moving() || e.control_override.is_some(),

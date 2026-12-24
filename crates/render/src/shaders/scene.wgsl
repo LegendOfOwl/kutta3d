@@ -109,6 +109,12 @@ fn field_ao(p: vec3f, n: vec3f) -> f32 {
     ao = field_ao(in.p, n);
     if mode == 1 { albedo = cp_map(flow_fluid(in.p + n * (1.2 * g.lo.w)).w); }
     if mode == 2 { albedo = speed_map(length(flow_fluid(in.p + n * (2.2 * g.lo.w)).xyz) * 0.5); }
+    if mode == 3 {
+      // Thin trailing edges end a few cells early on the grid: take what flows onto them.
+      var s = vec4f(0.0);
+      for (var k = 0; k < 4 && s.w == 0.0; k++) { s = shear_at(in.p - vec3f(1.5 * f32(k) * g.lo.w, 0.0, 0.0), n); }
+      albedo = select(vec3f(0.12), friction_map(s.xyz), s.w > 0.0);
+    }
     if mode > 0 {
       // Keep the colours close to the legend: flatter light, no tint.
       let s = studio(n, v, vec3f(1.0), ao);

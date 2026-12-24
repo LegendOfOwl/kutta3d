@@ -316,7 +316,7 @@ fn vector_row(ui: &mut Ui, name: &str, values: &mut [f32; 3], speed: f64, limit:
         let width = (ui.available_width() - 8.0) / 3.0;
         let height = ui.spacing().interact_size.y;
         for (axis, value) in ["x", "y", "z"].into_iter().zip(values) {
-            let field = DragValue::new(value).speed(speed).max_decimals(2).suffix(suffix).update_while_editing(false);
+            let field = DragValue::new(value).speed(speed).max_decimals(2).suffix(suffix).update_while_editing(false).custom_parser(theme::parse_number);
             // An imported scene may be outside; leave it alone until someone edits the number.
             let field = field.range(-limit..=limit).clamp_existing_to_range(false);
             let place = ui.add_sized([width, height], field).on_hover_text(axis).rect;
@@ -336,6 +336,12 @@ fn spin(app: &mut Studio, ui: &mut Ui, index: usize, mut spin: f32) {
                 s.loop_len = 1.0 / spin.abs().max(0.05);
             }
         });
+    }
+    if matches!(app.selected_object().map(|o| &o.shape), Some(Body::Propeller { .. })) {
+        theme::note(ui, l.t(
+            "Çözücünün izin verdiği uç hızı rüzgârın yaklaşık 1,35 katıdır. Bu hızda pervane itki üretmez, rüzgâr onu döndürür.",
+            "The solver allows a tip speed of about 1.35 times the wind. At that pace a propeller gives no thrust; the wind turns it.",
+        ));
     }
 }
 

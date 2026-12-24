@@ -39,18 +39,27 @@ cargo run --release -p kutta3d
 
 ## What it does
 
-- **Wings:** NACA 4/5-digit sections, span, taper, sweep, twist, dihedral, winglets, flaps and ailerons.
-- **Your own models:** STL, OBJ and GLB/glTF with their material colours, SVG outlines and `.dat` sections. Drop the file on the window.
+- **Wings:** NACA 4/5-digit sections, span, taper, sweep, twist, dihedral, winglets, flaps and ailerons. Each wing is a single
+  trapezoid from root to tip; wings of several panels along the span cannot be built.
+- **Your own models:** STL, OBJ and GLB/glTF with their material colours, SVG outlines and `.dat` sections. Drop the file on the
+  window: a model takes the place of an unchanged preset, or else stands beside the other objects; a `.dat` becomes the section of
+  the selected wing.
 - **Pictures of the flow:** shaded smoke shed from the surfaces, a bending grid of air, streamlines, surface dye, section planes,
-  surface pressure and force arrows, in three colour schemes (one is safe for colour-blind viewers).
+  surface pressure, skin friction with friction lines (the "oil flow" picture) and force arrows, in three colour schemes (one is safe for colour-blind viewers).
 - **Fast analysis (key A):** CL, CD, L/D, Cm, polars, span loading and stability of wings within seconds, from classical methods, shown
-  as plots and in 3D on the wing. This is where to look for numbers.
-- **Section editor:** nodes and Bézier handles, flap, thickness, camber, trailing edge gap and blending with another section.
+  as plots and in 3D on the wing. This is where to look for numbers. "Keep this curve" compares the polars of up to four wings.
+- **Section editor:** nodes and Bézier handles, flap, thickness, camber, trailing edge gap and blending with another section; saves `.dat`.
 - **Timeline:** key frames for objects and control surfaces; the motion is part of the simulation.
 - **Export:** polars and span loading as CSV, section polars also in the text format of XFOIL and XFLR5.
 - **Camera path and video** at 1080p60 (needs `ffmpeg`).
+- **Scene files (`.k3d`)** keep the angles, Reynolds number, real size and speed, mass, centre of gravity and camera path with the
+  objects, and undo covers all of them.
 
 ![Air bending around a sphere](docs/kure.jpg)
+
+![Skin friction lines on a sphere; blue marks flow running backwards behind the separation](docs/surtunme.jpg)
+
+![Comparing wings in the analysis window](docs/analiz.jpg)
 
 ![The fast analysis drawn on an airliner](docs/hizli-hesap.jpg)
 
@@ -74,6 +83,12 @@ Mouse: left button turns, right button pans, wheel zooms. Command line: `kutta3d
 
 There are two separate calculations, and every number on screen says which one it comes from.
 
+Each has its own Reynolds number, and both are written. Everything from the simulation is at that of the **tunnel**; the grid resolves
+up to about 330 000 for the default wing. Everything from the fast analysis is at that of the **real aircraft**: the mean chord and
+speed you enter, in air at sea level. The program starts with a model airplane for which both are 100 000 (0.15 m, 10 m/s). Where they
+differ, the Reynolds number stands beside the large numbers, and one button brings the tunnel to the real one, or to the highest that
+the grid resolves.
+
 ### Fast analysis
 
 Sections: panel method with integral boundary layers. Wings: lifting line and vortex lattice. Compared with XFLR5 6.61, which is
@@ -81,8 +96,8 @@ another program of the same kind and not an experiment:
 
 | Comparison | Difference |
 |---|---|
-| Sections, -4° to 10°, Re 1e5-3e6 (962 points) | CL 0.004, CD 2.0 % (rms) |
-| Sections, -8° to 18° (1673 points) | CL 0.019, CD 5.0 % (rms) |
+| Sections, -4° to 10°, Re 1e5-3e6 (962 points) | CL 0.004, CD 2.0% (rms) |
+| Sections, -8° to 18° (1673 points) | CL 0.019, CD 5.0% (rms) |
 | Lifting line, six wings, using XFLR5's section polars | CL within 0.0035, CD within 0.00025 |
 | Vortex lattice, rectangular NACA 2412 wing, 5° | CL 0.526 / 0.524, CD 0.0219 / 0.0214 |
 
@@ -100,12 +115,26 @@ A D3Q19 lattice-Boltzmann solver on the GPU. No constant was tuned to match a re
 | Sphere drag, Re 1e5, laminar boundary layer | 0.47 | 0.46-0.51 |
 | Sphere drag, Re 1e6, turbulent boundary layer | 0.15 | 0.08-0.10 |
 | Cube drag, Re 1e5 | 1.05 | 0.90 |
+| Skin friction of a plate, 1000 Cf at Re_x 6e5, turbulent (Schultz-Grunow), 48 / 96 cells | 3.98 | 3.92 / 4.13 |
+| The same at Re_x 600, laminar and resolved (Blasius), 48 / 96 cells | 27.1 | 28.1 / 29.8 |
+| The same at Re_x 6e4 with the laminar option, 48 / 96 cells | 2.71 | 0.72 / -0.08 |
 
 - **Lift** is a fair estimate from about 32 cells per chord.
 - **Drag** of wings comes out about twice too high, because the thin nose is not resolved. For wings in attached flow the program
   therefore shows the drag of the fast analysis.
-- The laminar sphere agrees partly because two errors cancel: too little pressure drag, too much friction.
-- **Stall** and coarse models, such as a whole airliner, are qualitative.
+- **Skin friction** of the simulation comes from its wall law. It depends on how high the first cell lies above the wall: at one
+  position it can be 30% off where the mean of four is within 10%. The laminar option is for round bodies only; on a flat plate
+  its layer separates by mistake. On wings the friction of the fast analysis is the better one.
+- The laminar sphere agrees partly because two errors cancel: too little pressure drag, too much friction. The table was measured in
+  a wide tunnel. In the program the walls are nearer and raise the value, so scenes without a wing get twice the free space of a wing:
+  the sphere then reads 0.62-0.68 (0.73 with the space of a wing) and the preset cylinder 1.07-1.14 (1.48). The number of cells and the
+  speed stay the same, with fewer cells along the body (37 instead of 65 for the sphere).
+- **Stall** is qualitative. At 40° the lift goes on falling for about 20 chord passages, and "Measurement settled" waits for that; a flow
+  that sways by itself gets an average with its spread instead.
+- **Coarse models:** a whole airliner has 16 cells per chord at 8 million cells. Below 32 cells per chord (24 along other bodies) the
+  program does not show the simulated CD and L/D and says why.
+- **Propeller:** the solver allows a tip speed of about 1.35 times the wind. At that pace no blade angle from 22° to 60° gave thrust, so
+  the preset is a windmilling propeller.
 
 Repeat the checks with `cargo run --release -p k3d-sim --example validate` and `cargo run --release -p k3d-aero --example foil_compare`.
 

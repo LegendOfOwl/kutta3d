@@ -2,21 +2,17 @@
 
 use super::{collapse_button, grouped};
 use crate::{
+    analysis::{AIR_DENSITY, same_re},
     app::{Plot, Studio},
-    engine::{LiftTrust, RELIABLE_CELLS_PER_CHORD},
+    engine::LiftTrust,
     i18n::Lang,
+    metrics::{FlowState, Steadiness},
     plots::{self, Chart, Series},
     readout::Standing,
-    theme::{self, LOG, PLAIN, SERIES, Unit},
+    theme::{self, LOG, SERIES, Unit},
 };
 use eframe::egui::*;
 use std::f32::consts::PI;
-
-/// Share of near-wall cells with reversed flow, from the 2D original.
-const SEPARATING: f32 = 0.08;
-const STALLED: f32 = 0.28;
-const AIR_DENSITY: f32 = 1.225;
-const AIR_VISCOSITY: f32 = 1.5e-5;
 
 pub fn show(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
@@ -29,6 +25,7 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
     ui.separator();
     ScrollArea::vertical().id_salt("right panel").auto_shrink([false, false]).show(ui, |ui| {
         coefficients(app, ui);
+        breakdown(app, ui);
         settling(app, ui);
         ui.separator();
         details(app, ui);
@@ -41,25 +38,28 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
 
 /// The two large numbers, each with its source. Lift is that of the simulation. Drag is that of
 /// the fast analysis where it holds (see `readout`), because the simulated drag of a wing is far
-/// too high. The other source stands small below.
+/// too high. The other source stands small below. The simulation is at the Reynolds number of the
+/// tunnel, the fast analysis at that of the real airplane: where they differ, both are written.
 fn coefficients(app: &Studio, ui: &mut Ui) {
     let l = app.lang;
     let engine = &app.engine;
     let (mean, spread) = (engine.metrics.mean, engine.metrics.fluctuation());
     let cells = engine.cells_per_chord();
+    let coarse = engine.lift_trust() == LiftTrust::Coarse;
     let (trust, trust_color) = match engine.lift_trust() {
         LiftTrust::Trend => (l.t("yaklaşık", "approx."), theme::MUTED),
         LiftTrust::Qualitative => (l.t("nitel", "qualitative"), theme::WARNING),
         LiftTrust::Coarse => (l.t("kaba", "rough"), theme::WARNING),
     };
     let lift_help = format!(
-        "{} {:.0}. {} {RELIABLE_CELLS_PER_CHORD:.0} {}",
-        l.t("Veter başına hücre:", "Cells per chord:"),
+        "{}: {:.0}. {} {:.0} {}",
+        engine.cells_name(l),
         cells,
         l.t("Kaldırma yaklaşık", "Lift is a fair estimate from about"),
+        engine.cells_needed(),
         l.t(
             "hücreden sonra kullanılabilir bir tahmindir: açıyla artışı yaklaşık %10 düşük kalır, tek bir açıdaki değer ±0,06 oynayabilir. Perdövites ve kanat dışındaki cisimler yalnızca niteldir.",
-            "cells on: its slope with angle is about 10 % low and a single angle can be off by 0.06. Stall and bodies other than wings are qualitative only.",
+            "cells on: its slope with angle is about 10% low and a single angle can be off by 0.06. Stall and bodies other than wings are qualitative only.",
         ),
     );
     // Both directions were measured against known cases; see the README.
@@ -75,24 +75,32 @@ fn coefficients(app: &Studio, ui: &mut Ui) {
         )
     } else if engine.laminar {
         l.t(
-            "Laminer yüzey akışıyla kürede Re 100 000'de varsayılan tünelde yaklaşık 0,7 okunur (deney 0,47): tünel dar kaldığı için değer büyür. Çevre payı 2 yapılırsa 0,53-0,59'a iner. Fikir verir, değer olarak kullanmayın.",
-            "With a laminar surface flow a sphere at Re 100,000 reads about 0.7 in the default tunnel (experiment 0.47), because the tunnel is narrow. With Free space at 2 it falls to 0.53-0.59. An indication, not a value.",
+            "Laminer yüzey akışıyla kürede Re 100 000'de yaklaşık 0,64 okunur (deney 0,47): tünelin duvarları değeri büyütür. Çevre payı 1 yapılırsa 0,73'e çıkar. Fikir verir, değer olarak kullanmayın.",
+            "With a laminar surface flow a sphere at Re 100 000 reads about 0.64 (experiment 0.47): the walls of the tunnel raise it. With Free space at 1 it rises to 0.73. An indication, not a value.",
         )
     } else {
         l.t(
             "Türbülanslı yüzey akışıyla kürenin sürüklemesi yaklaşık üçte bir ile yarı arası, köşeli cisimlerinki yaklaşık %15 düşük çıkar. Değer olarak kullanmayın.",
-            "With a turbulent surface flow the drag of a sphere comes out a third to a half too low, that of bodies with edges about 15 % low. Do not use it as a value.",
+            "With a turbulent surface flow the drag of a sphere comes out a third to a half too low, that of bodies with edges about 15% low. Do not use it as a value.",
         )
     };
     let simulation = l.t("simülasyon", "simulation");
     let qualitative = format!("{simulation}, {}", l.t("nitel", "qualitative"));
     let analysis = l.t("hızlı hesap", "fast analysis");
+    let (tunnel_re, real_re) = (engine.effective_re(), app.analysis.settings.re());
+    let differ = !same_re(tunnel_re, real_re);
+    // Behind the name of a source, only where the two are not at the same number.
+    let at = |re: f32| if differ { format!(", Re {}", l.short_re(re)) } else { String::new() };
     // Dimmed until the number can be trusted.
     let shade = |ready: bool| if ready { theme::TEXT } else { theme::MUTED };
     let measured = shade(engine.metrics.settled() || engine.metrics.is_moving());
     let fast = fast_values(app);
     ui.columns(2, |columns| {
-        let mut small = vec![format!("± {:.3}", spread.x)];
+        let mut small = vec![];
+        if differ && fast.is_some() {
+            small.push(format!("Re {}", l.short_re(tunnel_re)));
+        }
+        small.push(format!("± {:.3}", spread.x));
         small.extend(fast.map(|(cl, _)| format!("{analysis}: {cl:.2}")));
         let source = (format!("{simulation}, {trust}"), trust_color);
         let title = l.t("Kaldırma, CL", "Lift, CL");
@@ -102,17 +110,42 @@ fn coefficients(app: &Studio, ui: &mut Ui) {
         let (number, source, small) = match fast {
             Some((_, cd)) if app.readout.fast => (
                 (format!("{cd:.4}"), shade(!app.readout.late)),
-                (analysis.to_string(), theme::ACCENT),
+                (format!("{analysis}{}", at(real_re)), theme::ACCENT),
                 vec![format!("{qualitative}:"), format!("{:.3} ± {:.3}", mean.y, spread.y)],
+            ),
+            // Too few cells: the number would only mislead.
+            _ if coarse => (
+                ("–".into(), theme::MUTED),
+                (l.t("ızgara çok kaba", "grid too coarse").into(), theme::WARNING),
+                vec![
+                    format!("{cells:.0} {},", engine.cells_name(l)),
+                    format!("{} {:.0}", l.t("en az", "needs"), engine.cells_needed()),
+                ],
             ),
             _ => {
                 let mut small = vec![format!("± {:.3}", spread.y)];
+                if mean.y < -0.02 && (engine.metrics.settled() || engine.metrics.is_moving()) {
+                    small.push(l.t("eksi: itki", "negative: thrust").into());
+                }
                 small.extend(fast.filter(|_| !can_replace(app)).map(|(_, cd)| format!("{analysis}: {cd:.4}")));
                 ((format!("{:.2}", mean.y), measured), (qualitative, theme::WARNING), small)
             }
         };
         big_number(&mut columns[1], title, number, source, &small, drag_help);
     });
+    if coarse && !app.readout.fast {
+        let mut text = l.t(
+            "Sürükleme için hücreler çok iri: Tünel sekmesinden daha çok hücre seçin.",
+            "The cells are too large for a drag: choose more of them in the Tunnel tab.",
+        )
+        .to_string();
+        if let Some((_, cd)) = fast {
+            let name = l.t("Yalnız kanatların sürüklemesi, hızlı hesap", "Drag of the wings alone, fast analysis");
+            text += &format!("\n{name}{}: {}", at(real_re), l.digits(format!("{cd:.4}")));
+            return drop(theme::note(ui, &text));
+        }
+        theme::note(ui, &text);
+    }
     let why = match app.readout.standing {
         Standing::Bodies => l.t("Hızlı hesap yalnız kanatlarındır, gövde sayılmaz.", "The fast analysis is of the wings only, the body is not counted."),
         Standing::Stalled => l.t("Kopma açısının üstünde: hızlı hesap geçerli değil.", "Beyond stall: the fast analysis is not valid."),
@@ -121,6 +154,70 @@ fn coefficients(app: &Studio, ui: &mut Ui) {
         Standing::Absent | Standing::Moving | Standing::Good => return,
     };
     theme::note(ui, why);
+}
+
+/// Shares of the drag that stands large above: (name, coefficient, colour).
+type Shares = Vec<(&'static str, f32, Color32)>;
+
+/// What the drag is made of. For the simulation friction is that of the wall law, and all the rest
+/// counts as pressure; None while either is not a share of a drag.
+fn drag_shares(fast: Option<&k3d_aero::wing::Coefficients>, simulated: (f32, Option<[f32; 2]>), l: Lang) -> Option<Shares> {
+    let friction = (l.t("Sürtünme", "Friction"), theme::LATTICE_PROFILE);
+    let shares: Shares = match (fast, simulated) {
+        (Some(c), _) => vec![
+            (friction.0, (c.cdv - c.cdp) as f32, friction.1),
+            (l.t("Biçim", "Form"), c.cdp as f32, theme::MUTED),
+            (l.t("İndüklenen", "Induced"), c.cdi as f32, theme::LATTICE_INDUCED),
+        ],
+        (None, (cd, Some([_, rub]))) => vec![(friction.0, rub, friction.1), (l.t("Basınç", "Pressure"), cd - rub, theme::MUTED)],
+        _ => return None,
+    };
+    let whole: f32 = shares.iter().map(|s| s.1).sum();
+    (whole > 1e-5 && shares.iter().all(|s| s.1 >= -1e-3 * whole)).then_some(shares)
+}
+
+/// One bar under the coefficients.
+fn breakdown(app: &Studio, ui: &mut Ui) {
+    let l = app.lang;
+    let e = &app.engine;
+    let report = app.analysis.report.as_ref().filter(|_| app.readout.fast);
+    let fast = report.and_then(|r| r.now.as_ref()).map(|n| &n.coef);
+    if fast.is_none() && e.lift_trust() == LiftTrust::Coarse {
+        return;
+    }
+    let Some(shares) = drag_shares(fast, (e.metrics.mean.y, e.drag_parts), l) else { return };
+    let whole: f32 = shares.iter().map(|s| s.1).sum();
+    let block = ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for (name, cd, color) in &shares {
+                let text = format!("{name} {}", l.percent(100.0 * cd / whole, 0));
+                ui.label(RichText::new(text).size(12.0).color(*color));
+            }
+        });
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+        let mut x = rect.left();
+        for (_, cd, color) in &shares {
+            let width = rect.width() * (cd / whole).clamp(0.0, 1.0);
+            ui.painter().rect_filled(Rect::from_min_size(pos2(x, rect.top()), vec2((width - 1.0).max(0.0), rect.height())), 1.5, *color);
+            x += width;
+        }
+    });
+    let mut help = String::from(match fast {
+        Some(_) => l.t("Hızlı hesabın sürüklemesinin payları.", "Shares of the drag of the fast analysis."),
+        None => l.t(
+            "Simülasyon sürüklemesinin payları. Sürtünme duvar yasasından toplanır; geri kalanın hepsi basınca yazılır, kaba ızgaranın eklediği yapay direnç de bunun içindedir.",
+            "Shares of the simulated drag. Friction is summed from the wall law; all the rest counts as pressure, with the artificial drag that the coarse grid adds.",
+        ),
+    });
+    for (name, cd, _) in &shares {
+        help += &format!("\n{name}: {cd:.4}");
+    }
+    if let (None, Some([pressure, _])) = (fast, e.drag_parts) {
+        help += &format!("\n{}: {pressure:.4}", l.t("Yalnız yüzey basıncından", "From the pressure on the walls alone"));
+    }
+    block.response.on_hover_text(l.digits(help));
 }
 
 /// The analysis is about to take over the large number.
@@ -140,10 +237,10 @@ fn big_number(ui: &mut Ui, title: &str, number: (String, Color32), source: (Stri
     let block = ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(RichText::new(title).size(13.0).color(theme::MUTED));
-        ui.label(RichText::new(number.0).size(30.0).color(number.1));
+        ui.label(RichText::new(theme::digits(ui.ctx(), number.0)).size(30.0).color(number.1));
         ui.label(RichText::new(source.0).size(12.0).color(source.1));
         for line in small {
-            ui.label(RichText::new(line).size(12.0).color(theme::MUTED));
+            ui.label(RichText::new(theme::digits(ui.ctx(), line)).size(12.0).color(theme::MUTED));
         }
     });
     block.response.on_hover_text(help);
@@ -154,13 +251,19 @@ fn settling(app: &Studio, ui: &mut Ui) {
     let l = app.lang;
     let m = &app.engine.metrics;
     let text = if m.is_moving() {
-        l.t("Model hareketli, değerler anlık ortalama", "The model is moving, values follow it")
-    } else if m.settled() {
-        l.t("Ölçüm dengede", "Measurement settled")
+        l.t("Model hareketli, değerler anlık ortalama", "The model is moving, values follow it").to_string()
     } else {
-        l.t("Akış dengeleniyor…", "Flow is settling…")
+        match m.steadiness() {
+            Steadiness::Steady => l.t("Ölçüm dengede", "Measurement settled").into(),
+            Steadiness::Fluctuating => {
+                let (mean, spread) = (m.mean, m.fluctuation());
+                let name = l.t("Akış dalgalanıyor. Ortalama:", "The flow keeps fluctuating. Average:");
+                l.digits(format!("{name} CL {:.2} ± {:.2}", mean.x, spread.x))
+            }
+            Steadiness::Settling => l.t("Akış dengeleniyor…", "Flow is settling…").into(),
+        }
     };
-    theme::note(ui, text);
+    theme::note(ui, &text);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
     if !m.is_moving() && !m.settled() {
         ui.painter().rect_filled(rect, 1.5, theme::RULE);
@@ -173,22 +276,33 @@ fn details(app: &Studio, ui: &mut Ui) {
     let l = app.lang;
     let m = app.engine.metrics.mean;
     let is_wing = app.engine.reference.is_some_and(|r| r.is_wing);
-    let quotient = |cl: f32, cd: f32| if cd.abs() > 1e-4 { format!("{:.1}", cl / cd) } else { "–".into() };
+    // Adding zero turns -0 into 0.
+    let quotient = |cl: f32, cd: f32| if cd.abs() > 1e-4 { format!("{:.1}", (cl / cd * 10.0).round() / 10.0 + 0.0) } else { "–".into() };
     if let (true, Some((cl, cd))) = (app.readout.fast, fast_values(app)) {
         theme::row(ui, l.t("L/D, hızlı hesap", "L/D, fast analysis"), quotient(cl as f32, cd as f32)).on_hover_text(l.t(
             "Kaldırma da sürükleme de hızlı hesaptan; yukarıdaki iki büyük sayının oranı değildir.",
             "Both lift and drag are those of the fast analysis; this is not the ratio of the two large numbers above.",
         ));
+    } else if app.engine.lift_trust() == LiftTrust::Coarse {
+        theme::row(ui, "L/D", "–").on_hover_text(l.t("Bu ızgarada sürükleme gösterilecek kadar bilinmiyor.", "On this grid the drag is not known well enough to be shown."));
     } else {
         theme::row(ui, l.t("L/D, simülasyon (nitel)", "L/D, simulation (qualitative)"), quotient(m.x, m.y)).on_hover_text(l.t(
             "Simülasyonda sürükleme doğru çıkmadığı için bu değer yalnızca niteldir.",
             "The simulated drag is not accurate, so this is qualitative only.",
         ));
     }
-    theme::row(ui, l.t("Yunuslama momenti, Cm", "Pitching moment, Cm"), format!("{:+.3}", m.z)).on_hover_text(l.t(
-        "Simülasyondan. Ortalama veterin çeyrek noktasına göre, burun yukarı pozitif.",
-        "From the simulation. About the quarter point of the mean chord, nose up is positive.",
-    ));
+    let about = if is_wing {
+        l.t(
+            "Simülasyondan. Ortalama veterin çeyrek noktasına göre, burun yukarı pozitif.",
+            "From the simulation. About the quarter point of the mean chord, nose up is positive.",
+        )
+    } else {
+        l.t(
+            "Simülasyondan. Modelin ortasına göre, dönen cisimde dönme ekseninin üstünde; burun yukarı pozitif.",
+            "From the simulation. About the middle of the model, for a spinning body on its axis; nose up is positive.",
+        )
+    };
+    theme::row(ui, l.t("Yunuslama momenti, Cm", "Pitching moment, Cm"), format!("{:+.3}", (m.z * 1000.0).round() / 1000.0 + 0.0)).on_hover_text(about);
     if is_wing {
         theme::row(ui, l.t("Basınç merkezi", "Centre of pressure"), pressure_center(m.x, m.z, l))
             .on_hover_text(l.t("Ortalama veterin hücum kenarından", "From the leading edge of the mean chord"));
@@ -201,19 +315,16 @@ fn details(app: &Studio, ui: &mut Ui) {
         }
     }
     if is_wing {
-        flow_state(ui, m.w, l);
+        flow_state(ui, app.engine.metrics.flow, l);
     }
 }
 
-/// From the share of near-wall cells with reversed flow. The limits come from the 2D original and
-/// mean something for wings only: a blunt body always has a dead zone behind it.
-fn flow_state(ui: &mut Ui, reversed: f32, l: Lang) {
-    let (state, color) = if reversed >= STALLED {
-        (l.t("Perdövites", "Stalled"), theme::WARNING)
-    } else if reversed >= SEPARATING {
-        (l.t("Kopma başlıyor", "Separating"), theme::TEXT)
-    } else {
-        (l.t("Tutunmuş", "Attached"), theme::TEXT)
+/// Means something for wings only: a blunt body always has a dead zone behind it.
+fn flow_state(ui: &mut Ui, state: FlowState, l: Lang) {
+    let (state, color) = match state {
+        FlowState::Stalled => (l.t("Perdövites", "Stalled"), theme::WARNING),
+        FlowState::Separating => (l.t("Kopma başlıyor", "Separating"), theme::TEXT),
+        FlowState::Attached => (l.t("Tutunmuş", "Attached"), theme::TEXT),
     };
     let row = ui.horizontal(|ui| {
         ui.label(l.t("Akış durumu", "Flow state"));
@@ -354,34 +465,60 @@ fn sweep_button(app: &mut Studio, ui: &mut Ui) {
     });
 }
 
+/// The Reynolds number of the tunnel and that of the real thing, and one button to bring the
+/// tunnel to it.
 fn reynolds(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
-    let simulated = app.engine.effective_re();
-    theme::row(ui, l.t("Etkin Re", "Effective Re"), grouped(simulated));
-    if simulated < app.engine.re * 0.98 {
-        theme::row(ui, l.t("İstenen Re", "Requested Re"), grouped(app.engine.re));
+    let (tunnel, real) = (app.engine.effective_re(), app.analysis.settings.re());
+    theme::row(ui, l.t("Tünelin Re sayısı", "Re of the tunnel"), grouped(tunnel)).on_hover_text(l.t(
+        "Akış simülasyonunun Reynolds sayısı. Simülasyondan gelen her değer bu sayıdadır.",
+        "Reynolds number of the flow simulation. Every value of the simulation is at this number.",
+    ));
+    let name = if is_wing(app) { l.t("Gerçek uçağın Re sayısı", "Re of the real aircraft") } else { l.t("Gerçek boyutta Re", "Re at full size") };
+    theme::row(ui, name, grouped(real)).on_hover_text(l.t(
+        "Gerçek veter ve hızdan. Hızlı hesabın her değeri bu sayıdadır.",
+        "From the real chord and speed. Every value of the fast analysis is at this number.",
+    ));
+    if app.engine.re_limited() {
+        let text = l.t("Izgara en çok bu Re'yi çözebiliyor; istenen", "The grid resolves no more than this Re; asked for");
+        theme::note(ui, &format!("{text} {}.", l.short_re(app.engine.re)));
     }
-    let title = l.t("Gerçek ölçek", "Real scale");
+    let wanted = real.clamp(50.0, 1.0e7);
+    if !same_re(app.engine.re, wanted) && theme::button(ui, l.t("Tüneli gerçek Re'ye getir", "Bring the tunnel to the real Re")).clicked() {
+        app.engine.re = wanted;
+        app.flow_conditions_changed();
+    }
+    let title = l.t("Gerçek boyut ve hız", "Real size and speed");
     theme::foldout(ui, title, |ui| {
-        let metres = Unit { suffix: " m", ..LOG };
-        theme::slider(ui, l.t("Ortalama veter", "Mean chord"), &mut app.real_scale.chord_m, 0.01..=10.0, metres);
-        let speed = Unit { suffix: " m/s", decimals: 1, ..PLAIN };
-        theme::slider(ui, l.t("Rüzgâr", "Wind"), &mut app.real_scale.wind_m_s, 0.5..=100.0, speed);
-        let (chord, wind) = (app.real_scale.chord_m, app.real_scale.wind_m_s);
-        let real_re = wind * chord / AIR_VISCOSITY;
-        theme::row(ui, l.t("Gerçek Re", "Real Re"), grouped(real_re));
+        real_size(app, ui);
+        let s = app.analysis.settings;
         if let Some(r) = app.engine.reference {
-            let area = r.area * (chord / r.chord).powi(2);
-            let newtons = 0.5 * AIR_DENSITY * wind * wind * area * app.engine.metrics.mean.x;
-            theme::row(ui, l.t("Kaldırma, aynı CL ile", "Lift at the same CL"), newtons_text(newtons))
+            let area = r.area * (s.chord_m / r.chord).powi(2);
+            let newtons = 0.5 * AIR_DENSITY * s.speed.powi(2) * area * app.engine.metrics.mean.x;
+            theme::row(ui, l.t("Kaldırma, simülasyon", "Lift, simulation"), newtons_text(newtons))
                 .on_hover_text(l.t("Simülasyonun CL değeriyle", "With the CL of the simulation"));
         }
-        if theme::button(ui, l.t("Bu Re ile hesapla", "Simulate this Re")).clicked() {
-            app.engine.re = real_re.clamp(50.0, 1.0e7);
-            app.flow_conditions_changed();
-        }
-        theme::note(ui, l.t("Deniz seviyesi, 15 °C hava", "Air at sea level, 15 °C"));
+        theme::note(ui, l.t("Deniz seviyesinde hava", "Air at sea level"));
     });
+}
+
+fn is_wing(app: &Studio) -> bool {
+    app.engine.reference.is_some_and(|r| r.is_wing)
+}
+
+/// Chord and speed of the real aircraft, the only place where they are kept, and the span that
+/// follows. Also in the analysis window.
+pub fn real_size(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    let wing = is_wing(app);
+    let s = &mut app.analysis.settings;
+    let name = if wing { l.t("Ort. veter", "Mean chord") } else { l.t("Uzunluk", "Length") };
+    theme::slider(ui, name, &mut s.chord_m, 0.05..=10.0, Unit { suffix: " m", ..LOG });
+    theme::slider(ui, l.t("Hız", "Speed"), &mut s.speed, 2.0..=150.0, Unit { suffix: " m/s", decimals: 1, logarithmic: true });
+    if let Some(r) = app.engine.reference.filter(|r| r.is_wing) {
+        let metres = s.chord_m / r.chord;
+        theme::row(ui, l.t("Açıklık", "Span"), format!("{:.2} m", r.span * metres));
+    }
 }
 
 fn newtons_text(newtons: f32) -> String {
@@ -404,6 +541,22 @@ mod tests {
         assert_eq!(pressure_center(0.5, 0.1255, Lang::Turkish), "%0");
         for (cl, cm) in [(0.0, 0.0), (0.04, -0.01), (-0.04, 0.0), (0.1, -0.2), (0.1, 0.2), (f32::NAN, 0.0)] {
             assert_eq!(pressure_center(cl, cm, Lang::Turkish), "–", "{cl} {cm}");
+        }
+    }
+
+    #[test]
+    fn the_shares_add_up_to_the_drag() {
+        let shares = |fast, simulated| drag_shares(fast, simulated, Lang::English);
+        let wing = k3d_aero::wing::Coefficients { cdi: 0.010, cdv: 0.008, cdp: 0.002, cd: 0.018, ..Default::default() };
+        let s = shares(Some(&wing), (0.05, Some([0.02, 0.01]))).unwrap();
+        assert_eq!(s.iter().map(|s| s.0).collect::<Vec<_>>(), ["Friction", "Form", "Induced"]);
+        assert!((s.iter().map(|s| s.1).sum::<f32>() - 0.018).abs() < 1e-6 && (s[0].1 - 0.006).abs() < 1e-6);
+        // A car: what is not friction is pressure, whatever the integral over the walls says.
+        let s = shares(None, (0.4, Some([0.27, 0.04]))).unwrap();
+        assert!(s.len() == 2 && (s[0].1 - 0.04).abs() < 1e-6 && (s[1].1 - 0.36).abs() < 1e-6);
+        // Nothing to divide: no friction yet, a drag below it, thrust, a broken flow.
+        for simulated in [(0.4, None), (0.03, Some([0.0, 0.04])), (-0.1, Some([0.0, 0.04])), (f32::NAN, Some([0.0, 0.04]))] {
+            assert!(shares(None, simulated).is_none(), "{simulated:?}");
         }
     }
 

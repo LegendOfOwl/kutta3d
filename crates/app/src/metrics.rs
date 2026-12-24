@@ -25,6 +25,58 @@ const AFTER_CHANGE: Transient = Transient { skip: 1.0, settle: 3.0 };
 /// Uniform flow at the start: the starting vortex has to leave first.
 const AFTER_RESET: Transient = Transient { skip: 2.0, settle: 5.0 };
 
+/// Newest stretch of flow time, chord passages, in which drift and scatter are measured.
+const STRETCH: f64 = 6.0;
+/// Changes of CL and CD from the first to the second half of a full stretch that count as none:
+/// absolute, and as a share of the coefficient. The larger one holds.
+const DRIFT: ([f32; 2], f32) = ([0.015, 0.008], 0.02);
+/// Halves of a swaying flow differ by chance: only a change of more than this many standard
+/// deviations is a drift.
+const CHANCE: f32 = 0.9;
+/// Standard deviations from which the flow is called unsteady, likewise.
+const SCATTER: ([f32; 2], f32) = ([0.03, 0.02], 0.06);
+/// Once a verdict is out it takes this much more to change it.
+const STAY: f32 = 1.6;
+/// A flow that sways this long, chord passages after the change, is judged by its average.
+const LONG: f64 = 10.0;
+/// After this long nothing counts as a drift any more.
+const PATIENCE: f64 = 30.0;
+
+/// What the averages are worth.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Steadiness {
+    /// Still on its way after a change.
+    #[default]
+    Settling,
+    Steady,
+    /// It will not come to rest; the average over a long time is all there is.
+    Fluctuating,
+}
+
+/// From the share of near-wall cells with reversed flow.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FlowState {
+    #[default]
+    Attached,
+    Separating,
+    Stalled,
+}
+
+impl FlowState {
+    /// Limits from the 2D original. Back again only well below them, or a flow at the limit would
+    /// have two names in turn.
+    fn follow(self, reversed: f32) -> Self {
+        let limit = |state: FlowState, on: f32, off: f32| if self as u8 >= state as u8 { off } else { on };
+        if reversed >= limit(FlowState::Stalled, 0.28, 0.20) {
+            FlowState::Stalled
+        } else if reversed >= limit(FlowState::Separating, 0.08, 0.05) {
+            FlowState::Separating
+        } else {
+            FlowState::Attached
+        }
+    }
+}
+
 /// Coefficients in the order CL, CD, Cm (nose up), share of near-wall cells with reversed flow.
 pub type Coefficients = Vec4;
 
@@ -49,12 +101,19 @@ pub struct Metrics {
     period: f64,
     /// (dt, value) of the samples in that mean, oldest first.
     window: VecDeque<(f64, Vec4)>,
+    /// The same of the newest `STRETCH`, for drift and scatter.
+    stretch: VecDeque<(f64, Vec4)>,
+    steadiness: Steadiness,
+    pub flow: FlowState,
     has_data: bool,
     moving: bool,
     /// (time, CL, CD) of the running average.
     pub history: VecDeque<[f32; 3]>,
     /// Settled values per whole degree of angle of attack.
     pub polar: BTreeMap<i32, PolarPoint>,
+    /// Every sample, for the tests that replay them.
+    #[cfg(test)]
+    pub recorded: Vec<(f64, Vec4)>,
 }
 
 impl Default for Metrics {
@@ -67,10 +126,15 @@ impl Default for Metrics {
             transient: AFTER_RESET,
             period: 0.0,
             window: VecDeque::new(),
+            stretch: VecDeque::new(),
+            steadiness: Steadiness::Settling,
+            flow: FlowState::Attached,
             has_data: false,
             moving: false,
             history: VecDeque::new(),
             polar: BTreeMap::new(),
+            #[cfg(test)]
+            recorded: vec![],
         }
     }
 }
@@ -107,6 +171,8 @@ impl Metrics {
         };
         self.changed_at = self.time;
         self.has_data = false;
+        self.stretch.clear();
+        self.steadiness = Steadiness::Settling;
     }
 
     /// Tell whether the model is moving by itself; a moving model never settles.
@@ -125,13 +191,68 @@ impl Metrics {
         self.moving
     }
 
+    /// The averages say something: the flow is steady, or it has been watched for long enough.
     pub fn settled(&self) -> bool {
-        self.has_data && !self.moving && self.age() >= self.settle()
+        self.steadiness() != Steadiness::Settling
     }
 
-    /// 0..1, how much of the settling time has passed.
+    pub fn steadiness(&self) -> Steadiness {
+        if self.has_data && !self.moving { self.steadiness } else { Steadiness::Settling }
+    }
+
+    /// 0..1, how much of the settling time has passed. Never full while the flow still drifts.
     pub fn settling_progress(&self) -> f32 {
-        (self.age() / self.settle()).clamp(0.0, 1.0) as f32
+        (self.age() / self.settle()).clamp(0.0, 0.95) as f32
+    }
+
+    /// Neither the time since a change nor the size of the fluctuation alone says whether an
+    /// average is good: a stalled wing sways for ever, and its lift may still be falling.
+    fn judge(&self) -> Steadiness {
+        if !self.has_data || self.moving || self.age() < self.settle() {
+            return Steadiness::Settling;
+        }
+        // Averaged over one whole period of wandering bodies, the sway is no drift.
+        if self.period > 0.0 {
+            return Steadiness::Steady;
+        }
+        let length: f64 = self.stretch.iter().map(|s| s.0).sum();
+        let (mut sums, mut times, mut passed) = ([Vec4::ZERO; 2], [0.0f64; 2], 0.0);
+        for (dt, v) in &self.stretch {
+            let half = usize::from(passed + 0.5 * dt > 0.5 * length);
+            (sums[half], times[half], passed) = (sums[half] + *v * *dt as f32, times[half] + dt, passed + dt);
+        }
+        if times.contains(&0.0) {
+            return Steadiness::Settling;
+        }
+        let means = [0, 1].map(|i| sums[i] / times[i] as f32);
+        let mut variance = Vec4::ZERO;
+        passed = 0.0;
+        for (dt, v) in &self.stretch {
+            let half = usize::from(passed + 0.5 * dt > 0.5 * length);
+            variance += (*v - means[half]) * (*v - means[half]) * (dt / length) as f32;
+            passed += dt;
+        }
+        let whole = 0.5 * (means[0] + means[1]);
+        let (change, sway) = ((means[1] - means[0]).abs(), variance.powf(0.5));
+        // About the mean of the whole stretch, with the change from one half to the other in it.
+        let scatter = (variance + 0.25 * change * change).powf(0.5);
+        // The larger one of CL and CD, in units of what is allowed.
+        let worst = |v: &dyn Fn(usize) -> f32, (least, share): ([f32; 2], f32)| {
+            (0..2).map(|i| v(i) / least[i].max(share * whole[i].abs())).fold(0.0, f32::max)
+        };
+        // A shorter stretch shows less of the same drift.
+        let grown = (STRETCH / length) as f32;
+        let drift = worst(&|i| if change[i] > CHANCE * sway[i] { change[i] * grown } else { 0.0 }, DRIFT);
+        let scatter = worst(&|i| scatter[i], SCATTER);
+        match self.steadiness {
+            Steadiness::Settling if drift > 1.0 && self.age() < PATIENCE => Steadiness::Settling,
+            Steadiness::Settling if scatter < 1.0 => Steadiness::Steady,
+            Steadiness::Settling if self.age() < LONG => Steadiness::Settling,
+            // Nothing was touched since: what moves now, moves by itself.
+            Steadiness::Steady if scatter < STAY => Steadiness::Steady,
+            Steadiness::Fluctuating if scatter < 1.0 / STAY => Steadiness::Steady,
+            _ => Steadiness::Fluctuating,
+        }
     }
 
     /// Standard deviation of the samples around the running average.
@@ -145,6 +266,8 @@ impl Metrics {
             return 0.0;
         }
         self.time += dt;
+        #[cfg(test)]
+        self.recorded.push((dt, value));
         let mut weight = self.weight(dt);
         let first_averaged = self.age() >= self.transient.skip && self.age() - dt < self.transient.skip;
         if !self.has_data || first_averaged {
@@ -160,6 +283,15 @@ impl Metrics {
             let delta = value - self.mean;
             self.mean += weight * delta;
             self.variance = (1.0 - weight) * (self.variance + weight * delta * delta);
+        }
+        self.flow = self.flow.follow(self.mean.w);
+        if self.age() >= self.transient.skip {
+            self.stretch.push_back((dt, value));
+            // Early on not back to the time right after the change.
+            while self.stretch.iter().map(|s| s.0).sum::<f64>() > STRETCH.min(0.5 * self.age()) {
+                self.stretch.pop_front();
+            }
+            self.steadiness = self.judge();
         }
         self.record_history();
         if self.settled() && (alpha_deg - alpha_deg.round()).abs() < 0.05 {
@@ -431,6 +563,80 @@ mod tests {
         m.set_moving(false);
         feed(&mut m, 0.4, 0.05, 3.1, 5.0);
         assert!(m.settled());
+    }
+
+    /// Loads of real flows, recorded by `record_histories` in engine_checks.rs: (time, verdict,
+    /// CL) after every sample, and the final CL averaged over the last 6 passages.
+    fn replay(text: &str, after_reset: bool) -> (Vec<(f64, Steadiness, f32)>, f32, Metrics) {
+        let mut m = Metrics::default();
+        if !after_reset {
+            m.time = 50.0;
+            m.invalidate();
+        }
+        let start = m.time;
+        let mut raw = vec![];
+        let mut verdicts = vec![];
+        for line in text.lines() {
+            let v: Vec<f64> = line.split(' ').map(|v| v.parse().unwrap()).collect();
+            m.sample(Vec4::new(v[1] as f32, v[2] as f32, v[3] as f32, v[4] as f32), v[0], 6.0);
+            raw.push((v[0], v[1] as f32));
+            verdicts.push((m.time - start, m.steadiness(), m.mean.x));
+        }
+        let (mut time, mut sum) = (0.0, 0.0);
+        for (dt, cl) in raw.iter().rev() {
+            if time > 6.0 {
+                break;
+            }
+            (time, sum) = (time + dt, sum + f64::from(*cl) * dt);
+        }
+        (verdicts, (sum / time) as f32, m)
+    }
+
+    #[test]
+    fn verdicts_on_recorded_flows() {
+        use Steadiness::*;
+        let flows = [
+            ("wing at 6 degrees", include_str!("../tests/data/flow/wing_6.txt"), true, Steady, 8.0, 0.02),
+            ("after a sweep that was stopped", include_str!("../tests/data/flow/after_sweep.txt"), false, Steady, 8.0, 0.03),
+            ("wing at 40 degrees", include_str!("../tests/data/flow/wing_40.txt"), false, Steady, 30.0, 0.06),
+            ("wing at 16 degrees", include_str!("../tests/data/flow/wing_16.txt"), false, Steady, 20.0, 0.04),
+            ("sphere", include_str!("../tests/data/flow/sphere.txt"), true, Fluctuating, 20.0, f32::MAX),
+            ("car", include_str!("../tests/data/flow/car.txt"), true, Steady, 20.0, f32::MAX),
+        ];
+        let mut wrong = vec![];
+        for (name, text, after_reset, wanted, latest, tolerance) in flows {
+            let (verdicts, last, m) = replay(text, after_reset);
+            let first = verdicts.iter().find(|v| v.1 != Settling).copied();
+            let mut changes: Vec<String> = vec![];
+            for w in verdicts.windows(2).filter(|w| w[0].1 != w[1].1) {
+                changes.push(format!("{:.1} {:?} CL {:.3}", w[1].0, w[1].1, w[1].2));
+            }
+            println!("{name}: final CL {last:.3}, flow {:?}: {changes:?}", m.flow);
+            let good = first.is_some_and(|(t, _, cl)| t <= latest && ((cl - last) / last).abs() <= tolerance)
+                && verdicts.last().unwrap().1 == wanted
+                && changes.len() <= 2;
+            if !good {
+                wrong.push(name);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn the_flow_state_does_not_flicker_at_its_limit() {
+        let mut state = FlowState::Attached;
+        let mut changes = 0;
+        for i in 0..200 {
+            let next = state.follow(0.28 + if i % 2 == 0 { 0.03 } else { -0.03 });
+            changes += usize::from(next != state);
+            state = next;
+        }
+        assert_eq!((state, changes), (FlowState::Stalled, 1));
+        // The wing at 40 degrees, whose readout used to change its word again and again.
+        let (_, _, m) = replay(include_str!("../tests/data/flow/wing_40.txt"), false);
+        assert_eq!(m.flow, FlowState::Stalled);
+        assert_eq!(FlowState::Stalled.follow(0.1), FlowState::Separating);
+        assert_eq!(FlowState::Separating.follow(0.0), FlowState::Attached);
     }
 
     /// Step counts of a GPU with a fixed cost per step, after the start.
