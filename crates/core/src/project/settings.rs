@@ -27,6 +27,21 @@ pub struct Settings {
     pub maximized: bool,
     /// Layers for blunt bodies and for wings.
     pub looks: [Option<ViewSettings>; 2],
+    /// Files opened or saved last, the newest first.
+    pub recent: Vec<PathBuf>,
+    /// Headings that the user left open.
+    pub open: Vec<String>,
+}
+
+/// So many files are remembered.
+const RECENT: usize = 8;
+
+/// Put a file in front of the others.
+pub fn note_recent(recent: &mut Vec<PathBuf>, path: &Path) {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    recent.retain(|p| *p != path);
+    recent.insert(0, path);
+    recent.truncate(RECENT);
 }
 
 impl Settings {
@@ -57,6 +72,8 @@ impl Settings {
             window: field(&all, "window").filter(size_is_sane),
             maximized: field(&all, "maximized").unwrap_or(false),
             looks: ["body_layers_3", "wing_layers_3"].map(|name| field(&all, name).filter(is_finite)),
+            recent: field(&all, "recent").map(|r: Vec<PathBuf>| r.into_iter().take(RECENT).collect()).unwrap_or_default(),
+            open: field(&all, "open").unwrap_or_default(),
         }
     }
 
@@ -73,6 +90,9 @@ impl Settings {
             // Renamed when the defaults changed, so that the old ones do not stick.
             "body_layers_3": self.looks[0],
             "wing_layers_3": self.looks[1],
+            // A path that is no text is not worth a failure.
+            "recent": self.recent.iter().filter_map(|p| p.to_str()).collect::<Vec<_>>(),
+            "open": self.open,
         });
         files::write_atomically(path, format!("{all:#}").as_bytes())
     }
@@ -114,6 +134,8 @@ mod tests {
             window: Some([1300.0, 800.0]),
             maximized: true,
             looks: [None, Some(view)],
+            recent: vec![folder.join("uçak.k3d")],
+            open: vec!["tunnel".into()],
         };
         settings.write(&path).unwrap();
         settings.write(&path).unwrap(); // overwrites
@@ -132,6 +154,17 @@ mod tests {
             assert_eq!(Settings::read(&path), Settings::default());
         }
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_newest_file_comes_first_and_once() {
+        let mut recent = vec![];
+        let folder = std::env::temp_dir();
+        for i in 0..12 {
+            note_recent(&mut recent, &folder.join(format!("{}.k3d", i % 10)));
+        }
+        assert_eq!(recent.len(), RECENT);
+        assert_eq!(recent[..3], ["1.k3d", "0.k3d", "9.k3d"].map(|n| folder.join(n)));
     }
 
     #[test]

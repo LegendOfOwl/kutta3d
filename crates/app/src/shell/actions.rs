@@ -1,6 +1,7 @@
 //! Everything the panels, shortcuts and scripts can ask the application to do.
 
 use crate::{
+    areas,
     panels::section_editor::SectionEditor,
     shell::{
         app::{Plot, Replace, Studio, Sweep},
@@ -20,6 +21,7 @@ use k3d_core::{
         history::History,
         keys,
         section::{self, Section},
+        settings,
         setup::{self, ALPHA_LIMIT, Extras, SPEED_RANGE},
     },
     text::Message,
@@ -155,7 +157,13 @@ impl Studio {
 
     pub fn add_objects(&mut self, objects: Vec<Object>) {
         let first = self.scene().objects.len();
-        self.edit(Edit::Shape, |s| s.objects.extend(objects));
+        self.edit(Edit::Shape, |s| {
+            // Without a loop there is no time in which something could turn.
+            if let (true, Some(o)) = (s.loop_len <= 0.0, objects.iter().find(|o| o.spin != 0.0)) {
+                s.loop_len = 1.0 / o.spin.abs().max(0.05);
+            }
+            s.objects.extend(objects);
+        });
         self.select(Some(first));
     }
 
@@ -422,6 +430,15 @@ impl Studio {
         self.history.is_dirty() && !(self.file.is_none() && self.history.only_turned())
     }
 
+    /// From the start screen or the list of scenes. One that is there already and untouched is only shown.
+    pub fn open_preset(&mut self, name: &str) {
+        if self.panels.start && self.file.is_none() && !self.history.is_dirty() && self.scene().name == name {
+            self.panels.start = false;
+        } else {
+            self.replace_scene(Replace::Preset(name.into()));
+        }
+    }
+
     /// Load or quit, after asking about unsaved changes.
     pub fn replace_scene(&mut self, with: Replace) {
         if self.has_work_to_lose() {
@@ -454,6 +471,7 @@ impl Studio {
             (s.chord_m, s.speed, s.mass) = (left.real_chord, left.real_speed, left.mass);
         }
         let scene = Arc::new(scene);
+        self.panels.start = false;
         self.file = file;
         self.section_editor = None;
         self.station = None;
@@ -483,7 +501,7 @@ impl Studio {
         self.engine.metrics.polar.clear();
         self.engine.rotors.kept.retain(|_| scene.main_rotor().is_some());
         self.panels.timeline |= scene.objects.iter().any(|o| !o.keys.is_empty());
-        self.select((!scene.objects.is_empty()).then_some(0));
+        self.select(areas::first_object(&scene));
         self.engine.request(scene, Change::Scene);
     }
 
@@ -518,6 +536,7 @@ impl Studio {
         self.note_setup();
         match files::save(self.scene(), &self.extras(), &path) {
             Ok(()) => {
+                settings::note_recent(&mut self.recent, &path);
                 self.file = Some(path);
                 self.history.mark_saved();
                 true

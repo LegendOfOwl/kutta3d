@@ -5,7 +5,8 @@ use crate::{
     shell::{
         actions::Edit,
         app::Studio,
-        theme::{self, PLAIN},
+        gizmo::Tool,
+        theme::{self, DEGREES, PLAIN, Unit},
     },
 };
 use k3d_core::{
@@ -24,18 +25,56 @@ pub fn show(app: &mut Studio, ui: &mut Ui, index: usize) {
     // then go through the undo history.
     let scene = app.history.scene.clone();
     let object = &scene.objects[index];
-    identity(app, ui, index, object);
     if !areas::fields(app, ui, index, object) {
         section_row(app, ui, object);
         let mut shape = object.shape.clone();
         if shape_fields(&mut shape, ui, app.lang) {
             app.edit(Edit::Shape, |s| s.objects[index].shape = shape);
         }
+        if matches!(object.shape, Body::Windmill { .. }) {
+            spin(app, ui, index, object.spin);
+            theme::note(ui, app.lang.t(
+                "Palları akışın içinde gerçekten döner: iz ve uç girdapları için. Çözücü yalnız yavaş dönüşe izin verir (uç hızı rüzgârın yaklaşık 1,35 katı), bu yüzden itki üretmez. İtki ve güç için Pervane'yi kullanın.",
+                "Its blades really turn in the flow: for the wake and the tip vortices. The solver allows only a slow turn (tip speed about 1.35 times the wind), so it gives no thrust. For thrust and power use Propeller.",
+            ));
+        }
     }
-    pose(app, ui, object);
-    if object.spin != 0.0 && areas::may_spin(&object.shape) {
-        spin(app, ui, index, object.spin);
+}
+
+/// Below headings: what the shape has besides, name and place.
+pub fn more(app: &mut Studio, ui: &mut Ui, index: usize) {
+    let l = app.lang;
+    let scene = app.history.scene.clone();
+    let object = &scene.objects[index];
+    areas::more_fields(app, ui, index, object);
+    // Another object may be chosen by now.
+    let Some(object) = app.scene().objects.get(index).cloned() else { return };
+    if theme::fold(ui, &mut app.open, "place", l.t("Konum ve yön", "Position and rotation"), l.t("Taşı, döndür, ad, renk", "Move, rotate, name, colour")) {
+        identity(app, ui, index, &object);
+        tools(app, ui);
+        pose(app, ui, &object);
+        if object.spin != 0.0 && areas::may_spin(&object.shape) && !matches!(object.shape, Body::Windmill { .. }) {
+            spin(app, ui, index, object.spin);
+        }
     }
+}
+
+/// What the mouse does with the object in the picture.
+fn tools(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (tool, text, key) in [
+            (Tool::Select, l.t("Seç", "Select"), "Esc"),
+            (Tool::Move, l.t("Taşı", "Move"), "W"),
+            (Tool::Rotate, l.t("Döndür", "Rotate"), "E"),
+            (Tool::Scale, l.t("Ölçekle", "Scale"), "R"),
+        ] {
+            if theme::toggle(ui, app.tool == tool, text).on_hover_text(key).clicked() {
+                app.tool = tool;
+            }
+        }
+    });
 }
 
 fn identity(app: &mut Studio, ui: &mut Ui, index: usize, object: &Object) {
@@ -131,6 +170,22 @@ fn shape_fields(shape: &mut Body, ui: &mut Ui, l: Lang) -> bool {
                 (l.t("Kuyruk payı", "Tail share"), tail, 0.05..=0.8, PLAIN),
             ],
         ),
+        Body::Windmill { diameter: d, blades, chord, pitch_deg, hub } => {
+            let mut count = *blades as f32;
+            let whole = Unit { decimals: 0, ..PLAIN };
+            let changed = theme::sliders(
+                ui,
+                vec![
+                    (diameter, d, 0.2..=6.0, PLAIN),
+                    (l.t("Pal sayısı", "Blades"), &mut count, 1.0..=8.0, whole),
+                    (l.t("Pal veteri", "Blade chord"), chord, 0.05..=1.0, PLAIN),
+                    (l.t("Hatve açısı", "Pitch angle"), pitch_deg, 0.0..=60.0, DEGREES),
+                    (l.t("Göbek çapı", "Hub diameter"), hub, 0.05..=1.5, PLAIN),
+                ],
+            );
+            *blades = count.round() as u32;
+            changed
+        }
         Body::Model { size, up_z, shell, .. } => {
             let mut changed = theme::sliders(ui, vec![(l.t("Boyut", "Size"), size, 0.1..=12.0, PLAIN)]);
             changed |= ui.checkbox(up_z, l.t("Dosyada z yukarı", "z is up in the file")).changed();
@@ -145,17 +200,14 @@ fn shape_fields(shape: &mut Body, ui: &mut Ui, l: Lang) -> bool {
 
 fn pose(app: &mut Studio, ui: &mut Ui, object: &Object) {
     let l = app.lang;
-    let title = l.t("Konum ve yön", "Position and rotation");
-    theme::foldout(ui, title, |ui| {
-        let (mut pose, angles) = object.pose_at(app.engine.playhead);
-        let old = pose;
-        vector_row(ui, l.t("Konum", "Position"), pose.pos.as_mut(), 0.01, FARTHEST, "");
-        vector_row(ui, l.t("Dönme", "Rotation"), pose.rot.as_mut(), 0.5, MOST_DEGREES, "°");
-        theme::slider(ui, l.t("Ölçek", "Scale"), &mut pose.scale, 0.1..=5.0, PLAIN);
-        if pose != old {
-            app.set_pose(pose, angles);
-        }
-    });
+    let (mut pose, angles) = object.pose_at(app.engine.playhead);
+    let old = pose;
+    vector_row(ui, l.t("Konum", "Position"), pose.pos.as_mut(), 0.01, FARTHEST, "");
+    vector_row(ui, l.t("Dönme", "Rotation"), pose.rot.as_mut(), 0.5, MOST_DEGREES, "°");
+    theme::slider(ui, l.t("Ölçek", "Scale"), &mut pose.scale, 0.1..=5.0, PLAIN);
+    if pose != old {
+        app.set_pose(pose, angles);
+    }
 }
 
 /// Label and three number fields from `-limit` to `limit`.

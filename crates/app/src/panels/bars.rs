@@ -1,4 +1,4 @@
-//! Menu bar and status bar.
+//! The bar at the top with its menus.
 
 use crate::{
     areas,
@@ -10,56 +10,66 @@ use crate::{
 };
 use k3d_core::{
     project::export,
-    text::{self, Message},
+    text::Message,
 };
 use eframe::egui::*;
 
 pub fn top(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
     ui.horizontal_centered(|ui| {
-        logo(ui);
-        ui.label(RichText::new("Kutta 3D").size(20.0).strong());
-        ui.add_space(6.0);
-        ui.menu_button(l.t("Dosya", "File"), |ui| file_menu(app, ui));
-        ui.menu_button(l.t("Düzen", "Edit"), |ui| edit_menu(app, ui));
-        ui.menu_button(l.t("Pencere", "Window"), |ui| window_menu(app, ui));
-        ui.separator();
-        let running = app.playback.running;
-        let label =
-            if running { l.t("Akışı duraklat", "Pause flow") } else { l.t("Akışı sürdür", "Resume flow") };
-        if theme::button(ui, label).on_hover_text("Space").clicked() {
-            app.playback.running ^= true;
+        let start = l.t("Başlangıç ekranı", "Start screen");
+        let place = ui.scope(name).response.interact(Sense::click()).on_hover_text(start).on_hover_cursor(CursorIcon::PointingHand);
+        theme::mark(ui, "logo", place.rect);
+        if place.clicked() {
+            app.panels.start = true;
         }
-        if theme::button(ui, l.t("Akışı sıfırla", "Reset flow")).on_hover_text(".").clicked() {
-            app.engine.reset();
-        }
-        ui.separator();
+        ui.add_space(4.0);
+        theme::menu(ui, areas::subject_name(app), "subject menu", |ui| subject_menu(app, ui));
         file_name(app, ui);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if theme::button(ui, l.t("Kısayollar", "Shortcuts")).on_hover_text("F1").clicked() {
-                app.panels.help ^= true;
-            }
-            if theme::button(ui, l.t("English", "Türkçe")).clicked() {
-                app.lang = l.other();
-                app.select(app.selected);
-            }
+            theme::menu(ui, l.t("Diğer", "More"), "more menu", |ui| more_menu(app, ui));
+            theme::menu(ui, l.t("Dosya", "File"), "file menu", |ui| file_menu(app, ui));
+            compare_button(app, ui);
             if theme::toggle(ui, app.panels.analysis, l.t("Analiz", "Analysis")).on_hover_text("A").clicked() {
                 app.panels.analysis ^= true;
-            }
-            compare_button(app, ui);
-            let open = app.panels.timeline && app.section_editor.is_none();
-            if theme::toggle(ui, open, l.t("Zaman çizelgesi", "Timeline")).clicked() {
-                app.panels.timeline = !open;
-                app.section_editor = None;
             }
             if !app.panels.right && theme::button(ui, l.t("Ölçümler", "Measurements")).clicked() {
                 app.panels.right = true;
             }
-            if !app.panels.left && theme::button(ui, l.t("Sahne", "Scene")).clicked() {
+            if !app.panels.left && theme::button(ui, l.t("Ayarlar", "Settings")).clicked() {
                 app.panels.left = true;
             }
         });
     });
+}
+
+/// The logo and the name beside it.
+pub fn name(ui: &mut Ui) {
+    logo(ui);
+    ui.add(Label::new(RichText::new("Kutta 3D").size(20.0).strong()).selectable(false));
+}
+
+/// All ready scenes, by what they are about.
+fn subject_menu(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    ui.set_min_width(220.0);
+    let current = app.scene().name.clone();
+    for start in areas::starts(l) {
+        theme::caption(ui, start.name);
+        ui.horizontal_wrapped(|ui| {
+            ui.set_max_width(260.0);
+            for name in start.scenes {
+                if theme::toggle(ui, *name == current, l.name(name)).clicked() {
+                    app.open_preset(name);
+                    ui.close();
+                }
+            }
+        });
+    }
+    ui.separator();
+    if entry(ui, true, l.t("Başlangıç ekranı", "Start screen"), "Ctrl+N") {
+        app.panels.start = true;
+    }
 }
 
 /// Greyed out with the reason where the card cannot do it. Pressed again it ends the comparison.
@@ -114,7 +124,7 @@ fn file_menu(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
     ui.set_min_width(230.0);
     if entry(ui, true, l.t("Yeni", "New"), "Ctrl+N") {
-        app.replace_scene(Replace::Preset("wing".into()));
+        app.panels.start = true;
     }
     if entry(ui, true, l.t("Aç veya içe aktar…", "Open or import…"), "Ctrl+O") {
         app.open_dialog(How::Open);
@@ -149,9 +159,10 @@ fn file_menu(app: &mut Studio, ui: &mut Ui) {
     }
 }
 
-fn edit_menu(app: &mut Studio, ui: &mut Ui) {
+/// What one needs now and then.
+fn more_menu(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
-    ui.set_min_width(190.0);
+    ui.set_min_width(230.0);
     if entry(ui, app.history.can_undo(), l.t("Geri al", "Undo"), "Ctrl+Z") {
         app.undo();
     }
@@ -159,23 +170,14 @@ fn edit_menu(app: &mut Studio, ui: &mut Ui) {
         app.redo();
     }
     ui.separator();
-    let Some(index) = app.selected else { return };
-    if entry(ui, true, l.t("Nesneyi çoğalt", "Duplicate object"), "Ctrl+D") {
-        app.duplicate_object(index);
+    let mut timeline = app.panels.timeline && app.section_editor.is_none();
+    if theme::checkbox(ui, &mut timeline, l.t("Zaman çizelgesi", "Timeline")).changed() {
+        app.panels.timeline = timeline;
+        app.section_editor = None;
     }
-    if entry(ui, true, l.t("Nesneyi sil", "Delete object"), "Delete") {
-        app.remove_object(index);
-    }
-}
-
-fn window_menu(app: &mut Studio, ui: &mut Ui) {
-    let l = app.lang;
-    ui.set_min_width(210.0);
-    ui.checkbox(&mut app.panels.left, l.t("Sahne paneli", "Scene panel"));
-    ui.checkbox(&mut app.panels.right, l.t("Ölçümler", "Measurements"));
-    ui.checkbox(&mut app.panels.timeline, l.t("Zaman çizelgesi", "Timeline"));
+    ui.checkbox(&mut app.panels.left, l.t("Ayarlar, solda", "Settings, left"));
+    ui.checkbox(&mut app.panels.right, l.t("Ölçümler, sağda", "Measurements, right"));
     ui.checkbox(&mut app.panels.overlay, l.t("Renk ölçekleri ve ipuçları", "Colour scales and hints"));
-    ui.separator();
     if entry(ui, true, l.t("Arayüzü gizle", "Hide interface"), "") {
         app.panels.hidden = true;
         app.show_message(Message::new("Arayüzü geri getirmek için Esc", "Press Esc to bring the interface back"));
@@ -183,45 +185,26 @@ fn window_menu(app: &mut Studio, ui: &mut Ui) {
     if entry(ui, true, l.t("Tam ekran", "Full screen"), "F11") {
         app.toggle_fullscreen();
     }
+    ui.separator();
+    if entry(ui, true, l.t("English", "Türkçe"), "") {
+        app.set_language(l.other());
+    }
+    if entry(ui, true, l.t("Kısayollar", "Shortcuts"), "F1") {
+        app.panels.help ^= true;
+    }
 }
 
-pub fn status(app: &mut Studio, ui: &mut Ui) {
+/// Size of the grid, card and frame rate, at the end of the settings of the tunnel.
+pub fn status(app: &Studio, ui: &mut Ui) {
     let l = app.lang;
-    ui.horizontal_centered(|ui| {
-        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
-        let color = if app.playback.running { theme::ACCENT } else { theme::MUTED };
-        ui.painter().circle_filled(dot.center(), 3.0, color);
-        ui.small(if app.engine.is_building() {
-            l.t("Geometri hazırlanıyor", "Building geometry")
-        } else if app.playback.running {
-            l.t("Akış sürüyor", "Flow running")
-        } else {
-            l.t("Duraklatıldı", "Paused")
-        });
-        ui.separator();
-        if let Some(sim) = &app.engine.sim {
-            let million = sim.domain().cells() as f32 / 1e6;
-            let cells = l.t("M hücre", "M cells");
-            let per_chord = app.engine.cells_name(l);
-            ui.small(l.digits(format!("{million:.1} {cells} · {:.0} {per_chord}", app.engine.cells_across())));
-            ui.separator();
-        }
-        ui.small(format!("{} {}", l.t("Tünel Re", "Tunnel Re"), text::grouped(app.engine.effective_re())));
-        ui.separator();
-        let text = l.t("Sonuçlar nitel, doğrulanmış CFD değildir", "Results are qualitative, not validated CFD");
-        ui.label(RichText::new(text).size(12.0).color(theme::MUTED));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // While paused, pictures are drawn only when something changes.
-            if app.playback.running {
-                ui.small(format!("{:.0} fps", app.fps));
-                ui.separator();
-            }
-            let (text, color) = if app.software {
-                (l.t("Ekran kartı yok, işlemciyle çok yavaş", "No graphics card, very slow"), theme::WARNING)
-            } else {
-                (app.gpu_name.as_str(), theme::MUTED)
-            };
-            ui.add(Label::new(RichText::new(text).size(12.0).color(color)).truncate());
-        });
-    });
+    if let Some(sim) = &app.engine.sim {
+        let million = sim.domain().cells() as f32 / 1e6;
+        theme::row(ui, l.t("Hücre", "Cells"), format!("{million:.1} M · {:.0} {}", app.engine.cells_across(), app.engine.cells_name(l)));
+    }
+    // While paused, pictures are drawn only when something changes.
+    if app.playback.running {
+        theme::row(ui, l.t("Kare hızı", "Frame rate"), format!("{:.0} fps", app.fps));
+    }
+    let card = if app.software { l.t("Ekran kartı yok", "No graphics card") } else { &app.gpu_name };
+    ui.add(Label::new(RichText::new(card).size(12.0).color(theme::MUTED)).truncate());
 }

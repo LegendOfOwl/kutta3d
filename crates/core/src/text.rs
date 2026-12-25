@@ -78,6 +78,7 @@ impl Lang {
             "box" => self.t("Kutu", "Box"),
             "cylinder" => self.t("Silindir", "Cylinder"),
             "propeller" => self.t("Pervane", "Propeller"),
+            "windmill" => self.t("Rüzgârla dönen pervane", "Windmilling propeller"),
             "propeller_wing" => self.t("Kanat önünde pervane", "Propeller before a wing"),
             "helicopter" => self.t("Helikopter", "Helicopter"),
             "rotor" => self.t("Rotor", "Rotor"),

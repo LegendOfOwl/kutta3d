@@ -6,6 +6,7 @@ use k3d_core::{
     text::{self, Lang},
 };
 use eframe::egui::{style::NumberFormatter, *};
+use std::collections::BTreeSet;
 
 const fn of([r, g, b]: Rgb) -> Color32 {
     Color32::from_rgb(r, g, b)
@@ -121,7 +122,9 @@ pub fn heading(ui: &mut Ui, title: &str) {
 
 /// Title of a group of controls.
 pub fn caption(ui: &mut Ui, title: &str) {
-    ui.add_space(6.0);
+    if !ui.layout().is_horizontal() {
+        ui.add_space(6.0);
+    }
     ui.label(RichText::new(title).size(13.0).color(MUTED).strong());
 }
 
@@ -143,6 +146,37 @@ pub fn gap(ui: &mut Ui) {
 pub fn foldout(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
     let shown = CollapsingHeader::new(title).show(ui, content);
     mark(ui, title, shown.header_response.rect);
+}
+
+/// A heading with a line on what stands below it, which is what one needs less often. Returns whether that is to be shown;
+/// `open` remembers it.
+pub fn fold(ui: &mut Ui, open: &mut BTreeSet<String>, key: &str, title: &str, about: &str) -> bool {
+    ui.add_space(3.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 45.0), Sense::click());
+    mark(ui, title, rect);
+    if response.clicked() && !open.remove(key) {
+        open.insert(key.into());
+    }
+    let is_open = open.contains(key);
+    let painter = ui.painter();
+    painter.hline(rect.x_range(), rect.top(), Stroke::new(1.0, RULE));
+    let color = if response.hovered() { ACCENT } else { TEXT };
+    painter.text(rect.left_top() + vec2(0.0, 15.0), Align2::LEFT_CENTER, title, FontId::proportional(14.0), color);
+    painter.text(rect.left_top() + vec2(0.0, 32.0), Align2::LEFT_CENTER, about, FontId::proportional(12.0), MUTED);
+    let c = pos2(rect.right() - 7.0, rect.center().y);
+    let arrow = if is_open { [vec2(-4.0, -2.0), vec2(0.0, 2.5), vec2(4.0, -2.0)] } else { [vec2(-2.0, -4.0), vec2(2.5, 0.0), vec2(-2.0, 4.0)] };
+    painter.add(Shape::line(arrow.map(|v| c + v).to_vec(), Stroke::new(1.5, MUTED)));
+    is_open
+}
+
+/// A button that opens a menu, with the arrow that says so.
+pub fn menu(ui: &mut Ui, title: &str, name: &str, content: impl FnOnce(&mut Ui)) {
+    // The font has no such arrow; it gets the room of a few spaces.
+    let button = ui.menu_button(format!("{title}     "), content).response;
+    let c = pos2(button.rect.right() - ui.spacing().button_padding.x - 6.0, button.rect.center().y + 0.5);
+    let arrow = [vec2(-3.5, -1.8), vec2(0.0, 1.8), vec2(3.5, -1.8)].map(|v| c + v);
+    ui.painter().add(Shape::line(arrow.to_vec(), Stroke::new(1.4, MUTED)));
+    mark(ui, name, button.rect);
 }
 
 /// Name on the left, value on the right.

@@ -26,13 +26,32 @@ use serde_json::{Value, json};
 
 const MAX_CONTROLS: usize = 6;
 
+/// What one changes most.
 pub fn show(app: &mut Studio, ui: &mut Ui, index: usize, object: &Object, wing: &WingParams) {
     let l = app.lang;
-    sections(app, ui, wing);
-    theme::caption(ui, l.t("Biçim", "Shape"));
+    theme::caption(ui, l.name(&object.name));
+    section_row(app, ui, wing);
+    change(app, ui, index, wing, plan);
+}
+
+/// Below headings.
+pub fn more(app: &mut Studio, ui: &mut Ui, index: usize, object: &Object, wing: &WingParams) {
+    let l = app.lang;
+    if theme::fold(ui, &mut app.open, "shape", l.t("Daha çok biçim", "More shape"), l.t("Burulma, dihedral, uç kanatçığı", "Twist, dihedral, winglet")) {
+        change(app, ui, index, wing, rest);
+        tip_section(app, ui, wing);
+    }
+    if theme::fold(ui, &mut app.open, "controls", l.t("Kumandalar", "Controls"), l.t("Flap, kanatçık", "Flap, aileron")) {
+        deflections(app, ui, object, wing);
+        control_layout(app, ui, index, wing);
+    }
+}
+
+/// Fields on a copy of the wing; a difference then goes through the undo history.
+fn change(app: &mut Studio, ui: &mut Ui, index: usize, wing: &WingParams, fields: fn(&mut WingParams, &mut Ui, Lang, &mut Picked) -> bool) {
     let mut new = wing.clone();
     let mut picked = Picked { station: app.station, ..Default::default() };
-    if shape_fields(&mut new, ui, l, &mut picked) {
+    if fields(&mut new, ui, app.lang, &mut picked) {
         app.edit(Edit::Shape, |s| s.objects[index].shape = Body::Wing(new));
     }
     if picked.renumbered && picked.station.is_none() {
@@ -42,62 +61,55 @@ pub fn show(app: &mut Studio, ui: &mut Ui, index: usize, object: &Object, wing: 
     if picked.open || picked.renumbered || picked.station != app.station {
         app.choose_station(picked.station, picked.open);
     }
-    deflections(app, ui, object, wing);
-    control_layout(app, ui, index, wing);
 }
 
-/// NACA code and the buttons that open the section editor.
-fn sections(app: &mut Studio, ui: &mut Ui, wing: &WingParams) {
+/// NACA code and the button that opens the section editor.
+fn section_row(app: &mut Studio, ui: &mut Ui, wing: &WingParams) {
     let l = app.lang;
-    theme::caption(ui, l.t("Kesit", "Section"));
-    let mut name = "NACA".to_string();
+    let mut name = l.t("Kesit, NACA", "Section, NACA").to_string();
     let mut hint = l.t("özel", "custom");
     if !wing.breaks.is_empty() {
         let shown = app.section_editor.as_ref().map_or(app.station.unwrap_or(0), |e| section::station_of(wing, e.section));
         if shown.checked_sub(1).and_then(|i| wing.breaks.get(i)).is_some_and(|b| b.section.is_none()) {
             hint = l.t("karma", "blend");
         }
-        name += &format!(", {}", section::station_name(wing, shown, l));
+        name = format!("NACA, {}", section::station_name(wing, shown, l));
     }
-    ui.horizontal(|ui| naca_code(app, ui, &name, hint));
-    // With breaks the table has a button for every section.
-    if wing.breaks.is_empty() {
-        ui.horizontal(|ui| {
-            for (section, name) in
-                [(Section::Root, l.t("Kökü düzenle", "Edit root")), (Section::Tip, l.t("Ucu düzenle", "Edit tip"))]
-            {
-                if theme::button(ui, name).clicked() {
-                    app.open_section_editor(section);
-                }
-            }
-        });
+    ui.horizontal(|ui| {
+        naca_code(app, ui, &name, hint);
+        // With breaks the table has a button for every section.
+        if wing.breaks.is_empty() && theme::button(ui, l.t("Düzenle", "Edit")).clicked() {
+            app.open_section_editor(Section::Root);
+        }
+    });
+}
+
+fn tip_section(app: &mut Studio, ui: &mut Ui, wing: &WingParams) {
+    if wing.breaks.is_empty() && theme::button(ui, app.lang.t("Uç kesitini düzenle", "Edit the section at the tip")).clicked() {
+        app.open_section_editor(Section::Tip);
     }
 }
 
-fn shape_fields(wing: &mut WingParams, ui: &mut Ui, l: Lang, picked: &mut Picked) -> bool {
-    let mut changed = false;
+/// The shape seen from above.
+fn plan(wing: &mut WingParams, ui: &mut Ui, l: Lang, picked: &mut Picked) -> bool {
     let one_trapezoid = wing.breaks.is_empty();
     let help = l.t(
         "Bütün kanadı açıklık boyunca uzatır ya da kısaltır; ara kesitler aynı oranda kayar, açılar değişmez.",
         "Stretches the whole wing along the span; the breaks move in proportion, the angles stay.",
     );
     let span = ui.scope(|ui| theme::slider(ui, l.t("Açıklık", "Span"), &mut wing.span, 0.5..=16.0, PLAIN));
-    changed |= span.inner;
     let help_chord = l.t("Bütün veterleri birlikte büyütür ya da küçültür.", "Scales all chords together.");
     let name = if one_trapezoid { l.t("Kök veteri", "Root chord") } else { l.t("Veter, tümü", "Chord, all") };
     let chord = ui.scope(|ui| theme::slider(ui, name, &mut wing.chord, 0.2..=4.0, PLAIN));
-    changed |= chord.inner;
+    let mut changed = span.inner | chord.inner;
     if one_trapezoid {
         changed |= theme::sliders(
             ui,
             vec![
                 (l.t("Sivrilme", "Taper"), &mut wing.taper, 0.05..=1.5, PLAIN),
                 (l.t("Ok açısı", "Sweep"), &mut wing.sweep_deg, -30.0..=65.0, DEGREES),
-                (l.t("Burulma", "Twist"), &mut wing.twist_deg, -15.0..=15.0, DEGREES),
-                (l.t("Dihedral", "Dihedral"), &mut wing.dihedral_deg, -20.0..=45.0, DEGREES),
             ],
         );
-        changed |= stations::add_button(wing, ui, l, picked);
     } else {
         span.response.on_hover_text(help);
         chord.response.on_hover_text(help_chord);
@@ -105,18 +117,34 @@ fn shape_fields(wing: &mut WingParams, ui: &mut Ui, l: Lang, picked: &mut Picked
         changed |= stations::table(wing, ui, l, picked);
         changed |= stations::buttons(wing, ui, l, picked);
     }
-    stations::derived(wing, ui, l);
+    changed
+}
+
+fn rest(wing: &mut WingParams, ui: &mut Ui, l: Lang, picked: &mut Picked) -> bool {
+    let mut changed = false;
+    if wing.breaks.is_empty() {
+        changed |= theme::sliders(
+            ui,
+            vec![
+                (l.t("Burulma", "Twist"), &mut wing.twist_deg, -15.0..=15.0, DEGREES),
+                (l.t("Dihedral", "Dihedral"), &mut wing.dihedral_deg, -20.0..=45.0, DEGREES),
+            ],
+        );
+    }
     changed |= theme::slider(ui, l.t("Uç kanatçığı", "Winglet"), &mut wing.winglet, 0.0..=1.5, PLAIN);
     if wing.winglet > 0.0 {
         let cant = l.t("Uç kanatçığı açısı", "Winglet angle");
         changed |= theme::slider(ui, cant, &mut wing.winglet_cant_deg, 20.0..=100.0, DEGREES);
     }
     changed |= ui.checkbox(&mut wing.both_sides, l.t("İki yarım kanat", "Both halves")).changed();
-    if wing.tip.is_some() && ui.button(l.t("Uç kesitini kökle aynı yap", "Use the root section at the tip")).clicked()
-    {
+    if wing.breaks.is_empty() {
+        changed |= stations::add_button(wing, ui, l, picked);
+    }
+    if wing.tip.is_some() && ui.button(l.t("Uç kesitini kökle aynı yap", "Use the root section at the tip")).clicked() {
         wing.tip = None;
         changed = true;
     }
+    stations::derived(wing, ui, l);
     changed
 }
 
@@ -126,7 +154,6 @@ fn deflections(app: &mut Studio, ui: &mut Ui, object: &Object, wing: &WingParams
         return;
     }
     let l = app.lang;
-    theme::caption(ui, l.t("Kumanda yüzeyleri", "Control surfaces"));
     let (pose, mut angles) = object.pose_at(app.engine.playhead);
     angles.resize(wing.controls.len(), 0.0);
     let mut changed = false;

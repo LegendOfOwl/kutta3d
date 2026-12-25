@@ -25,7 +25,7 @@ baştan yazıldı.
 
 Windows programı imzasız olduğu için ilk açılışta uyarı gösterebilir: "Ek bilgi" ve "Yine de çalıştır".
 
-Vulkan ya da DirectX 12 destekleyen bir ekran kartı ister. Hız karta bağlıdır; Tünel sekmesinden hücre sayısı düşürülürse
+Vulkan ya da DirectX 12 destekleyen bir ekran kartı ister. Hız karta bağlıdır; soldaki Tünel başlığından hücre sayısı düşürülürse
 zayıf kartlarda da akıcı çalışır. Örnek ölçüm: RTX 4080 Laptop'ta 8 milyon hücre ve duman açıkken 63-70 fps.
 Hangi kartlarda denendiği aşağıda yazıyor.
 
@@ -38,19 +38,20 @@ cargo run --release -p kutta3d
 ## Neler yapar
 
 - **Parametrik kanat:** NACA 4/5 haneli kesit, açıklık, sivrilme, ok açısı, burulma, dihedral, uç kanatçığı, flap ve kanatçık. "Ara kesit ekle" kanadı bölümlere ayırır (en çok yedi). Kökten uca bir tabloda her kesitin yeri, veteri, ok açısı, dihedrali, burulması ve kesiti ayrı girilir; ara kesitler görüntüde de açıklık boyunca sürüklenir. Yolcu uçağı ve planör böyle kuruldu.
-- **Model yükleme:** STL, OBJ, GLB/glTF; SVG çizimi ve `.dat` kesiti; orijinal projenin `.afoil` sahneleri. Dosyayı pencereye sürüklemek yeterli: model, değiştirilmemiş hazır sahnenin yerine geçer, yoksa öteki nesnelerin yanına konur; kanat seçiliyken bırakılan `.dat` onun kesiti olur. GLB ve OBJ modelleri malzeme renkleriyle gelir (cam, lastik, gövde); "Kendi renkleri" kapatılırsa tek renk olur. Dokular saklanmaz, yerlerine ortalama renkleri kullanılır.
+- **Başlangıç ekranı:** kanat ve uçak, pervane ve helikopter, roket ya da serbest cisim. Neyi inceleyeceğini seçersin, yalnız onun ayarları gelir. Az kullanılanlar başlıkların altındadır; açtığın başlık bir sonraki sefere de açık kalır.
+- **Model yükleme:** Her CAD programının yazdığı STEP (katılar, montajlar, renkler), STL, 3MF, PLY, OFF, OBJ, GLB/glTF; SVG çizimi ve `.dat` kesiti; orijinal projenin `.afoil` sahneleri. Dosyayı pencereye sürüklemek yeterli: model, değiştirilmemiş hazır sahnenin yerine geçer, yoksa öteki nesnelerin yanına konur; kanat seçiliyken bırakılan `.dat` onun kesiti olur. GLB ve OBJ modelleri malzeme renkleriyle gelir (cam, lastik, gövde); "Kendi renkleri" kapatılırsa tek renk olur. Dokular saklanmaz, yerlerine ortalama renkleri kullanılır. SolidWorks `.sldprt` gibi yalnız kendi programının okuduğu dosyalar orada STEP olarak kaydedilmelidir.
 - **Hazır sahneler:** kanat, delta kanat, uç kanatçıklı kanat, yolcu uçağı, planör, otomobil, küre, silindir, rüzgârla dönen pervane, hareketli flap ve kedi.
 - **Görüntü:** yüzeylerden salınıp akışla taşınan gölgeli duman (opaklığı ayarlanır), girdap buharı, yüzey boyası (bir milyon tanecik), duman çizgileri, akım çizgileri, kesit düzlemleri, yüzey basıncı, yüzey sürtünmesi ve sürtünme çizgileri (tüneldeki yağ boyası görüntüsü), kuvvet okları.
 - **Hava ızgarası (H tuşu):** havaya çizilmiş kare ızgara akışla taşınır ve bükülür. Üstten geçen parça arka kenara daha erken varır: hava "iki yanda aynı anda buluşmaz". Dikey, yatay (uç girdaplarını gösterir) veya ikisi birden. Film planı örneği: [docs/film-hava-izgarasi.json](docs/film-hava-izgarasi.json).
 - **Kesit düzlemleri:** hız, basınç, girdaplılık, helisellik (hava kendi yolu çevresinde ne kadar dönüyor) veya Q ölçütü (dönmenin ezilmeye baskın olduğu yer). V tuşu sırayla gezer.
 - **Yağmur ve toz (P tuşu):** havaya tam uymayan yağmur, bulut damlacığı, kum veya kar. Sürüklenmeleri ve düşüşleri, girilen gerçek boyut ve hızdan hesaplanır. Yüzeyde "Birikme" nereye çarptıklarını (bulut damlacığında kanadın buzlanacağı yeri), ölçüm paneli ne kadarının çarptığını gösterir. "Bir parçacığı izle" bir parçacığın yolunu, onunla bırakılan ağırlıksız havanınkiyle birlikte çizer; hız ve basınç grafiği ölçüm panelinde çıkar.
 - **Kamera ve video:** Görünüm > Kamera bölümünde sayısal konum, anahtar kareli kamera yolu ve 1080p60 video kaydı (bilgisayarda `ffmpeg` gerekir).
-- **Renkler:** Görünüm sekmesinde tek seçim. Standart, kırmızı-mavi veya eşit adımlı (renk körlüğünde de ayırt edilir). Yüzeye, kesit düzlemlerine, akım çizgilerine, dumana, boyaya ve panel yüklerine birlikte uygulanır.
+- **Renkler:** Görünüm başlığında tek seçim. Standart, kırmızı-mavi veya eşit adımlı (renk körlüğünde de ayırt edilir). Yüzeye, kesit düzlemlerine, akım çizgilerine, dumana, boyaya ve panel yüklerine birlikte uygulanır.
 - **Kesit düzenleyici:** düğüm ve Bézier tutamaçları, kalemle çizim, kesiti iki parçaya ayırma. "Kesiti değiştir": flap, kalınlık, kamburluk, firar kenarı ve başka bir NACA kesitiyle karışım. Kesit `.dat` olarak kaydedilir.
 - **Zaman çizelgesi:** nesnelere ve kumanda yüzeylerine anahtar kare; hareket akış sürerken hesaplanır.
 - **Türbülans:** gelen havanın dalgalanması ayarlanır (varsayılan %1). 0 seçilirse akış düşük açılarda tamamen durulabilir.
-- **Yüzey akışı (Tünel sekmesi):** otomatik, türbülanslı veya laminer. Otomatik seçim yalnız küre, elipsoit ve silindirden oluşan sahnelerde, Re 300 000'in altında laminerdir. Sahneyle birlikte saklanır.
-- **Pervane ve helikopter rotoru:** çap, pal sayısı, veter, hatve ya da burulma ve devir girilir. Pal elemanı hesabı itkiyi, gücü ve verimi verir; helikopterde kütleyi girince hıza göre güç eğrisi çıkar, pal açılarını program bulur. Akışa bu itki ve dönme bir disk olarak verilir: izin hızlandığı, daraldığı, döndüğü ve arkasındaki kanada etkisi görülür.
+- **Yüzey akışı (Tünel başlığı):** otomatik, türbülanslı veya laminer. Otomatik seçim yalnız küre, elipsoit ve silindirden oluşan sahnelerde, Re 300 000'in altında laminerdir. Sahneyle birlikte saklanır.
+- **Pervane ve helikopter rotoru:** çap, pal sayısı, veter, hatve ya da burulma ve devir girilir. Pal elemanı hesabı itkiyi, gücü ve verimi verir; helikopterde kütleyi girince hıza göre güç eğrisi çıkar, pal açılarını program bulur. Akışa bu itki ve dönme bir disk olarak verilir: izin hızlandığı, daraldığı, döndüğü ve arkasındaki kanada etkisi görülür. "Rüzgârla dönen pervane" ise başka bir şeydir: palları akışın içinde dönen duvarlardır, izi ve uç girdapları simüle edilir, ama yavaş döner ve itki vermez.
 - **Ses hızının altında roket:** burun, gövde, kuyruk konisi ve üç ile altı arasında kanatçık; kütleyi ve ağırlık merkezini sen girersin. Kararlı mı, kaç kalibre payı var, basınç merkezi nerede, sürükleme nelerden oluşuyor: hepsi Barrowman yöntemiyle, sen sürüklerken hesaplanır. İki merkez roketin üzerinde işaretlidir. Akış, roketi motoru sönük süzülürken gösterir. Motor, uçuş yolu, kademe ve ses üstü yoktur.
 - **İki tasarımı karşılaştır (C tuşu):** tasarımın şimdiki hâlini B olarak dondurur, akışını düzenlemeye devam ettiğin A'nın yanında gösterir. Rüzgâr, açı, kamera ve hücre boyu ikisinde aynıdır. Farklar ölçüm panelinde durur, her satır tek bir kaynaktandır.
 - **Hızlı hesap (Analiz penceresi, A tuşu):** kanat ve kesit için saniyeler içinde CL, CD, L/D, Cm, açıklık dağılımı, polarlar ve stabilite. Akış simülasyonundan ayrı, klasik yöntemlerle hesaplanır; kanatlarda sayı gerekiyorsa buna bak. "Bu eğriyi sakla" ile dört kanada kadar polar üst üste karşılaştırılır.
@@ -58,6 +59,8 @@ cargo run --release -p kutta3d
 - **Hızlı hesap kanadın üzerinde:** panel yükleri, toplam kuvvetler, açıklık boyunca kaldırma ve sürükleme, aşağı akım, türbülansa geçiş ve denge noktaları 3B görüntüde; her biri Analiz penceresinden veya Görünüm sekmesinden açılır.
 - **Ölçümler:** CL, CD, moment, basınç merkezi, açıklık boyunca yük, otomatik polar taraması, CSV. Her sayının kaynağı yanında yazar: yalnız kanattan oluşan bir modelde ve tutunmuş akışta büyük CD ve L/D hızlı hesaptan, diğer her şey simülasyondan gelir.
 - **Dışa aktarma:** Analiz penceresinden kanat poları, açıklık dağılımı ve kesit polarları CSV olarak; kesit polarları ayrıca XFOIL ve XFLR5'in metin biçiminde. Seçili kanat, Dosya menüsünden CSV tablosu ya da XFLR5 uçağı (XML ve `.dat` kesitleri) olarak yazılır; XFLR5'ten alınan uçak XML'i de burada açılır. Kumanda yüzeyleri bu biçime girmez. Dosyalar geri okunarak ve XFLR5'in daha önce okuduğu bir uçakla karşılaştırılarak sınandı; ara kesitli bir kanat XFLR5'in kendisinde açılıp denenmedi.
+
+![Başlangıç ekranı: kanat, pervane, roket ya da serbest cisim; sağda kendi dosyan için yer](docs/baslangic.jpg)
 
 ![Kürenin çevresinde bükülen hava](docs/kure.jpg)
 
@@ -68,6 +71,8 @@ cargo run --release -p kutta3d
 ![Hızlı hesabın kanat üzerinde gösterimi](docs/hizli-hesap.jpg)
 
 ![Kanat önünde pervane, izin yıkadığı yer daha koyu mavi; ileri uçan helikopter](docs/rotor.jpg)
+
+![Rüzgârla dönen pervane: akışın içinde dönen pallar ve bıraktıkları iz](docs/donen-pervane.jpg)
 
 ![Model roket: üzerinde basınç ve ağırlık merkezi, sağda kararlılık payı](docs/roket.jpg)
 
@@ -255,7 +260,7 @@ AMD ekran kartları, Intel Arc ve macOS denenmedi. Windows 11'de NVIDIA RTX 4080
 çok yavaştır (yaklaşık 2 fps). Linux sürümü GitHub Actions'ta yazılımsal çizimle derlenip deneniyor, gerçek bir Linux
 masaüstünde henüz denenmedi. Sorun bildirirken `kutta3d --list-gpus` çıktısını ekle.
 
-Program ilk açılışta kartı ölçüp uygun çözünürlüğü seçer; Tünel sekmesinden değiştirilebilir.
+Program ilk açılışta kartı ölçüp uygun çözünürlüğü seçer; soldaki Tünel başlığından değiştirilebilir.
 
 ## Lisans
 

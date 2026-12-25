@@ -143,6 +143,9 @@ pub enum Shape {
     /// A propeller or a helicopter rotor. Its blades are only drawn; on the air it acts as a disc.
     #[serde(alias = "Propeller")]
     Rotor(RotorParams),
+    /// A propeller whose blades are walls that turn in the flow, so that their wakes and tip vortices are really there. The
+    /// solver allows a tip speed of about 1.35 times the wind: at that pace no blade angle gives thrust, the wind turns it.
+    Windmill { diameter: f32, blades: u32, chord: f32, pitch_deg: f32, hub: f32 },
     /// A finned rocket without its motor's jet.
     Rocket(RocketParams),
     /// An imported mesh, centred, its longest extent scaled to `size`.
@@ -362,8 +365,8 @@ impl Shape {
             shell: embedded.to_mesh().open_edge_fraction() > 0.1,
             mesh: Arc::new(embedded),
             size: 1.5,
-            // STL is conventionally z-up; glTF and most OBJ are y-up.
-            up_z: ext == "stl",
+            // CAD programs and 3D printing mostly have z up; glTF and most OBJ have y.
+            up_z: matches!(ext.as_str(), "stl" | "step" | "stp" | "3mf"),
         };
         Ok((shape, m.main_material()))
     }
@@ -386,6 +389,9 @@ impl Shape {
                 one("fuselage", fuselage(pos(*length), pos(*diameter), *nose, *tail))
             }
             Shape::Rotor(p) => one("rotor", p.mesh()),
+            Shape::Windmill { diameter, blades, chord, pitch_deg, hub } => {
+                one("windmill", windmill(pos(*diameter), (*blades).clamp(1, 12), pos(*chord), *pitch_deg, pos(*hub)))
+            }
             Shape::Rocket(p) => one("rocket", p.mesh()),
             Shape::Model { mesh, size, up_z, .. } => {
                 let mut m = mesh.to_mesh();
@@ -433,6 +439,42 @@ fn fuselage(length: f32, diameter: f32, nose: f32, tail: f32) -> TriMesh {
         if t > 1.0 - tail {
             p.y += (r - r * shape(t.min(1.0))) * 0.65;
         }
+    }
+    m
+}
+
+/// Blades of constant pitch on a hub with a spinner.
+fn windmill(diameter: f32, blades: u32, chord: f32, pitch_deg: f32, hub: f32) -> TriMesh {
+    let tip = diameter * 0.5;
+    let hub = hub.min(diameter * 0.4);
+    let root = hub * 0.35;
+    let section = crate::profile::naca("4412", 24).unwrap();
+    let advance = 0.75 * tip * finite_or(pitch_deg, 0.0).clamp(0.0, 80.0).to_radians().tan();
+    let stations = 20;
+    let rings: Vec<Vec<Vec3>> = (0..=stations)
+        .map(|k| {
+            let f = k as f32 / stations as f32;
+            let r = root + (tip - root) * f;
+            // Constant geometric pitch: the blade flattens toward the tip.
+            let beta = (advance / r).atan();
+            let c = chord * (0.55 + 0.45 * (std::f32::consts::PI * (0.15 + 0.7 * f)).sin()) * (1.0 - f.powi(6) * 0.75);
+            let thick = 1.5 - f * 0.7;
+            let t = vec3(beta.sin(), 0.0, -beta.cos());
+            let n = vec3(-beta.cos(), 0.0, -beta.sin());
+            section.iter().map(|p| Vec3::Y * r + t * ((p.x - 0.4) * c) + n * (p.y * c * thick)).collect()
+        })
+        .collect();
+    let cap: Vec<Vec2> = section.clone();
+    let blade = mesh::loft(&rings, [&cap, &cap]);
+    let len = hub * 1.6;
+    let mut m = mesh::revolve(32, 40, Vec2::ONE, |t| {
+        // Pointed spinner ahead, flat-ish back.
+        let rad = if t <= 0.0 || t >= 1.0 { 0.0 } else if t < 0.6 { (1.0 - (1.0 - t / 0.6).powi(2)).sqrt() } else { (1.0 - ((t - 0.6) / 0.4).powi(8)).sqrt() };
+        ((t - 0.6) * len, rad * hub * 0.5)
+    });
+    for i in 0..blades {
+        let a = std::f32::consts::TAU * i as f32 / blades as f32;
+        m.append(&blade.clone().transformed(Mat4::from_rotation_x(a)));
     }
     m
 }
@@ -756,7 +798,7 @@ impl Scene {
             v
         };
         vis.iter().all(|o| {
-            if matches!(o.shape, Shape::Model { .. } | Shape::Rotor(_)) || o.spin != 0.0 {
+            if matches!(o.shape, Shape::Model { .. } | Shape::Rotor(_) | Shape::Windmill { .. }) || o.spin != 0.0 {
                 return false;
             }
             let keys = tracks(o);

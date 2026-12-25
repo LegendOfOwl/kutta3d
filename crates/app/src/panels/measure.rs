@@ -6,7 +6,7 @@ use crate::{
     areas,
     shell::{
         app::Studio,
-        compare,
+        compare, plots,
         theme::{self, LOG, Unit},
     },
 };
@@ -27,44 +27,61 @@ use eframe::egui::*;
 
 pub fn show(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
-    ui.horizontal(|ui| {
-        theme::heading(ui, l.t("Ölçümler", "Measurements"));
-        if collapse_button(ui, "›", l.t("Paneli gizle", "Hide panel")) {
-            app.panels.right = false;
-        }
-    });
-    ui.separator();
     ScrollArea::vertical().id_salt("right panel").auto_shrink([false, false]).show(ui, |ui| {
-        areas::summary(app, ui);
-        if areas::has_forces(app) {
-            let coefficients = areas::has_coefficients(app);
-            if coefficients {
-                large_numbers(app, ui);
-                areas::coefficients_note(app, ui);
-                differences(app, ui);
-                breakdown(app, ui);
+        ui.horizontal(|ui| {
+            theme::caption(ui, l.t("Ölçümler", "Measurements"));
+            if collapse_button(ui, "›", l.t("Paneli gizle", "Hide panel")) {
+                app.panels.right = false;
             }
+        });
+        areas::summary(app, ui);
+        let coefficients = areas::has_forces(app) && areas::has_coefficients(app);
+        let leads = coefficients && areas::leads_with_coefficients(app);
+        if leads {
+            large_numbers(app, ui);
+            areas::coefficients_note(app, ui);
+            ui.add_space(4.0);
+            ratio(app, ui);
+            areas::flow_row(app, ui);
+        }
+        if coefficients {
+            differences(app, ui);
+        }
+        if areas::has_forces(app) {
             settling(app, ui);
-            ui.separator();
+        }
+        if let Some((name, chart)) = areas::main_chart(app) {
+            theme::caption(ui, name);
+            plots::show(ui, &chart);
+        }
+        ui.add_space(8.0);
+        if theme::fold(ui, &mut app.open, "details", l.t("Ayrıntılar", "Details"), l.t("Moment, geçmiş, polar, Re", "Moment, history, polar, Re")) {
             if coefficients {
+                if !leads {
+                    areas::coefficients_note(app, ui);
+                }
+                sources(app, ui);
+                breakdown(app, ui);
                 details(app, ui);
                 ui.separator();
             }
-            plot::show(app, ui);
+            if areas::has_forces(app) {
+                plot::show(app, ui);
+                ui.separator();
+            }
+            reynolds(app, ui);
         }
-        ui.separator();
-        reynolds(app, ui);
     });
 }
 
 /// The two large numbers, each with its source. Lift is that of the simulation. Drag is that of
 /// the fast analysis where it holds (see `readout`), because the simulated drag of a wing is far
-/// too high. The other source stands small below. The simulation is at the Reynolds number of the
+/// too high. The other source stands in the details. The simulation is at the Reynolds number of the
 /// tunnel, the fast analysis at that of the real airplane: where they differ, both are written.
 fn large_numbers(app: &Studio, ui: &mut Ui) {
     let l = app.lang;
     let engine = &app.engine;
-    let (mean, spread) = (engine.metrics.mean, engine.metrics.fluctuation());
+    let mean = engine.metrics.mean;
     let cells = engine.cells_per_chord();
     let coarse = engine.lift_trust() == LiftTrust::Coarse;
     let (trust, trust_color) = match engine.lift_trust() {
@@ -108,48 +125,28 @@ fn large_numbers(app: &Studio, ui: &mut Ui) {
     let shade = |ready: bool| if ready { theme::TEXT } else { theme::MUTED };
     let measured = shade(engine.metrics.settled() || engine.metrics.is_moving());
     let fast = fast_values(app);
-    ui.columns(2, |columns| {
-        let mut small = vec![];
-        if differ && fast.is_some() {
-            small.push(format!("Re {}", l.short_re(tunnel_re)));
+    let source = (format!("{simulation}, {trust}{}", at(tunnel_re)), trust_color);
+    theme::main_number(ui, l.t("Kaldırma, CL", "Lift, CL"), (format!("{:.2}", (mean.x * 100.0).round() / 100.0 + 0.0), measured), source, &[], &lift_help);
+    ui.add_space(8.0);
+    let (number, source, small) = match fast {
+        Some((_, cd)) if app.readout.fast => ((format!("{cd:.4}"), shade(!app.readout.late)), (format!("{analysis}{}", at(real_re)), theme::ACCENT), vec![]),
+        // Too few cells: the number would only mislead.
+        _ if coarse => (
+            ("–".into(), theme::MUTED),
+            (l.t("ızgara çok kaba", "grid too coarse").into(), theme::WARNING),
+            vec![format!("{cells:.0} {}, {} {:.0}", engine.cells_name(l), l.t("en az", "needs"), engine.cells_needed())],
+        ),
+        _ => {
+            let pushes = mean.y < -0.02 && (engine.metrics.settled() || engine.metrics.is_moving());
+            let small = if pushes { vec![l.t("eksi: itki", "negative: thrust").into()] } else { vec![] };
+            ((format!("{:.2}", mean.y), measured), (qualitative, theme::WARNING), small)
         }
-        small.push(format!("± {:.3}", spread.x));
-        small.extend(fast.map(|(cl, _)| format!("{analysis}: {cl:.2}")));
-        let source = (format!("{simulation}, {trust}"), trust_color);
-        let title = l.t("Kaldırma, CL", "Lift, CL");
-        theme::main_number(&mut columns[0], title, (format!("{:.2}", mean.x), measured), source, &small, &lift_help);
-
-        let title = l.t("Sürükleme, CD", "Drag, CD");
-        let (number, source, small) = match fast {
-            Some((_, cd)) if app.readout.fast => (
-                (format!("{cd:.4}"), shade(!app.readout.late)),
-                (format!("{analysis}{}", at(real_re)), theme::ACCENT),
-                vec![format!("{qualitative}:"), format!("{:.3} ± {:.3}", mean.y, spread.y)],
-            ),
-            // Too few cells: the number would only mislead.
-            _ if coarse => (
-                ("–".into(), theme::MUTED),
-                (l.t("ızgara çok kaba", "grid too coarse").into(), theme::WARNING),
-                vec![
-                    format!("{cells:.0} {},", engine.cells_name(l)),
-                    format!("{} {:.0}", l.t("en az", "needs"), engine.cells_needed()),
-                ],
-            ),
-            _ => {
-                let mut small = vec![format!("± {:.3}", spread.y)];
-                if mean.y < -0.02 && (engine.metrics.settled() || engine.metrics.is_moving()) {
-                    small.push(l.t("eksi: itki", "negative: thrust").into());
-                }
-                small.extend(fast.filter(|_| !can_replace(app)).map(|(_, cd)| format!("{analysis}: {cd:.4}")));
-                ((format!("{:.2}", mean.y), measured), (qualitative, theme::WARNING), small)
-            }
-        };
-        theme::main_number(&mut columns[1], title, number, source, &small, drag_help);
-    });
+    };
+    theme::main_number(ui, l.t("Sürükleme, CD", "Drag, CD"), number, source, &small, drag_help);
     if coarse && !app.readout.fast {
         let mut text = l.t(
-            "Sürükleme için hücreler çok iri: Tünel sekmesinden daha çok hücre seçin.",
-            "The cells are too large for a drag: choose more of them in the Tunnel tab.",
+            "Sürükleme için hücreler çok iri: Tünel başlığından daha çok hücre seçin.",
+            "The cells are too large for a drag: choose more of them under Tunnel.",
         )
         .to_string();
         if let Some((_, cd)) = fast {
@@ -260,11 +257,6 @@ fn breakdown(app: &Studio, ui: &mut Ui) {
     block.response.on_hover_text(l.digits(help));
 }
 
-/// The analysis is about to take over the large number.
-fn can_replace(app: &Studio) -> bool {
-    app.readout.standing == Standing::Good
-}
-
 /// CL and CD of the fast analysis, where they mean something for the model on screen.
 fn fast_values(app: &Studio) -> Option<(f64, f64)> {
     let says = matches!(app.readout.standing, Standing::Good | Standing::Bodies);
@@ -298,7 +290,21 @@ fn settling(app: &Studio, ui: &mut Ui) {
     }
 }
 
-fn details(app: &Studio, ui: &mut Ui) {
+/// Lift and drag of both sources with how much they sway.
+fn sources(app: &Studio, ui: &mut Ui) {
+    let l = app.lang;
+    let (mean, spread) = (app.engine.metrics.mean, app.engine.metrics.fluctuation());
+    theme::row(ui, l.t("CL, simülasyon", "CL, simulation"), format!("{:.3} ± {:.3}", mean.x, spread.x));
+    if app.engine.lift_trust() != LiftTrust::Coarse {
+        theme::row(ui, l.t("CD, simülasyon (nitel)", "CD, simulation (rough)"), format!("{:.3} ± {:.3}", mean.y, spread.y));
+    }
+    if let Some((cl, cd)) = fast_values(app) {
+        theme::row(ui, l.t("CL, hızlı hesap", "CL, fast analysis"), format!("{cl:.3}"));
+        theme::row(ui, l.t("CD, hızlı hesap", "CD, fast analysis"), format!("{cd:.4}"));
+    }
+}
+
+fn ratio(app: &Studio, ui: &mut Ui) {
     let l = app.lang;
     let m = app.engine.metrics.mean;
     // Adding zero turns -0 into 0.
@@ -316,6 +322,11 @@ fn details(app: &Studio, ui: &mut Ui) {
             "The simulated drag is not accurate, so this is qualitative only.",
         ));
     }
+}
+
+fn details(app: &Studio, ui: &mut Ui) {
+    let l = app.lang;
+    let m = app.engine.metrics.mean;
     let about = if areas::measures_wing(app) {
         l.t(
             "Simülasyondan. Ortalama veterin çeyrek noktasına göre, burun yukarı pozitif.",
@@ -340,7 +351,6 @@ fn details(app: &Studio, ui: &mut Ui) {
             "Share of the rain and dust flying towards the model that strikes it. 100 per cent: all that would, if nothing turned them aside. Not counted while the model moves.",
         ));
     }
-    areas::flow_row(app, ui);
 }
 
 /// The Reynolds number of the tunnel and that of the real thing, and one button to bring the
@@ -386,9 +396,34 @@ fn reynolds(app: &mut Studio, ui: &mut Ui) {
     });
 }
 
+/// The speed of the real thing. A tunnel that was at its Reynolds number stays there.
+pub fn real_speed(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    linked(app, |app| {
+        if !areas::real_speed(app, ui) {
+            theme::slider(ui, l.t("Hız", "Speed"), &mut app.analysis.settings.speed, 2.0..=150.0, Unit { suffix: " m/s", decimals: 1, logarithmic: true });
+        }
+    });
+}
+
+fn linked(app: &mut Studio, change: impl FnOnce(&mut Studio)) {
+    let wanted = |app: &Studio| app.analysis.settings.re().clamp(50.0, 1.0e7);
+    let before = wanted(app);
+    change(app);
+    let now = wanted(app);
+    if now != before && areas::has_real_re(app) && same_re(app.engine.re, before) {
+        app.engine.re = now;
+        app.flow_conditions_changed();
+    }
+}
+
 /// Chord and speed of the real aircraft, the only place where they are kept, and the span that
 /// follows. Also in the analysis window.
 pub fn real_size(app: &mut Studio, ui: &mut Ui) {
+    linked(app, |app| size_fields(app, ui));
+}
+
+fn size_fields(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
     if areas::real_speed(app, ui) {
         return;

@@ -3,7 +3,7 @@
 use crate::{
     panels::section_editor,
     shell::{
-        app::{Replace, Studio},
+        app::Studio,
         gizmo::Tool,
         import::How,
         timeline,
@@ -34,9 +34,13 @@ impl Studio {
 
     pub fn handle_shortcuts(&mut self) {
         for (key, modifiers) in std::mem::take(&mut self.pressed_keys) {
+            let ctrl = modifiers.command || modifiers.ctrl;
+            if self.panels.start && !(ctrl && key == Key::O || matches!(key, Key::F11 | Key::Escape)) {
+                continue;
+            }
             if modifiers.command || modifiers.ctrl {
                 self.file_shortcut(key, modifiers.shift);
-            } else if !self.flow_shortcut(key) {
+            } else if self.panels.start || !self.flow_shortcut(key) {
                 self.view_shortcut(key);
             }
         }
@@ -51,7 +55,7 @@ impl Studio {
                 self.save(shift);
             }
             Key::O => self.open_dialog(How::Open),
-            Key::N => self.replace_scene(Replace::Preset("wing".into())),
+            Key::N => self.panels.start = true,
             Key::D => {
                 if let Some(index) = self.selected {
                     self.duplicate_object(index);
@@ -107,6 +111,7 @@ impl Studio {
             Key::Num7 => self.look_from(0.0, TOP_VIEW_PITCH),
             Key::F1 => self.panels.help ^= true,
             Key::F11 => self.toggle_fullscreen(),
+            Key::Escape if self.panels.start => self.panels.start = false,
             Key::Escape => {
                 if self.aiming {
                     self.aiming = false;

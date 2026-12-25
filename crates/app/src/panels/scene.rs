@@ -1,9 +1,9 @@
-//! The model tab: preset, objects, flow angle, and the selected object.
+//! The flight and the objects, in the left panel.
 
-use super::inspector;
+use super::measure;
 use crate::shell::{
     actions::Edit,
-    app::{Replace, Studio},
+    app::Studio,
     import::How,
     theme,
 };
@@ -12,47 +12,38 @@ use k3d_core::{
     text::Lang,
 };
 use eframe::egui::*;
-use k3d_geom::presets;
 
-pub fn show(app: &mut Studio, ui: &mut Ui) {
+/// Angle and speed.
+pub fn flight(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
-    preset_choice(app, ui);
-    theme::caption(ui, l.t("Nesneler", "Objects"));
-    object_list(app, ui);
-    add_menu(app, ui);
-    ui.separator();
-    theme::caption(ui, l.t("Akış yönü", "Flow direction"));
+    ui.horizontal(|ui| {
+        theme::caption(ui, l.t("Uçuş", "Flight"));
+        if super::collapse_button(ui, "‹", l.t("Paneli gizle", "Hide panel")) {
+            app.panels.left = false;
+        }
+    });
     let mut alpha = app.engine.alpha;
     let range = -ALPHA_LIMIT..=ALPHA_LIMIT;
     if theme::slider(ui, l.t("Hücum açısı", "Angle of attack"), &mut alpha, range, theme::DEGREES) {
         app.choose_alpha(alpha);
     }
+    measure::real_speed(app, ui);
+}
+
+/// All objects, and what else belongs to the scene as a whole.
+pub fn objects(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    if app.scene().objects.len() == 1 {
+        object_list(app, ui);
+    }
+    add_menu(app, ui);
     let mut beta = app.engine.beta;
     if theme::slider(ui, l.t("Yan kayma", "Sideslip"), &mut beta, -20.0..=20.0, theme::DEGREES) {
         app.set_beta(beta);
     }
-    if let Some(index) = app.selected {
-        ui.separator();
-        inspector::show(app, ui, index);
-    }
 }
 
-fn preset_choice(app: &mut Studio, ui: &mut Ui) {
-    let l = app.lang;
-    theme::caption(ui, l.t("Hazır sahne", "Preset"));
-    let current = app.scene().name.clone();
-    let combo = ComboBox::from_id_salt("preset").width(ui.available_width()).height(320.0);
-    let response = combo.selected_text(l.name(&current)).show_ui(ui, |ui| {
-        for name in presets::NAMES {
-            if theme::toggle(ui, name == current, l.name(name)).clicked() {
-                app.replace_scene(Replace::Preset(name.into()));
-            }
-        }
-    });
-    theme::mark(ui, "preset", response.response.rect);
-}
-
-fn object_list(app: &mut Studio, ui: &mut Ui) {
+pub fn object_list(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
     let objects: Vec<(String, bool)> = app.scene().objects.iter().map(|o| (o.name.clone(), o.visible)).collect();
     for (i, (name, was_visible)) in objects.into_iter().enumerate() {

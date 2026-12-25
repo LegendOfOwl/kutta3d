@@ -682,6 +682,20 @@ fn a_rotor_gives_the_scene_its_size_and_is_no_wall() {
 }
 
 #[test]
+fn the_windmill_has_walls_that_turn() {
+    let s = presets::get("windmill").unwrap();
+    assert!(s.objects[0].shape.is_solid() && s.main_rotor().is_none() && !s.is_led_by_rotor() && !s.is_symmetric(0.0));
+    assert!(s.objects[0].spin != 0.0 && s.loop_len > 0.0);
+    // It turns about its axis, and a turned blade stays in the box.
+    let (a, b) = (s.transforms(0.0, 0.0, 0.0, s.pivot()), s.transforms(0.25, 0.0, 0.0, s.pivot()));
+    assert!(a[0] != b[0] && (b[0].transform_point3(Vec3::X) - Vec3::X).length() < 1e-5);
+    let mesh = &s.objects[0].build_meshes()[0].mesh;
+    let (lo, hi) = mesh.bounds();
+    assert!(mesh.volume() > 0.0 && hi.y > 0.99 && lo.y < -0.4);
+    assert_eq!(Scene::from_json(&s.to_json()).unwrap(), s);
+}
+
+#[test]
 fn a_scene_with_the_old_propeller_opens() {
     let old = r#"{"version":1,"name":"propeller","objects":[{"name":"propeller","shape":{"Propeller":{"diameter":2.0,"blades":3,"chord":0.22,"pitch_deg":22.0,"hub":0.32}},"color":[0.7,0.7,0.7],"visible":true,"base":{"pos":[0.0,0.0,0.0],"rot":[0.0,0.0,0.0],"scale":1.0},"keys":[],"ctl":[],"spin":0.5}],"loop_len":2.0,"ground":false}"#;
     let s = Scene::from_json(old).unwrap();

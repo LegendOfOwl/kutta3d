@@ -61,7 +61,7 @@ pub fn marks(engine: &Engine, l: Lang, ui: &Ui, view: Projection, labelled: bool
 }
 
 /// Names and largest values of the curves on the wing, and whether they can be believed.
-pub fn legend(engine: &Engine, l: Lang, ui: &Ui, bottom_right: Pos2) {
+pub fn legend(engine: &Engine, l: Lang, ui: &Ui, top_right: Pos2) {
     let notes = &engine.lattice.notes;
     let mut rows: Vec<(Option<Color32>, String, String)> = vec![];
     let mut line = |color, name: &str, value: String| rows.push((Some(color), name.into(), l.digits(value)));
@@ -92,7 +92,7 @@ pub fn legend(engine: &Engine, l: Lang, ui: &Ui, bottom_right: Pos2) {
     const ROW: f32 = 18.0;
     let title = 20.0;
     let height = title + rows.len() as f32 * ROW + if warning.is_empty() { 0.0 } else { ROW };
-    let back = Rect::from_min_max(bottom_right - vec2(WIDTH, height), bottom_right).expand2(vec2(10.0, 6.0));
+    let back = Rect::from_min_max(top_right - vec2(WIDTH, 0.0), top_right + vec2(0.0, height)).expand2(vec2(10.0, 6.0));
     let painter = ui.painter();
     painter.rect_filled(back, 5.0, OVERLAY_FILL);
     let (left, right) = (back.left() + 10.0, back.right() - 10.0);

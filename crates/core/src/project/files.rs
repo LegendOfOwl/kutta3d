@@ -6,7 +6,7 @@ use crate::{
     text::Message,
 };
 use k3d_geom::{
-    afoil, exchange,
+    afoil, exchange, mesh,
     profile::{self, Node, Profile},
     scene::{Object, Scene, Shape},
     svg,
@@ -18,7 +18,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const OPEN_EXTENSIONS: [&str; 9] = ["k3d", "afoil", "svg", "dat", "stl", "obj", "glb", "gltf", "xml"];
+pub const OPEN_EXTENSIONS: [&str; 14] = ["k3d", "step", "stp", "stl", "obj", "glb", "gltf", "3mf", "ply", "off", "svg", "dat", "afoil", "xml"];
+
+/// Files that only their own CAD program reads, or that would take a whole CAD kernel.
+const OF_CAD_PROGRAMS: [&str; 22] = [
+    "sldprt", "sldasm", "slddrw", "ipt", "iam", "f3d", "f3z", "prt", "asm", "catpart", "catproduct", "cgr", "par", "psm", "x_t", "x_b", "sat", "igs", "iges", "3dm", "fcstd", "jt",
+];
 
 pub fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
@@ -59,6 +64,16 @@ fn cause(path: &Path, detail: &str) -> (String, String) {
         ),
         "corrupt geometry" => known("geometrisi bozuk, bazı noktaların koordinatı geçersiz.", "its geometry is damaged, some points have invalid coordinates."),
         "not a valid STL file" => known("STL biçiminde değil ya da yarım kalmış.", "it is not an STL file, or it was cut short."),
+        "not a STEP file" => known("STEP biçiminde değil.", "it is not a STEP file."),
+        "STEP: no solids" => known(
+            "içinde katı model ya da yüzey yok. CAD programında çizimi değil, parçayı ya da montajı STEP olarak kaydedin.",
+            "it holds no solid and no surfaces. Save the part or the assembly as STEP, not a drawing.",
+        ),
+        "STEP: too many triangles" => known("model çok büyük. Vida gibi küçük parçaları çıkarıp yeniden kaydedin.", "the model is too large. Leave out small parts such as screws and save it again."),
+        _ if detail.starts_with("STEP: ") => known(
+            &format!("yüzeylerin çoğu çözülemedi ({detail}). Aynı modeli STL olarak kaydedip deneyin."),
+            &format!("most of its faces could not be read ({detail}). Try the same model saved as STL."),
+        ),
         "glTF: no scene" => known("içinde sahne yok.", "it holds no scene."),
         "SVG has no drawable outlines" => known("içinde çizilebilir bir dış hat yok.", "it holds no outline that can be drawn."),
         "wing: panel without length" => known(
@@ -165,7 +180,13 @@ pub(crate) fn load(path: &Path) -> Result<Scene, Message> {
             vec![Object::new(&name, shape)]
         }
         "xml" => return Ok(load_plane(path)?.0),
-        "stl" | "obj" | "glb" | "gltf" => vec![Object::import_model(&name, path).map_err(fail)?],
+        extension if mesh::EXTENSIONS.contains(&extension) => vec![Object::import_model(&name, path).map_err(fail)?],
+        other if OF_CAD_PROGRAMS.contains(&other) => {
+            return Err(Message::new(
+                format!(".{other} dosyası doğrudan açılamaz. CAD programında Farklı kaydet ile STEP (.step) olarak kaydedip onu açın; STL de olur."),
+                format!("A .{other} file cannot be opened directly. In the CAD program save it as STEP (.step) and open that; STL will do as well."),
+            ));
+        }
         other => {
             return Err(Message::new(
                 format!(".{other} dosyaları desteklenmiyor. Açılabilenler: {}", OPEN_EXTENSIONS.join(", ")),

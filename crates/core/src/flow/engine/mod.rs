@@ -399,8 +399,8 @@ impl Engine {
                 self.sim = None;
                 self.out_of_memory = true;
                 self.error = Some(Message::new(
-                    "Ekran kartı belleği doldu ve akış durdu. Tünel sekmesinde daha küçük bir hücre sayısı seçin.",
-                    "The graphics card ran out of memory and the flow stopped. Choose fewer cells in the Tunnel tab.",
+                    "Ekran kartı belleği doldu ve akış durdu. Tünel başlığında daha küçük bir hücre sayısı seçin.",
+                    "The graphics card ran out of memory and the flow stopped. Choose fewer cells under Tunnel.",
                 ));
             }
             GpuEvent::Error(text) => {

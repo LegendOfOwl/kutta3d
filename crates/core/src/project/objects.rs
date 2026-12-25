@@ -9,7 +9,7 @@ use k3d_geom::{
 };
 
 /// What the menu "add object" offers.
-pub const NEW: [&str; 6] = ["wing", "sphere", "box", "cylinder", "fuselage", "propeller"];
+pub const NEW: [&str; 7] = ["wing", "sphere", "box", "cylinder", "fuselage", "propeller", "windmill"];
 
 /// One of them, in a size that suits the scene it comes into.
 pub fn new_objects(name: &str, scene: &Scene, real: &Settings) -> Vec<Object> {
@@ -29,15 +29,24 @@ pub fn new_objects(name: &str, scene: &Scene, real: &Settings) -> Vec<Object> {
 fn fit_rotor(scene: &Scene, real: &Settings, objects: &mut [Object]) {
     let metres = rotor::metres(real.chord_m, scene.reference().chord);
     for o in objects {
-        let Shape::Rotor(p) = &mut o.shape else { continue };
-        if scene.has_wing() {
-            let k = 1.4 * scene.reference().chord / p.diameter;
-            (p.diameter, p.chord, p.pitch) = (p.diameter * k, p.chord * k, p.pitch * k);
-        }
+        let suits = |d: f32| if scene.has_wing() { 1.4 * scene.reference().chord / d } else { 1.0 };
+        let diameter = match &mut o.shape {
+            Shape::Rotor(p) => {
+                let k = suits(p.diameter);
+                (p.diameter, p.chord, p.pitch) = (p.diameter * k, p.chord * k, p.pitch * k);
+                p.rpm = rotor::sensible_rpm(p, metres, real.speed);
+                p.diameter
+            }
+            Shape::Windmill { diameter, chord, hub, .. } => {
+                let k = suits(*diameter);
+                (*diameter, *chord, *hub) = (*diameter * k, *chord * k, *hub * k);
+                *diameter
+            }
+            _ => continue,
+        };
         if let Some((lo, hi)) = scene.bounds() {
-            o.base.pos = Vec3::new(lo.x - 0.25 * p.diameter, 0.5 * (lo.y + hi.y), 0.5 * (lo.z + hi.z));
+            o.base.pos = Vec3::new(lo.x - 0.25 * diameter, 0.5 * (lo.y + hi.y), 0.5 * (lo.z + hi.z));
         }
-        p.rpm = rotor::sensible_rpm(p, metres, real.speed);
     }
 }
 
@@ -66,6 +75,17 @@ mod tests {
     fn everything_in_the_menu_exists() {
         for name in NEW {
             assert!(!new_objects(name, &presets::get("wing").unwrap(), &Settings::default()).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn propellers_come_before_the_wing_in_its_size() {
+        let scene = presets::get("wing").unwrap();
+        let (front, _) = scene.bounds().unwrap();
+        for name in ["propeller", "windmill"] {
+            let o = &new_objects(name, &scene, &Settings::default())[0];
+            let (lo, hi) = Scene { objects: vec![o.clone()], ..Default::default() }.bounds().unwrap();
+            assert!(o.base.pos.x < front.x && (hi.y - lo.y) < 1.5 * scene.reference().chord, "{name}: {lo} {hi}");
         }
     }
 

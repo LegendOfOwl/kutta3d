@@ -4,7 +4,7 @@ use crate::{
     areas,
     shell::{
         app::{Plot, Studio},
-        gizmo::{self, Projection, Tool},
+        gizmo::{self, Projection},
         theme,
     },
 };
@@ -78,15 +78,15 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
         }
     }
     if !app.panels.hidden {
-        tool_bar(app, ui, rect);
-        layer_bar(app, ui, rect);
+        state_line(app, ui, rect);
+        bar(app, ui, rect);
     }
     if compared {
         name_designs(app, ui, [left, right]);
     }
     if app.panels.overlay && !app.panels.hidden {
         axis_triad(app, ui, rect);
-        areas::flow_notes(app, ui, rect, view);
+        areas::flow_notes(app, ui, rect.with_max_y(rect.bottom() - BAR), view);
         legends(app, ui, rect, left);
         hint(app, ui, rect);
     }
@@ -110,8 +110,8 @@ fn name_designs(app: &mut Studio, ui: &mut Ui, sides: [Rect; 2]) {
     let texts = compare::descriptions(app.scene(), c.pair.design(), l);
     let names = [l.t("A, düzenlenen", "A, edited"), l.t("B, saklanan", "B, kept")];
     let waiting = !c.running;
-    // Below the bars at the top, which reach over both pictures.
-    let top = if app.panels.hidden { 12.0 } else { 58.0 };
+    // Below the line on the state of the flow.
+    let top = if app.panels.hidden { 12.0 } else { 34.0 };
     for (i, side) in sides.into_iter().enumerate() {
         let place = Rect::from_min_size(side.min + vec2(12.0, top), vec2(side.width() - 24.0, 60.0));
         ui.scope_builder(UiBuilder::new().id_salt(("design", i)).max_rect(place), |ui| {
@@ -162,7 +162,7 @@ fn welcome(l: Lang, ui: &Ui, rect: Rect) {
     let lines = lines.map(|t| painter.layout_no_wrap(t.into(), font.clone(), theme::TEXT));
     let width = lines.iter().map(|g| g.size().x).fold(0.0, f32::max);
     const STEP: f32 = 28.0;
-    let back = Align2::CENTER_BOTTOM.anchor_size(rect.center_bottom() - vec2(0.0, 84.0), vec2(width, 3.0 * STEP));
+    let back = Align2::CENTER_BOTTOM.anchor_size(rect.center_bottom() - vec2(0.0, 110.0), vec2(width, 3.0 * STEP));
     painter.rect_filled(back.expand2(vec2(22.0, 12.0)), 6.0, OVERLAY_FILL);
     for (i, galley) in lines.into_iter().enumerate() {
         let at = pos2(back.center().x - 0.5 * galley.size().x, back.top() + STEP * i as f32 + 4.0);
@@ -193,76 +193,86 @@ fn move_camera(app: &mut Studio, ui: &Ui, response: &Response, rect: Rect) {
 
 // ---- controls over the picture ----
 
-fn floating_bar(ui: &mut Ui, name: &str, anchor: Align2, rect: Rect, content: impl FnOnce(&mut Ui)) {
-    let inner = rect.shrink(12.0);
-    let layout =
-        if anchor.x() == Align::RIGHT { Layout::right_to_left(Align::Min) } else { Layout::left_to_right(Align::Min) };
-    let bar = Rect::from_min_size(inner.min, vec2(inner.width(), 32.0));
-    ui.scope_builder(UiBuilder::new().id_salt(name).max_rect(bar).layout(layout), |ui| {
-        Frame::new().fill(OVERLAY_FILL).corner_radius(5.0).inner_margin(Margin::same(3)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.horizontal(content);
+/// Height that the bar at the bottom takes with the gap below it.
+const BAR: f32 = 58.0;
+
+/// Pause and the common layers, with all others in a menu.
+fn bar(app: &mut Studio, ui: &mut Ui, rect: Rect) {
+    let l = app.lang;
+    let area = Area::new(Id::unique("bar")).order(Order::Background).pivot(Align2::CENTER_BOTTOM).fixed_pos(rect.center_bottom() - vec2(0.0, 14.0));
+    let frame = Frame::new().fill(OVERLAY_FILL).stroke(Stroke::new(1.0, theme::RULE)).corner_radius(8.0).inner_margin(Margin::same(6));
+    area.constrain(false).show(ui.ctx(), |ui| {
+        frame.show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = vec2(9.0, 4.0);
+            ui.horizontal(|ui| {
+                let running = app.playback.running;
+                let label = if running { l.t("Duraklat", "Pause") } else { l.t("Sürdür", "Resume") };
+                if theme::toggle(ui, !running, label).on_hover_text(l.t("Akışı durdurur ya da sürdürür (Space)", "Stops the flow or lets it go on (Space)")).clicked() {
+                    app.playback.running ^= true;
+                }
+                if theme::toggle(ui, false, l.t("Baştan", "Restart")).on_hover_text(l.t("Akışı baştan başlatır (.)", "Begins the flow anew (.)")).clicked() {
+                    app.engine.reset();
+                }
+                ui.separator();
+                let view = &mut app.engine.view;
+                let all = [
+                    (&mut view.vortices.on, l.t("Duman", "Smoke"), "Q"),
+                    (&mut view.streamlines.on, l.t("Akım çizgileri", "Streamlines"), "S"),
+                    (&mut view.slices.z.on, l.t("Kesit", "Slice"), "V"),
+                    (&mut view.drops.on, l.t("Yağmur", "Rain"), "P"),
+                    (&mut view.air_grid.on, l.t("Hava ızgarası", "Air grid"), "H"),
+                    (&mut view.smoke.on, l.t("Duman çizgileri", "Smoke lines"), "B"),
+                    (&mut view.dye.on, l.t("Yüzey boyası", "Surface dye"), "D"),
+                ];
+                let mut others = vec![];
+                for (i, (on, text, key)) in all.into_iter().enumerate() {
+                    // One that is switched on in the menu stays at hand until it is off; the dye is on from the beginning.
+                    if (i < COMMON || *on && key != "D") && theme::toggle(ui, *on, text).on_hover_text(key).clicked() {
+                        *on ^= true;
+                    }
+                    if i >= COMMON {
+                        others.push((on, text, key));
+                    }
+                }
+                theme::menu(ui, l.t("Hepsi", "All"), "layers menu", |ui| {
+                    ui.set_min_width(170.0);
+                    for (on, text, key) in others {
+                        ui.horizontal(|ui| {
+                            theme::checkbox(ui, on, text);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(key).color(theme::MUTED)));
+                        });
+                    }
+                    theme::note(ui, l.t("Ayarları solda, Görünüm altında", "Settings on the left, under View"));
+                });
+            });
         });
     });
 }
 
-fn tool_bar(app: &mut Studio, ui: &mut Ui, rect: Rect) {
-    let l = app.lang;
-    floating_bar(ui, "tools", Align2::LEFT_TOP, rect, |ui| {
-        for (tool, text, key) in [
-            (Tool::Select, l.t("Seç", "Select"), "Esc"),
-            (Tool::Move, l.t("Taşı", "Move"), "W"),
-            (Tool::Rotate, l.t("Döndür", "Rotate"), "E"),
-            (Tool::Scale, l.t("Ölçekle", "Scale"), "R"),
-        ] {
-            if theme::toggle(ui, app.tool == tool, text).on_hover_text(key).clicked() {
-                app.tool = tool;
-            }
-        }
-    });
-}
+/// So many layers have a place of their own in the bar.
+const COMMON: usize = 3;
 
-fn layer_bar(app: &mut Studio, ui: &mut Ui, rect: Rect) {
+/// What the flow is doing, where that is not plain, and what the numbers are worth.
+fn state_line(app: &Studio, ui: &Ui, rect: Rect) {
     let l = app.lang;
-    let view = &mut app.engine.view;
-    let mut hidden: &[&str] = &[];
-    let mut layers = [
-        (&mut view.dye.on, l.t("Boya", "Dye"), "D"),
-        (&mut view.smoke.on, l.t("Duman çizgileri", "Smoke lines"), "B"),
-        (&mut view.streamlines.on, l.t("Akım çizgileri", "Streamlines"), "S"),
-        (&mut view.air_grid.on, l.t("Hava ızgarası", "Air grid"), "H"),
-        (&mut view.drops.on, l.t("Yağmur", "Rain"), "P"),
-        (&mut view.vortices.on, l.t("Duman", "Smoke"), "Q"),
-        (&mut view.slices.z.on, l.t("Kesit", "Slice"), "V"),
-    ];
-    // In a small window the less common ones stay in the Layers tab, so that this bar does not
-    // cover the tools on the left.
-    let font = TextStyle::Button.resolve(ui.style());
-    let width = |text: &str| ui.painter().layout_no_wrap(text.into(), font.clone(), Color32::WHITE).size().x + 20.0;
-    let room = rect.width() - TOOLS_WIDTH;
-    for n in 0..=LESS_COMMON.len() {
-        hidden = &LESS_COMMON[..n];
-        if layers.iter().filter(|(_, _, key)| !hidden.contains(key)).map(|(_, text, _)| width(text)).sum::<f32>() <= room {
-            break;
-        }
-    }
-    floating_bar(ui, "layers", Align2::RIGHT_TOP, rect, |ui| {
-        for (on, text, key) in layers.iter_mut().filter(|(_, _, key)| !hidden.contains(key)) {
-            if theme::toggle(ui, **on, text).on_hover_text(*key).clicked() {
-                **on ^= true;
-            }
-        }
-    });
+    let (text, color) = if app.software {
+        (l.t("Ekran kartı yok, işlemciyle çok yavaş", "No graphics card, very slow"), theme::WARNING)
+    } else if app.is_importing() {
+        (l.t("Dosya okunuyor…", "Reading the file…"), theme::ACCENT)
+    } else if app.engine.is_building() {
+        (l.t("Geometri hazırlanıyor…", "Building geometry…"), theme::ACCENT)
+    } else {
+        (l.t("Sonuçlar nitel, doğrulanmış CFD değildir", "Results are qualitative, not validated CFD"), theme::MUTED)
+    };
+    ui.painter().text(rect.left_top() + vec2(14.0, 11.0), Align2::LEFT_TOP, text, FontId::proportional(12.0), color);
 }
-
-/// Keys of the layers that leave the bar first when it gets narrow.
-const LESS_COMMON: [&str; 5] = ["B", "S", "D", "P", "H"];
-/// The bar with select, move, rotate and scale, and the gaps around both bars.
-const TOOLS_WIDTH: f32 = 262.0;
 
 fn axis_triad(app: &Studio, ui: &Ui, rect: Rect) {
     let camera = app.engine.camera;
-    let center = rect.left_bottom() + vec2(42.0, -42.0);
+    // Above the bar where that reaches so far to the left.
+    let center = rect.left_bottom() + vec2(42.0, if rect.width() < 760.0 { -42.0 - BAR } else { -42.0 });
     for (i, axis) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
         let direction = vec2(camera.right().dot(axis), -camera.up().dot(axis));
         let color = theme::AXES[i].gamma_multiply(0.85);
@@ -321,22 +331,24 @@ fn legends(app: &Studio, ui: &Ui, rect: Rect, left: Rect) {
             fields.push(field);
         }
     }
-    let mut corner = rect.right_bottom() - vec2(16.0, 14.0);
+    // The lower right corner of the first, below which the others follow.
+    // With two designs below the name of B and its buttons.
+    let mut corner = rect.right_top() + vec2(-22.0, if app.compare.is_some() { 154.0 } else { 58.0 });
     for field in fields {
         let vorticity = view.slices.vorticity_range;
         let color = |v| field_color(view.palette, field, v, vorticity);
         color_scale(ui, corner, &legend_name(app, field), field_range(field, vorticity), color);
-        corner.y -= 54.0;
+        corner.y += 58.0;
     }
     let notes = &app.engine.lattice.notes;
     if let Some(end) = notes.load_range {
         let color = |v: f32| field_color(view.palette, Field::Cp, v * 1.5 / end, 1.0);
         color_scale(ui, corner, l.t("Yük: üst − alt yüzey Cp", "Load: upper − lower Cp"), [-end, end], color);
-        corner.y -= 54.0;
+        corner.y += 58.0;
     }
     if view.body.color == BodyColor::Catch && view.drops.on && app.engine.render.allow_catch && !notes.all_glass {
         color_scale(ui, corner, l.t("Birikme, β", "Catch, β"), [0.0, 1.0], |v| catch_color(view.palette, v));
-        corner.y -= 54.0;
+        corner.y += 58.0;
     }
     // The colours below zero mark friction against the wind.
     let shear = app.engine.sim.as_ref().filter(|s| s.params().shear && view.body.color == BodyColor::Friction && !notes.all_glass);
@@ -345,12 +357,13 @@ fn legends(app: &Studio, ui: &Ui, rect: Rect, left: Rect) {
     for (name, end) in simulated.into_iter().chain(analysed) {
         let color = |v: f32| friction_color(view.palette, v, end);
         color_scale(ui, corner, name, [-end, end], color);
-        corner.y -= 54.0;
+        corner.y += 58.0;
     }
+    corner.y -= 48.0;
     // The scales are the same for two designs, the largest values are not.
     match &app.compare {
         Some(c) => {
-            areas::legend(&app.engine, l, ui, pos2(left.right() - 16.0, corner.y));
+            areas::legend(&app.engine, l, ui, pos2(left.right() - 22.0, corner.y));
             areas::legend(&c.pair.engine, l, ui, corner);
         }
         None => areas::legend(&app.engine, l, ui, corner),
@@ -410,13 +423,13 @@ fn color_scale(ui: &Ui, bottom_right: Pos2, name: &str, [low, high]: [f32; 2], c
     }
 }
 
-/// One line at the bottom when something needs explaining.
+/// One line above the bar when something needs explaining.
 fn hint(app: &Studio, ui: &Ui, rect: Rect) {
     let l = app.lang;
     let text = if app.engine.sim.is_none() && app.engine.is_building() {
         l.t("Tünel hazırlanıyor…", "Preparing the tunnel…")
     } else if app.engine.sim.is_none() {
-        l.t("Tünel yok. Tünel sekmesinden hücre sayısı seçin.", "No tunnel. Choose the cells in the Tunnel tab.")
+        l.t("Tünel yok. Tünel başlığından hücre sayısı seçin.", "No tunnel. Choose the cells under Tunnel.")
     } else if app.aiming {
         l.t(
             "Modelin bir yerine veya havaya tıklayın: parçacık rüzgârla oraya doğru bırakılır.",
@@ -434,7 +447,7 @@ fn hint(app: &Studio, ui: &Ui, rect: Rect) {
     };
     let painter = ui.painter();
     let galley = painter.layout_no_wrap(text.into(), FontId::proportional(13.0), theme::WARNING);
-    let place = Align2::CENTER_BOTTOM.anchor_size(rect.center_bottom() - vec2(0.0, 18.0), galley.size());
+    let place = Align2::CENTER_BOTTOM.anchor_size(rect.center_bottom() - vec2(0.0, BAR + 12.0), galley.size());
     painter.rect_filled(place.expand2(vec2(10.0, 5.0)), 5.0, OVERLAY_FILL);
     painter.galley(place.min, galley, theme::WARNING);
 }

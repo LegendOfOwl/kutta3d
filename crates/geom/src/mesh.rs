@@ -1,6 +1,10 @@
-//! Triangle meshes: lofts, primitives and STL/OBJ/GLB import.
+//! Triangle meshes: lofts, primitives and model files. OBJ and glTF are read here, the others by `formats` and `step`.
 
-use crate::profile::{self, resample};
+use crate::{
+    formats,
+    profile::{self, resample},
+    step,
+};
 use glam::{Mat4, Vec2, Vec3, vec3};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -53,7 +57,7 @@ impl TriMesh {
     }
 
     /// Add a piece in one material, which joins an equal one that is there already.
-    fn append_in(&mut self, o: &TriMesh, m: Material) {
+    pub(crate) fn append_in(&mut self, o: &TriMesh, m: Material) {
         let known = self.materials.iter().position(|k| *k == m);
         let i = known.unwrap_or_else(|| {
             // Nobody tells more than 256 apart; the rest take the last one.
@@ -286,11 +290,18 @@ pub fn cuboid(s: Vec3) -> TriMesh {
     loft(&rings, [&o, &o])
 }
 
-/// Load STL, OBJ, GLB or glTF as one merged mesh in file coordinates.
+/// Files that `load` reads.
+pub const EXTENSIONS: [&str; 9] = ["step", "stp", "stl", "obj", "glb", "gltf", "3mf", "ply", "off"];
+
+/// Load a model of any of these kinds as one merged mesh in file coordinates.
 pub fn load(path: &Path) -> Result<TriMesh, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let bytes = || std::fs::read(path).map_err(|e| e.to_string());
     let m = match ext.as_str() {
-        "stl" => load_stl(&std::fs::read(path).map_err(|e| e.to_string())?)?,
+        "stl" => formats::stl(&bytes()?)?,
+        "ply" => formats::ply(&bytes()?)?,
+        "off" => formats::off(&bytes()?)?,
+        "3mf" => formats::three_mf(&bytes()?)?,
         "obj" => {
             let opt = tobj::LoadOptions { triangulate: true, single_index: true, ..Default::default() };
             let (models, library) = tobj::load_obj(path, &opt).map_err(|e| e.to_string())?;
@@ -316,6 +327,7 @@ pub fn load(path: &Path) -> Result<TriMesh, String> {
             }
             m
         }
+        "step" | "stp" => step::load(&bytes()?)?,
         _ => return Err(format!("unsupported format: .{ext}")),
     };
     if m.tri.is_empty() {
@@ -414,38 +426,6 @@ fn gltf_node(n: &gltf::Node, parent: Mat4, buf: &[gltf::buffer::Data], images: &
     }
 }
 
-fn load_stl(b: &[u8]) -> Result<TriMesh, String> {
-    let mut m = TriMesh::default();
-    let mut push = |v: [Vec3; 3]| {
-        let k = m.pos.len() as u32;
-        m.pos.extend(v);
-        m.tri.push([k, k + 1, k + 2]);
-    };
-    let count = b.get(80..84).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as usize);
-    // Some binary files also begin with "solid", so trust the size, not the tag.
-    if let Some(n) = count
-        && n > 0
-        && b.len() >= 84 + n.saturating_mul(50)
-    {
-        for t in b[84..].chunks_exact(50).take(n) {
-            let f = |i: usize| f32::from_le_bytes(t[i..i + 4].try_into().unwrap());
-            push([0, 1, 2].map(|k| vec3(f(12 + k * 12), f(16 + k * 12), f(20 + k * 12))));
-        }
-        return Ok(m);
-    }
-    let s = std::str::from_utf8(b).map_err(|_| "not a valid STL file")?;
-    let v: Vec<Vec3> = s
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("vertex"))
-        .filter_map(|l| {
-            let c: Vec<f32> = l.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-            (c.len() == 3).then(|| vec3(c[0], c[1], c[2]))
-        })
-        .collect();
-    v.chunks_exact(3).for_each(|c| push([c[0], c[1], c[2]]));
-    Ok(m)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,15 +444,5 @@ mod tests {
         for m in [sph, cyl, cub, pr] {
             assert!(m.open_edge_fraction() < 1e-6);
         }
-    }
-
-    #[test]
-    fn stl_ascii_and_binary() {
-        let a = b"solid x\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid";
-        assert_eq!(load_stl(a).unwrap().tri.len(), 1);
-        let mut b = vec![0u8; 84 + 50];
-        b[80] = 1;
-        b[84 + 12..84 + 16].copy_from_slice(&2.0f32.to_le_bytes());
-        assert_eq!(load_stl(&b).unwrap().pos[0].x, 2.0);
     }
 }

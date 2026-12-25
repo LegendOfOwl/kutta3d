@@ -144,7 +144,7 @@ pub fn problem_text(p: Problem, l: Lang) -> String {
             Lang::Turkish => format!("Mach {mach:.2}: hızlı hesap Mach {MAX_MACH} üstünde geçerli değil, bu yüzden sayı gösterilmez. Hızı düşürün."),
             Lang::English => format!("Mach {mach:.2}: the fast analysis does not hold beyond Mach {MAX_MACH}, so no numbers are shown. Lower the speed."),
         }),
-        Problem::NoSpeed => l.t("Hız sıfır. Model sekmesinden bir uçuş hızı girin.", "The speed is zero. Enter a speed of flight in the Model tab.").into(),
+        Problem::NoSpeed => l.t("Hız sıfır. Soldan bir uçuş hızı girin.", "The speed is zero. Enter a speed of flight on the left.").into(),
         Problem::TooShort => l.t("Burun ile kuyruk konisi roketten uzun. Boyu artırın.", "Nose and boat tail are longer than the rocket. Raise its length.").into(),
         Problem::FinPlace => l.t("Kanatçıklar gövdeye sığmıyor. Kök veterini ya da arkaya uzaklığı azaltın.", "The fins do not fit on the body. Reduce their root chord or the distance to the rear end.").into(),
         Problem::FinCount => l.t("Üç ile altı arasında kanatçık gerekir.", "It needs three to six fins.").into(),
@@ -165,7 +165,7 @@ pub fn warnings(r: &RocketReport, scene: &Scene, l: Lang) -> Vec<String> {
         }));
     }
     if !r.is_balanced() {
-        out.push(l.t("Ağırlık merkezi roketin dışında, bu yüzden marj yazılmıyor. Model sekmesinden düzeltin.", "The centre of gravity lies outside the rocket, so no margin is given. Correct it in the Model tab.").into());
+        out.push(l.t("Ağırlık merkezi roketin dışında, bu yüzden marj yazılmıyor. Soldan düzeltin.", "The centre of gravity lies outside the rocket, so no margin is given. Correct it on the left.").into());
     }
     if r.state.as_ref().is_ok_and(|s| s.mach > FAST) {
         out.push(l.digits(match l {

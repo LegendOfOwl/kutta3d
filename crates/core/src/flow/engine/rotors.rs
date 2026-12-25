@@ -172,8 +172,8 @@ impl Engine {
             let cells = d.radius / domain.dx;
             (cells < 6.0).then(|| {
                 Message::new(
-                    format!("Pervanenin yarıçapı bu ızgarada yalnız {cells:.0} hücre; akışa etki etmesi için en az 6 gerekir. Tünel sekmesinde daha çok hücre seçin."),
-                    format!("The rotor has a radius of only {cells:.0} cells on this grid and needs 6 to act on the air. Choose more cells in the Tunnel tab."),
+                    format!("Pervanenin yarıçapı bu ızgarada yalnız {cells:.0} hücre; akışa etki etmesi için en az 6 gerekir. Tünel başlığında daha çok hücre seçin."),
+                    format!("The rotor has a radius of only {cells:.0} cells on this grid and needs 6 to act on the air. Choose more cells under Tunnel."),
                 )
             })
         });

@@ -424,6 +424,13 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   they are pale lines on the wing page and extra rows with a `curve` column in the wing polar CSV.
   CL, Cm, the plots and the CSV files of the measurement panel are always those of the simulation, and say so.
 * `project/export/` writes the tables (CSV, and the polar text of XFOIL and XFLR5, which some readers take apart by line and column).
+* `Shape::Windmill` is the propeller of versions 0.1 to 0.3, back for its picture: walls that turn (`Object::spin`), tip speed at most about 1.35 times the wind, no thrust. `Shape::Rotor` is the one that
+  is calculated. Old files with a `Propeller` still become a `Rotor`.
+* Model files: `geom/src/mesh.rs` (`load`, `EXTENSIONS`), `formats.rs` (STL, PLY, OFF, 3MF) and `step/` (AP203/214/242). `part21` notes where the entities stand and reads
+  one when asked; `curve` and `surface` give points and parameters; `face` unrolls the edges in the parameters of the surface, cuts bands and caps open and fills them with a
+  constrained Delaunay triangulation (`spade`); `mod` finds the parts, their places and colours. Neighbouring faces share the points of an edge, so the shell is closed.
+  Chords stay within 4e-4 of the size of the model, at least 12 to a turn. Checked against foxtrot on 39 files (NIST, assemblies): volumes agree, it also reads the four on which that one stops,
+  and the CRM aircraft of NASA (265 MB, 38 041 faces) takes 2 s with 13 faces left out. Not read: IGES, tessellated STEP, the files of single CAD programs.
 * `project/reshape.rs` changes a whole section (flap, thickness, camber, trailing edge, blend) from the outline it had when the
   group was opened, and `profile::fit` turns the result into nodes: least squares for the handles, more nodes until the
   outline is within 0.02 % of the chord (0.052 % measured at worst, between nodes beside a flap hinge). Custom sections go to the analysis
@@ -457,9 +464,13 @@ tests on the card, which GitHub cannot run:
 
 * Central 3D viewport: orbit (left drag on empty space), pan (right/middle drag), zoom (wheel), F frames
   the model, 1/3/7 axis views. Click selects an object; gizmo W move, E rotate, R scale.
-* Left panel "Sahne": presets, object list, parameters of the selected object. Right panel "Ölçümler": CL,
-  CD, L/D, Cm, centre of pressure, flow state (attached/separating/stalled), Re, plots: live CL-alpha
-  polar, CL-CD, spanwise load against the ellipse, force history. View controls grouped by layer.
+* The interface shows little at first. `panels/start.rs` asks what to look at; it covers everything while `Panels::start` is set, and the flow stands
+  still behind it. It comes at a start without `--preset`, `--scene`, `--script` or `--open`, from the logo and with Ctrl+N. `areas::starts` says what is on it,
+  and a test sees that every preset can be reached.
+* Left: angle and speed, the few fields one changes most, then headings (`theme::fold`): more shape, controls, position, scene, tunnel, view. Right: CL, CD,
+  L/D, state and one curve (`areas::main_chart`), everything else below "Details". `Studio::open` holds the open headings and is remembered with the
+  settings, like the last files (`Settings::recent`). A new control goes below a heading unless most people need it every time.
+* Over the picture: one bar at the bottom with pause and the common layers, the others in its menu; colour scales at the top right.
 * Bottom: timeline (scrub, keys, drag keys, copy/paste pose, loop length, play), and the section editor
   as a mode: pen, drag nodes and handles, insert/delete, auto-smooth, cut into two parts, NACA/.dat/SVG load.
 * Wings with breaks (`areas/wing/stations.rs`): a table with a row per station takes the place of the sliders for taper, sweep, twist and dihedral; span and chord
@@ -473,7 +484,7 @@ tests on the card, which GitHub cannot run:
   analysis window). `version` stays 1: 0.1 skips the fields, and a file without them opens as before.
 * Two Reynolds numbers, one rule: everything of the simulation is at `Engine::effective_re()` (the one asked for, or the highest that the
   grid resolves), everything of the fast analysis at `analysis::wing::Settings::re()` = real speed * mean chord / 1.5e-5 m2/s. Nothing is
-  calculated back from the other. The default real aircraft (0.15 m, 10 m/s) has the Re at which the tunnel starts.
+  calculated back from the other. But a tunnel that is at the real number follows it when speed or chord are changed (`measure::linked`). The default real aircraft (0.15 m, 10 m/s) has the Re at which the tunnel starts.
 * `flow/metrics.rs`, steadiness: after the time that a change needs, the newest 6 passages (at first half of the time since the change) are
   split into halves. A change of CL or CD from half to half beyond the limits, and beyond what chance does in a swaying flow, keeps the
   verdict open; then the scatter decides between `Steady` and `Fluctuating`. After a verdict only a new change opens it again. The limits

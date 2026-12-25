@@ -1,7 +1,7 @@
 //! The state of the window and what happens in one frame.
 
 use crate::{
-    areas::StationDrag,
+    areas::{self, StationDrag},
     cli::{DEFAULT_SIZE, Options},
     panels::{
         self,
@@ -39,6 +39,7 @@ use k3d_core::{
 use eframe::{egui::*, egui_wgpu::RenderState};
 use k3d_geom::scene::Scene;
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -49,13 +50,6 @@ pub enum Replace {
     Preset(String),
     File(PathBuf),
     Quit,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum LeftTab {
-    Model,
-    Layers,
-    Solver,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -73,6 +67,8 @@ pub enum Plot {
 
 /// Which parts of the interface are visible.
 pub struct Panels {
+    /// The screen on which one chooses what to look at, in place of everything else.
+    pub start: bool,
     pub left: bool,
     pub right: bool,
     pub timeline: bool,
@@ -118,7 +114,12 @@ pub struct Studio {
     pub gizmo_drag: Option<GizmoDrag>,
     pub playback: Playback,
     pub panels: Panels,
-    pub left_tab: LeftTab,
+    /// Headings in the side panels that are open.
+    pub open: BTreeSet<String>,
+    /// Files opened or saved last, the newest first.
+    pub recent: Vec<PathBuf>,
+    /// Pictures of the start screen, once it was shown.
+    pub start_pictures: Vec<TextureHandle>,
     pub plot: Plot,
     /// The next click in the picture releases a particle to follow.
     pub aiming: bool,
@@ -235,6 +236,14 @@ impl Studio {
             Err(e) => (None, Some(Message::with_detail("UDP dinlenemiyor", "Cannot listen for UDP", e))),
         };
         let script = Script::from_options(&options)?;
+        // Whoever asked for something does not want to be asked.
+        let start = options.open == "start" || (!is_a_test && !options.hide_ui && options.open.is_empty() && options.scene.is_none() && !options.preset_chosen && options.udp.is_none() && options.demo == 0.0);
+        let mut open: BTreeSet<String> = settings.open.into_iter().collect();
+        open.extend(match options.open.as_str() {
+            "layers" => Some("view".into()),
+            "solver" => Some("tunnel".into()),
+            _ => None,
+        });
         let has_keys = scene.objects.iter().any(|o| !o.keys.is_empty());
         let file = options.scene.filter(|p| load_error.is_none() && files::extension(p) == files::OPEN_EXTENSIONS[0]);
         let mut studio = Studio {
@@ -247,6 +256,7 @@ impl Studio {
             gizmo_drag: None,
             playback: Playback { running: true, auto_steps: true, fixed_steps: 6, single_step: false },
             panels: Panels {
+                start,
                 left: true,
                 right: true,
                 timeline: options.open == "timeline" || has_keys,
@@ -255,11 +265,9 @@ impl Studio {
                 analysis: options.open == "analysis" || extras.analysis.is_some(),
                 overlay: true,
             },
-            left_tab: match options.open.as_str() {
-                "layers" => LeftTab::Layers,
-                "solver" => LeftTab::Solver,
-                _ => LeftTab::Model,
-            },
+            open,
+            recent: settings.recent,
+            start_pictures: vec![],
             plot: Plot::History,
             aiming: false,
             section_editor: None,
@@ -307,7 +315,7 @@ impl Studio {
             window_size: settings.window,
             maximized: settings.maximized,
         };
-        studio.select((!studio.scene().objects.is_empty()).then_some(0));
+        studio.select(areas::first_object(studio.scene()));
         if options.open == "section" {
             studio.open_section_editor(Section::Root);
         }
@@ -333,6 +341,12 @@ impl Studio {
 
     pub fn render_state(&self) -> &RenderState {
         &self.render_state
+    }
+
+    pub fn set_language(&mut self, l: Lang) {
+        self.lang = l;
+        // The fields hold names in the language.
+        self.select(self.selected);
     }
 
     /// Frame the model again when the picture has its new size.
@@ -476,6 +490,8 @@ impl Studio {
             window: self.window_size,
             maximized: self.maximized,
             looks: self.engine.looks(),
+            recent: self.recent.clone(),
+            open: self.open.iter().cloned().collect(),
         };
         settings.save();
     }
@@ -521,8 +537,8 @@ impl Studio {
             self.tuner = None;
         } else {
             self.show_message(Message::new(
-                "Çözünürlük ekran kartına göre seçildi. Tünel sekmesinden değiştirilebilir.",
-                "The resolution was chosen to suit the graphics card. It can be changed in the Tunnel tab.",
+                "Çözünürlük ekran kartına göre seçildi. Tünel başlığından değiştirilebilir.",
+                "The resolution was chosen to suit the graphics card. It can be changed under Tunnel.",
             ));
         }
     }
@@ -557,7 +573,10 @@ impl Studio {
     }
 
     fn steps_this_frame(&mut self) -> u32 {
-        if std::mem::take(&mut self.playback.single_step) {
+        if self.panels.start {
+            // Nobody sees it.
+            0
+        } else if std::mem::take(&mut self.playback.single_step) {
             metrics::MIN_STEPS
         } else if !self.playback.running {
             0
@@ -661,6 +680,10 @@ impl eframe::App for Studio {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        if self.panels.start {
+            panels::start::show(self, ui);
+            return panels::dialogs::show(self, ui.ctx());
+        }
         if !self.panels.hidden {
             self.show_panels(ui);
         }
@@ -685,8 +708,6 @@ fn panel_sizes(least: f32, most: f32) -> std::ops::RangeInclusive<f32> {
 impl Studio {
     fn show_panels(&mut self, ui: &mut Ui) {
         Panel::top("menu").exact_size(46.0).frame(theme::frame()).show(ui, |ui| panels::bars::top(self, ui));
-        let status_frame = Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(12, 4));
-        Panel::bottom("status").exact_size(29.0).frame(status_frame).show(ui, |ui| panels::bars::status(self, ui));
         if self.panels.left {
             side_panel(Panel::left("scene"), ui, |ui| panels::left(self, ui));
         }

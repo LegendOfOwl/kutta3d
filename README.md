@@ -27,7 +27,7 @@ From the [releases page](https://github.com/LegendOfOwl/kutta3d/releases):
 The Windows program is not signed, so Windows may warn at the first start: choose "More info" and "Run anyway".
 The interface is in English and Turkish. It follows the system; the button at the top right switches.
 
-It needs a graphics card with Vulkan or DirectX 12. Speed depends on the card; fewer cells in the Tunnel tab keep it fluid on
+It needs a graphics card with Vulkan or DirectX 12. Speed depends on the card; fewer cells under "Tunnel" keep it fluid on
 weaker ones. As an example, an RTX 4080 Laptop reaches 63-70 fps with 8 million cells and smoke. See
 [what was tested](#tested-on).
 
@@ -42,7 +42,10 @@ cargo run --release -p kutta3d
 - **Wings:** NACA 4/5-digit sections, span, taper, sweep, twist, dihedral, winglets, flaps and ailerons. "Add break" splits a wing
   into panels (up to seven), each with its own chord, sweep, dihedral, twist and section, in a table from root to tip; the breaks can also be
   dragged along the span in the picture. The airliner and the sailplane are built that way.
-- **Your own models:** STL, OBJ and GLB/glTF with their material colours, SVG outlines and `.dat` sections. Drop the file on the
+- **Start screen:** wings and aircraft, propellers and helicopters, rockets, or any other body. You choose what to look at, and only its settings
+  appear; what one needs less often stands below headings that stay open once you opened them.
+- **Your own models:** STEP from any CAD program (solids, assemblies and colours), STL, 3MF, PLY, OFF, OBJ and GLB/glTF with their
+  material colours, SVG outlines and `.dat` sections. Files that only their own program reads, such as SolidWorks `.sldprt`, have to be saved as STEP there. Drop the file on the
   window: a model takes the place of an unchanged preset, or else stands beside the other objects; a `.dat` becomes the section of
   the selected wing.
 - **Pictures of the flow:** shaded smoke shed from the surfaces, a bending grid of air, streamlines, surface dye, section planes,
@@ -54,6 +57,7 @@ cargo run --release -p kutta3d
 - **Propellers and helicopter rotors:** diameter, blades, chord, pitch or twist, and rotation. Blade elements give thrust, power, efficiency
   and, for a helicopter of the mass you enter, the power over speed; the program finds the blade angles by itself. The flow gets that thrust
   and swirl as a disc, so you see the slipstream speed up, contract and turn, and what it does to a wing behind it.
+  The "windmilling propeller" is another thing: its blades are walls that turn in the flow, so their wake and tip vortices are simulated, but slowly and without thrust.
 - **Rockets below the speed of sound:** nose, body, boat tail and three to six fins, with the mass and the centre of gravity that you enter.
   Whether it is stable, by how many calibres, where the centre of pressure lies and what the drag is made of comes from the method of Barrowman and
   changes while you drag; both centres are marked on the rocket. The flow shows it coasting, with the motor off. No motors, flight paths, stages or supersonic flow.
@@ -70,6 +74,8 @@ cargo run --release -p kutta3d
 - **Scene files (`.k3d`)** keep the angles, Reynolds number, real size and speed, mass, centre of gravity and camera path with the
   objects, and undo covers all of them.
 
+![The start screen: wings, propellers, rockets or any other body, and a place for your own file](docs/baslangic.jpg)
+
 ![Air bending around a sphere](docs/kure.jpg)
 
 ![Skin friction lines on a sphere; blue marks flow running backwards behind the separation](docs/surtunme.jpg)
@@ -79,6 +85,8 @@ cargo run --release -p kutta3d
 ![The fast analysis drawn on an airliner](docs/hizli-hesap.jpg)
 
 ![A propeller in front of a wing, with the suction of the washed part in deeper blue, and a helicopter in forward flight](docs/rotor.jpg)
+
+![The windmilling propeller: blades that turn in the flow, with the wake they leave](docs/donen-pervane.jpg)
 
 ![A model rocket with its centre of pressure and centre of gravity, and the stability margin on the right](docs/roket.jpg)
 
@@ -239,7 +247,7 @@ processor, at about 2 fps. **AMD cards, Intel Arc and macOS have not been tested
 Actions with a software renderer, not yet on a real Linux desktop. Reports are welcome; please add the output of
 `kutta3d --list-gpus`.
 
-On the first start the program measures the card and picks a resolution that suits it. You can change it in the Tunnel tab.
+On the first start the program measures the card and picks a resolution that suits it. You can change it on the left, under "Tunnel".
 
 ## Code
 
@@ -260,4 +268,5 @@ Details are in [DESIGN.md](DESIGN.md). Tests: `cargo test --release` (some need 
 The aircraft in the pictures is the NASA Common Research Model with a fin added by us; the car is
 [DrivAerML](https://huggingface.co/datasets/neashton/drivaerml) (Ashton et al., CC BY-SA 4.0, simplified). Neither is part of this
 repository. The numbers in `validation/xflr5` were produced with XFLR5 6.61; no code was taken from it. The measured rotors in
-`crates/aero/examples/rotor_data` are from reports of NACA and NASA, named there.
+`crates/aero/examples/rotor_data` are from reports of NACA and NASA, named there. The STEP reader triangulates faces the way
+[foxtrot](https://github.com/Formlabs/foxtrot) by Matt Keeter does, written anew; its test file is a model of NIST.

@@ -14,5 +14,8 @@ gltf.workspace = true
 rayon.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+spade.workspace = true
+flate2.workspace = true
+roxmltree.workspace = true
 tobj.workspace = true
 usvg.workspace = true

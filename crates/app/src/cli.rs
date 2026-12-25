@@ -26,6 +26,8 @@ pub const DEFAULT_SIZE: [u32; 2] = [1600, 900];
 #[derive(Clone)]
 pub struct Options {
     pub preset: String,
+    /// It was asked for by name.
+    pub preset_chosen: bool,
     pub scene: Option<PathBuf>,
     pub shot: Option<PathBuf>,
     pub film: Option<PathBuf>,
@@ -57,6 +59,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             preset: "wing".into(),
+            preset_chosen: false,
             scene: None,
             shot: None,
             film: None,
@@ -90,7 +93,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, 
     while let Some(key) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("missing value for {key}"));
         match key.as_str() {
-            "--preset" => o.preset = value()?,
+            "--preset" => (o.preset, o.preset_chosen) = (value()?, true),
             "--scene" => o.scene = Some(value()?.into()),
             "--shot" => o.shot = Some(value()?.into()),
             "--film" => o.film = Some(value()?.into()),

@@ -2,7 +2,6 @@
 //! come from the fast analysis unless they say otherwise.
 
 use crate::{
-    panels::measure,
     shell::{
         actions::Edit,
         app::{Plot, Studio},
@@ -111,9 +110,6 @@ pub fn fields(app: &mut Studio, ui: &mut Ui, index: usize, old: &RocketParams) {
     let help = l.t("Burnun ucundan ölçülür. Fırlatma için dolu motorla ölçün: merkez daha geride, marj daha küçüktür. Roketi parmağınızda dengeleyerek bulabilirsiniz.", "From the tip of the nose. For the launch measure it with the full motor: it lies further back and the margin is smaller. You find it by balancing the rocket on a finger.");
     size(ui, l.t("Ağırlık merkezi", "C. of gravity"), &mut p.cg, 0.05 * p.length..=p.length, CENTIMETRES).on_hover_text(help);
 
-    theme::caption(ui, l.t("Uçuş", "Flight"));
-    measure::real_size(app, ui);
-
     theme::foldout(ui, l.t("Ayrıntı", "Details"), |ui| {
         let mut narrows = p.tail_length > 0.0;
         if theme::checkbox(ui, &mut narrows, l.t("Arkası daralsın (kuyruk konisi)", "Narrow the end (boat tail)")).changed() {
@@ -212,7 +208,7 @@ pub fn summary(app: &Studio, ui: &mut Ui) {
         theme::caption(ui, &format!("{}, {}", l.t("Roket", "Rocket"), fast));
         let from_nose = l.t("Burnun ucundan, şimdiki açıda", "From the tip of the nose, at the present angle");
         row(ui, l.t("Basınç merkezi", "Centre of pressure"), r.centre().map_or("–".into(), centimetres), from_nose);
-        row(ui, l.t("Ağırlık merkezi, girilen", "C. of gravity, entered"), centimetres(r.gravity), l.t("Burnun ucundan. Model sekmesinden değiştirilir.", "From the tip of the nose. Change it in the Model tab."));
+        row(ui, l.t("Ağırlık merkezi, girilen", "C. of gravity, entered"), centimetres(r.gravity), l.t("Burnun ucundan. Soldan değiştirilir.", "From the tip of the nose. Change it on the left."));
         let parts: Vec<String> = s
             .lift
             .shares()
@@ -281,8 +277,8 @@ fn simulated(app: &Studio, ui: &mut Ui, r: &RocketReport) {
     if across < RELIABLE_CELLS_PER_DIAMETER {
         let needed = RELIABLE_CELLS_PER_DIAMETER;
         let text = match l {
-            Lang::Turkish => format!("Gövde çapında {across:.0} hücre var, en az {needed:.0} gerekir. Tünel sekmesinden daha çok hücre seçin."),
-            Lang::English => format!("{across:.0} cells across the body, it takes at least {needed:.0}. Choose more cells in the Tunnel tab."),
+            Lang::Turkish => format!("Gövde çapında {across:.0} hücre var, en az {needed:.0} gerekir. Tünel başlığından daha çok hücre seçin."),
+            Lang::English => format!("{across:.0} cells across the body, it takes at least {needed:.0}. Choose more cells under Tunnel."),
         };
         return theme::warning(ui, &text);
     }

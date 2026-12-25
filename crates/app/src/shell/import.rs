@@ -8,6 +8,7 @@ use k3d_core::{
     project::{
         files,
         import::{self, Reading},
+        settings,
         setup::Extras,
     },
     text::Message,
@@ -63,6 +64,7 @@ impl Studio {
             let Some(Import { file: Reading { path, .. }, how }) = self.imports.pop_front() else { return };
             match result {
                 Ok((scene, mut extras)) => {
+                    settings::note_recent(&mut self.recent, &path);
                     let note = extras.note.take();
                     self.take_in(scene, extras, &path, how);
                     if let Some(note) = note {
@@ -91,6 +93,7 @@ impl Studio {
                 format!("{name} was opened in place of the unchanged preset."),
             ));
         }
+        self.panels.start = false;
         let mut objects = scene.objects;
         import::put_beside(self.scene(), &mut objects);
         self.add_objects(objects);

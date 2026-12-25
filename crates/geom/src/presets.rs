@@ -7,8 +7,8 @@ use crate::scene::{Key, Object, Pose, Scene, Shape};
 use crate::wing::{Break, Control, WingParams};
 use glam::{Vec3, vec3};
 
-pub const NAMES: [&str; 14] =
-    ["wing", "delta", "winglet", "airliner", "sailplane", "propeller", "propeller_wing", "helicopter", "rocket", "car", "sphere", "cylinder", "neko", "flap_demo"];
+pub const NAMES: [&str; 15] =
+    ["wing", "delta", "winglet", "airliner", "sailplane", "propeller", "propeller_wing", "windmill", "helicopter", "rocket", "car", "sphere", "cylinder", "neko", "flap_demo"];
 
 pub fn get(name: &str) -> Option<Scene> {
     let (objects, loop_len, ground) = match name {
@@ -39,6 +39,11 @@ pub fn get(name: &str) -> Option<Scene> {
         "cylinder" => (vec![Object::new("cylinder", Shape::Cylinder { d: 0.5, len: 3.0 })], 0.0, false),
         "propeller" => (vec![propeller(2.0)], 0.0, false),
         "propeller_wing" => (propeller_wing(), 0.0, false),
+        "windmill" => {
+            let mut o = Object::new("windmill", Shape::Windmill { diameter: 2.0, blades: 3, chord: 0.22, pitch_deg: 22.0, hub: 0.32 });
+            o.spin = 0.5;
+            (vec![o], 2.0, false)
+        }
         "helicopter" => (helicopter(), 0.0, false),
         "rocket" => (vec![rocket()], 0.0, false),
         "neko" => (vec![neko()], 0.0, false),

@@ -99,6 +99,27 @@ pub fn plots(l: Lang) -> [(Plot, &'static str); 2] {
     [(Plot::DragPolar, "CL–CD"), (Plot::Span, l.t("Dağılım", "Span load"))]
 }
 
+/// Lift over the angle from the fast analysis, and where the simulation is now.
+pub fn lift_chart(app: &Studio) -> Option<(&'static str, Chart<'static>)> {
+    let l = app.lang;
+    let report = app.analysis.report.as_ref()?;
+    let points: Vec<[f32; 2]> = report.attached().map(|p| [p.flight.alpha as f32, p.coef.cl as f32]).collect();
+    if points.len() < 2 {
+        return None;
+    }
+    let mut series = vec![Series { name: l.t("hızlı hesap", "fast analysis"), points, dots: false, color: SERIES[0] }];
+    let m = &app.engine.metrics;
+    let mut simulated: Vec<[f32; 2]> = m.polar.iter().map(|(a, p)| [*a as f32, p.cl]).collect();
+    if m.settled() {
+        simulated.push([app.engine.alpha, m.mean.x]);
+    }
+    if !simulated.is_empty() {
+        series.push(Series { name: l.t("simülasyon", "simulation"), points: simulated, dots: true, color: SERIES[2] });
+    }
+    let chart = Chart { x_label: l.t("Hücum açısı, °", "Angle of attack, °"), x_short: "α", series, ..Default::default() };
+    Some((l.t("Kaldırma, açıya göre", "Lift over angle"), chart))
+}
+
 /// Lift along the span next to an ellipse with the same total.
 fn span_series(engine: &Engine, l: Lang) -> Vec<Series<'static>> {
     let (points, ellipse) = span::curves(engine);

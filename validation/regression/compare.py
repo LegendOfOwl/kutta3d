@@ -28,7 +28,7 @@ DATA = (ROOT / "crates/geom/tests/data").as_posix()
 SCENES = HERE / "scenes"
 EXE = ".exe" if os.name == "nt" else ""
 
-PRESETS = "wing delta winglet airliner sailplane car sphere cylinder propeller propeller_wing helicopter rocket neko flap_demo".split()
+PRESETS = "wing delta winglet airliner sailplane car sphere cylinder propeller propeller_wing windmill helicopter rocket neko flap_demo".split()
 QUICK = {"shot wing", "shot helicopter", "shot rocket", "shot car", "scene v0.4.0-sailplane", "window wing", "window rocket", "pages rotor"}
 # These say how long something took.
 TIMINGS = {"fps", "build_ms", "analysis_ms", "ms", "solver_step_ms", "draws"}
@@ -76,9 +76,9 @@ def window(preset, turkish):
     steps = "; ".join(["key N"] * 40)
     return [
         "key Space", "ready", steps, "wait 0.6", "ready", "state", "shot {}/1.png",
-        f"click @{t('Görünüm', 'Layers')}", "wait 0.3", "shot {}/2.png", f"click @{t('Tünel', 'Tunnel')}", "wait 0.3", "shot {}/3.png",
-        "click @Model", "alpha 7", "ready", steps, "key A", "wait 0.6", "ready", "state", "shot {}/4.png", "key A",
-        "click @model", "key W", "key V", "key L", "wait 0.5", f"click @{t('Zaman çizelgesi', 'Timeline')}", "wait 0.5", "shot {}/5.png",
+        f"click @{t('Görünüm', 'View')}", "wait 0.3", "shot {}/2.png", f"click @{t('Görünüm', 'View')}", f"click @{t('Tünel', 'Tunnel')}", "wait 0.3", "shot {}/3.png",
+        f"click @{t('Tünel', 'Tunnel')}", f"click @{t('Ayrıntılar', 'Details')}", "alpha 7", "ready", steps, "key A", "wait 0.6", "ready", "state", "shot {}/4.png", "key A",
+        "click @model", "key W", "key V", "key L", "wait 0.5", "click @more menu", "wait 0.3", f"click @{t('Zaman çizelgesi', 'Timeline')}", "wait 0.3", "key Escape", "wait 0.3", "shot {}/5.png",
         "key ctrl+D", "wait 0.5", "ready", "state", "key ctrl+Z", "wait 0.5", "ready", "key ctrl+Z", "wait 0.5", "ready", "state",
         "save {}/scene.k3d", "wait 0.5", "shot {}/6.png", "speed 23", "wait 0.5", "ready", "key N", "wait 0.3", "state", "shot {}/7.png",
     ]
@@ -99,7 +99,7 @@ def pages():
             "key A", *settle, "shot {}/1.png", "click @Section", *settle, "shot {}/2.png", "click @Span loads", *settle, "shot {}/3.png",
             "click @Stability", *settle, "shot {}/4.png", "key A", "click @station 1 row", *settle, "shot {}/5.png", "state", "save {}/scene.k3d"]),
         "section": ("wing", "tr", start + [
-            "click @Kökü düzenle", *settle, "shot {}/1.png", "click @Kesiti değiştir", "wait 0.7", "drag 30 0 @Flap açısı", *settle, "shot {}/2.png",
+            "click @Düzenle", *settle, "shot {}/1.png", "click @Kesiti değiştir", "wait 0.7", "drag 30 0 @Flap açısı", *settle, "shot {}/2.png",
             "click @node 3", "wait 0.3", "click @Köşe yap", *settle, "shot {}/3.png", "click @Yumuşat", *settle, "key Delete", *settle, "state", "shot {}/4.png",
             "key ctrl+Z", *settle, "click @naca field", "key ctrl+A", "text 9999", "key Enter", "wait 0.5", "shot {}/5.png", "state", "save {}/scene.k3d"]),
         "beside": ("winglet", "tr", start + [
@@ -112,8 +112,11 @@ def pages():
             "key A", *settle, "shot {}/1.png", "speed 0", *settle, "shot {}/2.png", "key A", n(20), *settle, "shot {}/3.png", "state",
             "click @Helikopter rotoru", *settle, "shot {}/4.png", "key ctrl+Z", *settle, "shot {}/5.png", "state", "save {}/scene.k3d"]),
         "rocket": ("rocket", "tr", start + [
-            "click @Marj–α", "wait 0.5", "shot {}/1.png", "click @CL–α", "wait 0.5", "shot {}/2.png", "speed 260", *settle, "shot {}/3.png",
+            "click @Ayrıntılar", "wait 0.5", "click @Marj–α", "wait 0.5", "shot {}/1.png", "click @CL–α", "wait 0.5", "shot {}/2.png", "speed 260", *settle, "shot {}/3.png",
             "speed 290", *settle, "shot {}/4.png", "click @Koni", *settle, "state", "shot {}/5.png", "save {}/scene.k3d"]),
+        "start": ("wing", "tr", start + [
+            "click @logo", "wait 0.5", "shot {}/1.png", "click @start 2", *settle, "shot {}/2.png", "click @subject menu", "wait 0.3", "shot {}/3.png", "key Escape",
+            "click @layers menu", "wait 0.3", "shot {}/4.png", "key Escape", "click @Konum ve yön", "click @Sahne", "wait 0.3", "shot {}/5.png", "state"]),
         "imports": ("wing", "tr", start + [
             f"import {DATA}/car.svg", *settle, "shot {}/1.png", "state", f"import {DATA}/missing.stl", "wait 0.6", "shot {}/2.png", "key ctrl+D", *settle,
             f"import {DATA}/flap.afoil", *settle, "shot {}/3.png", "state", "key Escape", "load wing", *settle,

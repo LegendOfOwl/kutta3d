@@ -59,6 +59,66 @@ impl Subject {
     }
 }
 
+/// One choice of the start screen.
+pub struct Start {
+    pub name: &'static str,
+    pub about: &'static str,
+    /// JPEG.
+    pub picture: &'static [u8],
+    /// Presets, the first of which a click on the picture opens; four have a button of their own.
+    pub scenes: &'static [&'static str],
+}
+
+fn start_of(subject: Subject, l: Lang) -> Start {
+    match subject {
+        Subject::Wing => Start {
+            name: l.t("Kanat ve uçak", "Wings and aircraft"),
+            about: l.t("Kaldırma, sürükleme, kesit ve denge", "Lift, drag, sections and balance"),
+            picture: include_bytes!("../../assets/start/wing.jpg"),
+            scenes: &["wing", "sailplane", "airliner", "winglet", "delta", "flap_demo"],
+        },
+        Subject::Rotor => Start {
+            name: l.t("Pervane ve helikopter", "Propellers and helicopters"),
+            about: l.t("İtki, güç ve arkadaki hava", "Thrust, power and the air behind"),
+            picture: include_bytes!("../../assets/start/rotor.jpg"),
+            scenes: &["propeller", "windmill", "propeller_wing", "helicopter"],
+        },
+        Subject::Rocket => Start {
+            name: l.t("Roket", "Rockets"),
+            about: l.t("Kararlı mı, basınç merkezi nerede", "Is it stable, where is the centre of pressure"),
+            picture: include_bytes!("../../assets/start/rocket.jpg"),
+            scenes: &["rocket"],
+        },
+        Subject::Body => Start {
+            name: l.t("Serbest cisim", "Any other body"),
+            about: l.t("Kendi modelin ya da hazır bir cisim", "Your own model or a ready one"),
+            picture: include_bytes!("../../assets/start/body.jpg"),
+            scenes: &["car", "sphere", "cylinder", "neko"],
+        },
+    }
+}
+
+/// What one can begin with.
+pub fn starts(l: Lang) -> [Start; 4] {
+    Subject::ALL.map(|s| start_of(s, l))
+}
+
+/// What the scene is about, in the bar at the top.
+pub fn subject_name(app: &Studio) -> &'static str {
+    let subject = match Subject::of(app.scene()) {
+        // Its blades are walls like those of any body, but nobody would look for it there.
+        Subject::Body if has_windmill(app) => Subject::Rotor,
+        subject => subject,
+    };
+    start_of(subject, app.lang).name
+}
+
+/// The object whose fields are shown first: the wing of an aircraft, not its fuselage.
+pub fn first_object(scene: &Scene) -> Option<usize> {
+    let wing = scene.objects.iter().position(|o| matches!(o.shape, Shape::Wing(_)));
+    wing.filter(|_| Subject::of(scene) == Subject::Wing).or((!scene.objects.is_empty()).then_some(0))
+}
+
 /// The forces of the simulation are those on a wing. This is about the flow, which follows a change of the scene a
 /// moment later.
 pub fn measures_wing(app: &Studio) -> bool {
@@ -76,6 +136,13 @@ pub fn fields(app: &mut Studio, ui: &mut Ui, index: usize, object: &Object) -> b
         _ => return false,
     }
     true
+}
+
+/// Below headings of their own: what one changes less often.
+pub fn more_fields(app: &mut Studio, ui: &mut Ui, index: usize, object: &Object) {
+    if let Shape::Wing(p) = &object.shape {
+        wing::fields::more(app, ui, index, object, p);
+    }
 }
 
 /// Whether the spin of the animation is offered for this shape. A rotor has a rotation of its own.
@@ -138,6 +205,16 @@ pub fn has_coefficients(app: &Studio) -> bool {
     Subject::of(app.scene()) != Subject::Rocket
 }
 
+/// Whether they are what one looks for first. Beside a rotor that leads they are those of its cabin alone, and turning
+/// blades are looked at for their wake.
+pub fn leads_with_coefficients(app: &Studio) -> bool {
+    has_coefficients(app) && Subject::of(app.scene()) != Subject::Rotor && !has_windmill(app)
+}
+
+fn has_windmill(app: &Studio) -> bool {
+    Subject::of(app.scene()) == Subject::Body && app.scene().objects.iter().any(|o| o.visible && matches!(o.shape, Shape::Windmill { .. }))
+}
+
 /// What to know about the large drag number, where it is not that of just any body.
 pub fn drag_help(app: &Studio) -> Option<&'static str> {
     (app.readout.fast || measures_wing(app)).then(|| wing::measure::drag_help(app))
@@ -192,6 +269,15 @@ pub fn real_speed(app: &mut Studio, ui: &mut Ui) -> bool {
         Subject::Wing | Subject::Body => return false,
     }
     true
+}
+
+/// The one curve that says most about the subject, with its name; above all others.
+pub fn main_chart(app: &Studio) -> Option<(&'static str, Chart<'_>)> {
+    match Subject::of(app.scene()) {
+        Subject::Wing => wing::measure::lift_chart(app),
+        Subject::Rocket => Some((app.lang.t("Statik marj, açıya göre", "Margin over angle"), rocket::margin_chart(app))),
+        Subject::Rotor | Subject::Body => None,
+    }
 }
 
 // ---- the plot below it ----
@@ -249,8 +335,8 @@ pub fn marks(engine: &Engine, l: Lang, ui: &Ui, view: Projection, labelled: bool
 }
 
 /// The key of the curves on the model.
-pub fn legend(engine: &Engine, l: Lang, ui: &Ui, bottom_right: Pos2) {
-    wing::picture::legend(engine, l, ui, bottom_right);
+pub fn legend(engine: &Engine, l: Lang, ui: &Ui, top_right: Pos2) {
+    wing::picture::legend(engine, l, ui, top_right);
 }
 
 /// Handles on the model that change its shape. Returns whether one of them has the pointer.
@@ -332,4 +418,27 @@ pub fn export_entry(app: &mut Studio, ui: &mut Ui) {
 pub fn state(app: &Studio) -> [(&'static str, Value); 4] {
     let [sections, wing] = wing::fields::state(app);
     [("rotors", rotor::state(app)), ("rocket", rocket::state(app)), ("sections", sections), ("wing", wing)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k3d_geom::presets;
+
+    #[test]
+    fn every_scene_can_be_chosen_once() {
+        let mut shown: Vec<&str> = starts(Lang::English).iter().flat_map(|s| s.scenes.to_vec()).collect();
+        let mut all = presets::NAMES.to_vec();
+        shown.sort_unstable();
+        all.sort_unstable();
+        assert_eq!(shown, all);
+        // The first is of the subject that its card names.
+        for (subject, start) in Subject::ALL.into_iter().zip(starts(Lang::English)) {
+            let scene = presets::get(start.scenes[0]).unwrap();
+            assert!(Subject::of(&scene) == subject, "{}", start.name);
+            assert!(image::load_from_memory(start.picture).is_ok_and(|i| i.width() == 760));
+        }
+        let airliner = presets::get("airliner").unwrap();
+        assert!(matches!(airliner.objects[first_object(&airliner).unwrap()].shape, Shape::Wing(_)));
+    }
 }
