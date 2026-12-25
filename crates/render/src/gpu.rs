@@ -1,5 +1,8 @@
-//! Pipelines and render targets: the part that never changes with the scene.
+//! What the layers are built from: bind group layouts, the making of pipelines, render targets, vertex buffers.
+//! Nothing here depends on the scene.
 
+use crate::{air, bodies, drops, dye, mean, oil, overlay, post, smoke, studio, vortices};
+use std::sync::Arc;
 use wgpu::*;
 
 pub const HDR: TextureFormat = TextureFormat::Rgba16Float;
@@ -38,6 +41,73 @@ pub fn group(dev: &Device, l: &BindGroupLayout, res: &[(u32, BindingResource)]) 
     dev.create_bind_group(&BindGroupDescriptor { label: None, layout: l, entries: &entries })
 }
 
+/// One value of the flow per cell.
+pub fn volume_texture(dev: &Device, label: &str, n: [u32; 3], usage: TextureUsages) -> TextureView {
+    dev.create_texture(&TextureDescriptor {
+        label: Some(label),
+        size: Extent3d { width: n[0], height: n[1], depth_or_array_layers: n[2] },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D3,
+        format: TextureFormat::Rgba16Float,
+        usage,
+        view_formats: &[],
+    })
+    .create_view(&Default::default())
+}
+
+/// One invocation per cell, in groups of 8 x 8 x 4.
+pub fn over_cells(p: &mut ComputePass, n: [u32; 3]) {
+    p.dispatch_workgroups(n[0].div_ceil(8), n[1].div_ceil(8), n[2].div_ceil(4));
+}
+
+/// A target of its own that starts out transparent.
+pub fn cleared(view: &TextureView) -> Option<RenderPassColorAttachment<'_>> {
+    let ops = Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store };
+    Some(RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops })
+}
+
+/// The graphics card with what all renderers on it share.
+#[derive(Clone)]
+pub struct Card {
+    pub dev: Device,
+    pub queue: Queue,
+    pub l: Arc<Layouts>,
+    pub p: Arc<Pipes>,
+}
+
+impl Card {
+    pub fn new(dev: &Device, queue: &Queue) -> Card {
+        let l = layouts(dev);
+        let p = pipes(&Maker::new(dev, &l));
+        Card { dev: dev.clone(), queue: queue.clone(), l: Arc::new(l), p: Arc::new(p) }
+    }
+}
+
+/// A vertex buffer refilled every frame.
+pub struct Dynamic {
+    pub buf: Buffer,
+    label: &'static str,
+}
+
+impl Dynamic {
+    pub fn new(dev: &Device, label: &'static str, size: u64) -> Self {
+        let usage = BufferUsages::VERTEX | BufferUsages::COPY_DST;
+        Dynamic { buf: dev.create_buffer(&BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false }), label }
+    }
+
+    pub fn fill<T: bytemuck::Pod>(&mut self, card: &Card, data: &[T]) -> u32 {
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        if bytes.len() as u64 > self.buf.size() {
+            *self = Dynamic::new(&card.dev, self.label, (bytes.len() as u64).next_power_of_two());
+        }
+        if !bytes.is_empty() {
+            card.queue.write_buffer(&self.buf, 0, bytes);
+        }
+        data.len() as u32
+    }
+}
+
 pub struct Layouts {
     pub globals: BindGroupLayout,
     pub parts: BindGroupLayout,
@@ -60,137 +130,142 @@ pub struct Layouts {
     pub last: BindGroupLayout,
 }
 
+/// Every layer makes its own.
 pub struct Pipes {
-    pub background: RenderPipeline,
-    pub floor: RenderPipeline,
-    pub body: RenderPipeline,
-    pub mask: RenderPipeline,
-    pub line: RenderPipeline,
-    pub arrow: RenderPipeline,
-    pub arrow_ghost: RenderPipeline,
-    pub line_hidden: RenderPipeline,
-    pub glass: RenderPipeline,
-    pub sheet: RenderPipeline,
-    pub ink: RenderPipeline,
-    pub ink_hidden: RenderPipeline,
-    pub slice: RenderPipeline,
-    pub stream: RenderPipeline,
-    pub oil: RenderPipeline,
-    pub smoke: RenderPipeline,
-    pub air: RenderPipeline,
-    pub air_hidden: RenderPipeline,
-    pub air_fill: RenderPipeline,
-    pub drops: RenderPipeline,
-    pub dye: RenderPipeline,
-    pub dye_over: RenderPipeline,
-    pub volume: RenderPipeline,
-    pub composite: RenderPipeline,
-    pub bright: RenderPipeline,
-    pub down: RenderPipeline,
-    pub up: RenderPipeline,
-    pub last: RenderPipeline,
-    pub cs_smoke: ComputePipeline,
-    pub cs_stream: ComputePipeline,
-    pub cs_show: ComputePipeline,
-    pub cs_peak: ComputePipeline,
-    pub cs_light: ComputePipeline,
-    pub cs_mean: ComputePipeline,
-    pub cs_guess: ComputePipeline,
-    pub cs_carry: ComputePipeline,
-    pub cs_dye: ComputePipeline,
-    pub cs_oil: ComputePipeline,
-    pub cs_air: ComputePipeline,
-    pub cs_drops: ComputePipeline,
-    pub cs_area: ComputePipeline,
-    pub cs_halve: ComputePipeline,
-    pub cs_track: ComputePipeline,
+    pub air: air::Pipes,
+    pub bodies: bodies::Pipes,
+    pub drops: drops::Pipes,
+    pub dye: dye::Pipes,
+    pub mean: mean::Pipes,
+    pub oil: oil::Pipes,
+    pub overlay: overlay::Pipes,
+    pub post: post::Pipes,
+    pub smoke: smoke::Pipes,
+    pub studio: studio::Pipes,
+    pub vortices: vortices::Pipes,
 }
 
 /// Premultiplied "over"; opaque output passes through it unchanged.
-const OVER: BlendState = BlendState::PREMULTIPLIED_ALPHA_BLENDING;
-const ADD: BlendState = BlendState {
+pub const OVER: BlendState = BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+pub const ADD: BlendState = BlendState {
     color: BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::One, operation: BlendOperation::Add },
     alpha: BlendComponent::REPLACE,
 };
 
 /// Sums in every channel, whatever the order.
-const SUM: BlendState = BlendState { color: ADD.color, alpha: ADD.color };
+pub const SUM: BlendState = BlendState { color: ADD.color, alpha: ADD.color };
 
-struct Draw<'a> {
-    label: &'a str,
-    shader: &'a ShaderModule,
-    vs: &'a str,
-    fs: &'a str,
-    groups: &'a [&'a BindGroupLayout],
-    vertex: Option<VertexBufferLayout<'a>>,
-    strip: bool,
-    targets: &'a [(TextureFormat, Option<BlendState>)],
+/// A pipeline that draws.
+#[derive(Clone)]
+pub struct Draw<'a> {
+    pub label: &'a str,
+    /// Name in `sources`.
+    pub shader: &'a str,
+    pub vs: &'a str,
+    pub fs: &'a str,
+    /// Besides the globals.
+    pub group: Option<&'a BindGroupLayout>,
+    pub vertex: Option<VertexBufferLayout<'a>>,
+    pub strip: bool,
+    pub targets: &'a [(TextureFormat, Option<BlendState>)],
     /// Depth compare and write; `None` for passes without a depth buffer.
-    depth: Option<(CompareFunction, bool)>,
-    samples: u32,
+    pub depth: Option<(CompareFunction, bool)>,
+    pub samples: u32,
 }
 
-fn draw(dev: &Device, d: Draw) -> RenderPipeline {
-    let groups: Vec<_> = d.groups.iter().map(|g| Some(*g)).collect();
-    let layout = dev.create_pipeline_layout(&PipelineLayoutDescriptor {
-        label: Some(d.label),
-        bind_group_layouts: &groups,
-        immediate_size: 0,
-    });
-    let targets: Vec<_> = d
-        .targets
-        .iter()
-        .map(|&(format, blend)| Some(ColorTargetState { format, blend, write_mask: ColorWrites::ALL }))
-        .collect();
-    let buffers: Vec<_> = d.vertex.into_iter().map(Some).collect();
-    dev.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some(d.label),
-        layout: Some(&layout),
-        vertex: VertexState {
-            module: d.shader,
-            entry_point: Some(d.vs),
-            compilation_options: Default::default(),
-            buffers: &buffers,
-        },
-        primitive: PrimitiveState {
-            topology: if d.strip { PrimitiveTopology::TriangleStrip } else { PrimitiveTopology::TriangleList },
-            ..Default::default()
-        },
-        depth_stencil: d.depth.map(|(cmp, write)| DepthStencilState {
-            format: DEPTH,
-            depth_write_enabled: Some(write),
-            depth_compare: Some(cmp),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: MultisampleState { count: d.samples, ..Default::default() },
-        fragment: Some(FragmentState {
-            module: d.shader,
-            entry_point: Some(d.fs),
-            compilation_options: Default::default(),
-            targets: &targets,
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+impl<'a> Draw<'a> {
+    /// Something translucent in the main multisampled passes, four corners per instance.
+    pub fn in_scene(label: &'a str, vs: &'a str, fs: &'a str, depth: (CompareFunction, bool)) -> Self {
+        let targets = &[(HDR, Some(OVER))];
+        Draw { label, shader: "scene", vs, fs, group: None, vertex: None, strip: true, targets, depth: Some(depth), samples: MSAA }
+    }
+
+    /// One triangle over a whole target of its own.
+    pub fn full(label: &'a str, shader: &'a str, fs: &'a str, group: &'a BindGroupLayout, targets: &'a [(TextureFormat, Option<BlendState>)]) -> Self {
+        Draw { label, shader, vs: "vs_full", fs, group: Some(group), vertex: None, strip: false, targets, depth: None, samples: 1 }
+    }
 }
 
-fn compute(dev: &Device, label: &str, shader: &ShaderModule, groups: &[&BindGroupLayout]) -> ComputePipeline {
-    let groups: Vec<_> = groups.iter().map(|g| Some(*g)).collect();
-    let layout = dev.create_pipeline_layout(&PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &groups,
-        immediate_size: 0,
-    });
-    dev.create_compute_pipeline(&ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: shader,
-        entry_point: Some(label),
-        compilation_options: Default::default(),
-        cache: None,
-    })
+/// What the layers make their pipelines with.
+pub struct Maker<'a> {
+    dev: &'a Device,
+    pub l: &'a Layouts,
+    shaders: Vec<(&'static str, ShaderModule)>,
 }
+
+impl<'a> Maker<'a> {
+    fn new(dev: &'a Device, l: &'a Layouts) -> Self {
+        let compile = |(label, src): (&'static str, String)| {
+            (label, dev.create_shader_module(ShaderModuleDescriptor { label: Some(label), source: ShaderSource::Wgsl(src.into()) }))
+        };
+        Maker { dev, l, shaders: sources().into_iter().map(compile).collect() }
+    }
+
+    fn shader(&self, name: &str) -> &ShaderModule {
+        &self.shaders.iter().find(|s| s.0 == name).unwrap_or_else(|| panic!("no shader {name}")).1
+    }
+
+    /// Group 0 is always that of the globals.
+    fn layout(&self, label: &str, group: Option<&BindGroupLayout>) -> PipelineLayout {
+        let groups: Vec<_> = std::iter::once(&self.l.globals).chain(group).map(Some).collect();
+        self.dev.create_pipeline_layout(&PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &groups, immediate_size: 0 })
+    }
+
+    pub fn draw(&self, d: Draw) -> RenderPipeline {
+        let layout = self.layout(d.label, d.group);
+        let targets: Vec<_> = d
+            .targets
+            .iter()
+            .map(|&(format, blend)| Some(ColorTargetState { format, blend, write_mask: ColorWrites::ALL }))
+            .collect();
+        let buffers: Vec<_> = d.vertex.into_iter().map(Some).collect();
+        self.dev.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some(d.label),
+            layout: Some(&layout),
+            vertex: VertexState {
+                module: self.shader(d.shader),
+                entry_point: Some(d.vs),
+                compilation_options: Default::default(),
+                buffers: &buffers,
+            },
+            primitive: PrimitiveState {
+                topology: if d.strip { PrimitiveTopology::TriangleStrip } else { PrimitiveTopology::TriangleList },
+                ..Default::default()
+            },
+            depth_stencil: d.depth.map(|(cmp, write)| DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(write),
+                depth_compare: Some(cmp),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: MultisampleState { count: d.samples, ..Default::default() },
+            fragment: Some(FragmentState {
+                module: self.shader(d.shader),
+                entry_point: Some(d.fs),
+                compilation_options: Default::default(),
+                targets: &targets,
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    /// The entry point gives the label.
+    pub fn compute(&self, entry: &str, shader: &str, group: &BindGroupLayout) -> ComputePipeline {
+        self.dev.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&self.layout(entry, Some(group))),
+            module: self.shader(shader),
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    }
+}
+
+/// Of a layer that keeps the depth buffer and hides what is behind it.
+pub const OPAQUE: &[(TextureFormat, Option<BlendState>)] = &[(HDR, None)];
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
 const SMOKE_CS: &str = include_str!("shaders/smoke.wgsl");
@@ -225,7 +300,7 @@ pub fn sources() -> [(&'static str, String); 21] {
     ]
 }
 
-pub fn build(dev: &Device) -> (Layouts, Pipes) {
+fn layouts(dev: &Device) -> Layouts {
     use TextureViewDimension::{D2, D3};
     let storage = |read_only| buf(BufferBindingType::Storage { read_only });
     let fs = ShaderStages::FRAGMENT;
@@ -236,7 +311,7 @@ pub fn build(dev: &Device) -> (Layouts, Pipes) {
         format: TextureFormat::Rgba16Float,
         view_dimension: D3,
     };
-    let l = Layouts {
+    Layouts {
         globals: layout(
             dev,
             "globals",
@@ -283,258 +358,23 @@ pub fn build(dev: &Device) -> (Layouts, Pipes) {
         composite: layout(dev, "composite", fs, &[(1, depth_ms), (2, tex(D2, true)), (3, tex(D2, false))]),
         post: layout(dev, "post", fs, &[(0, tex(D2, true))]),
         last: layout(dev, "last", fs, &[(0, tex(D2, true)), (1, tex(D2, true)), (2, tex(D2, true))]),
-    };
-    let m: Vec<ShaderModule> = sources()
-        .into_iter()
-        .map(|(label, src)| {
-            dev.create_shader_module(ShaderModuleDescriptor { label: Some(label), source: ShaderSource::Wgsl(src.into()) })
-        })
-        .collect();
-    let [scene, smoke, smoke_draw, stream_cs, stream_draw, occupancy, volume, peak, dye, dye_draw, dye_over, light, cloud, mean, air, air_draw, oil, oil_draw, drops, drops_draw, post] = &m[..] else { unreachable!() };
+    }
+}
 
-    let body_attr = vertex_attr_array![0 => Float32x3, 1 => Snorm16x4, 2 => Unorm8x4];
-    let arrow_attr = vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
-    let sheet_attr = vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x3];
-    let ink_attr = vertex_attr_array![0 => Float32x3, 1 => Float32x4];
-    let line_attr = vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
-    let slice_attr = vertex_attr_array![0 => Float32x4, 1 => Float32x4];
-    let vb = |stride, step_mode, attributes| Some(VertexBufferLayout { array_stride: stride, step_mode, attributes });
-
-    let over: &[_] = &[(HDR, Some(OVER))];
-    let plain: &[_] = &[(HDR, None)];
-    use CompareFunction::{Always, Greater, GreaterEqual, Less};
-    // Defaults for something drawn into the main multisampled pass.
-    let main = |label, vs, fs, depth| Draw {
-        label,
-        shader: scene,
-        vs,
-        fs,
-        groups: &[],
-        vertex: None,
-        strip: true,
-        targets: over,
-        depth: Some(depth),
-        samples: MSAA,
-    };
-    let full = |label, shader, fs, groups, targets| Draw {
-        label,
-        shader,
-        vs: "vs_full",
-        fs,
-        groups,
-        vertex: None,
-        strip: false,
-        targets,
-        depth: None,
-        samples: 1,
-    };
-    let g0: &[&BindGroupLayout] = &[&l.globals];
-    let with_parts: &[&BindGroupLayout] = &[&l.globals, &l.parts];
-    let p = Pipes {
-        background: draw(
-            dev,
-            Draw { groups: g0, strip: false, targets: plain, ..main("background", "vs_full", "fs_background", (Always, false)) },
-        ),
-        floor: draw(dev, Draw { groups: g0, ..main("floor", "vs_floor", "fs_floor", (Greater, false)) }),
-        body: draw(
-            dev,
-            Draw {
-                groups: with_parts,
-                vertex: vb(24, VertexStepMode::Vertex, &body_attr),
-                strip: false,
-                targets: plain,
-                ..main("body", "vs_body", "fs_body", (Greater, true))
-            },
-        ),
-        mask: draw(
-            dev,
-            Draw {
-                groups: with_parts,
-                vertex: vb(24, VertexStepMode::Vertex, &body_attr),
-                strip: false,
-                targets: &[(TextureFormat::R8Unorm, None)],
-                depth: None,
-                ..main("mask", "vs_body", "fs_mask", (Greater, true))
-            },
-        ),
-        line: draw(
-            dev,
-            Draw {
-                groups: g0,
-                vertex: vb(48, VertexStepMode::Instance, &line_attr),
-                ..main("line", "vs_line", "fs_line", (Greater, false))
-            },
-        ),
-        arrow: draw(
-            dev,
-            Draw {
-                groups: g0,
-                vertex: vb(36, VertexStepMode::Vertex, &arrow_attr),
-                strip: false,
-                targets: plain,
-                ..main("arrow", "vs_arrow", "fs_arrow", (Greater, true))
-            },
-        ),
-        arrow_ghost: draw(
-            dev,
-            Draw {
-                groups: g0,
-                vertex: vb(36, VertexStepMode::Vertex, &arrow_attr),
-                strip: false,
-                ..main("arrow ghost", "vs_arrow", "fs_arrow_ghost", (Less, false))
-            },
-        ),
-        line_hidden: draw(
-            dev,
-            Draw {
-                groups: g0,
-                vertex: vb(48, VertexStepMode::Instance, &line_attr),
-                ..main("line hidden", "vs_line", "fs_line_hidden", (Less, false))
-            },
-        ),
-        glass: draw(
-            dev,
-            Draw {
-                groups: with_parts,
-                vertex: vb(24, VertexStepMode::Vertex, &body_attr),
-                strip: false,
-                ..main("glass", "vs_body", "fs_glass", (Greater, false))
-            },
-        ),
-        sheet: draw(
-            dev,
-            Draw {
-                groups: g0,
-                vertex: vb(32, VertexStepMode::Vertex, &sheet_attr),
-                strip: false,
-                targets: plain,
-                ..main("sheet", "vs_sheet", "fs_sheet", (Greater, true))
-            },
-        ),
-        ink: draw(
-            dev,
-            Draw {
-                groups: g0,
-                vertex: vb(28, VertexStepMode::Vertex, &ink_attr),
-                strip: false,
-                ..main("ink", "vs_ink", "fs_ink", (Greater, false))
-            },
-        ),
-        ink_hidden: draw(
-            dev,
-            Draw {
-                groups: g0,
-                vertex: vb(28, VertexStepMode::Vertex, &ink_attr),
-                strip: false,
-                ..main("ink hidden", "vs_ink", "fs_ink_hidden", (Less, false))
-            },
-        ),
-        slice: draw(
-            dev,
-            Draw {
-                groups: g0,
-                vertex: vb(32, VertexStepMode::Instance, &slice_attr),
-                ..main("slice", "vs_slice", "fs_slice", (GreaterEqual, false))
-            },
-        ),
-        stream: draw(
-            dev,
-            Draw {
-                shader: stream_draw,
-                groups: &[&l.globals, &l.stream],
-                ..main("stream", "vs_stream", "fs_stream", (Greater, true))
-            },
-        ),
-        oil: draw(
-            dev,
-            Draw {
-                shader: oil_draw,
-                groups: &[&l.globals, &l.stream],
-                ..main("friction lines", "vs_oil", "fs_oil", (Greater, false))
-            },
-        ),
-        smoke: draw(
-            dev,
-            Draw {
-                shader: smoke_draw,
-                groups: &[&l.globals, &l.smoke],
-                ..main("smoke", "vs_smoke", "fs_smoke", (Greater, false))
-            },
-        ),
-        air: draw(
-            dev,
-            Draw {
-                shader: air_draw,
-                groups: &[&l.globals, &l.smoke],
-                ..main("air grid", "vs_air", "fs_air", (Greater, false))
-            },
-        ),
-        drops: draw(
-            dev,
-            Draw {
-                shader: drops_draw,
-                groups: &[&l.globals, &l.smoke],
-                ..main("drops", "vs_drops", "fs_drops", (Greater, false))
-            },
-        ),
-        air_hidden: draw(
-            dev,
-            Draw {
-                shader: air_draw,
-                groups: &[&l.globals, &l.smoke],
-                ..main("air grid hidden", "vs_air", "fs_air_hidden", (Less, false))
-            },
-        ),
-        air_fill: draw(
-            dev,
-            Draw {
-                shader: air_draw,
-                groups: &[&l.globals, &l.smoke],
-                ..main("air cells", "vs_air_fill", "fs_air_fill", (Greater, false))
-            },
-        ),
-        dye: draw(
-            dev,
-            Draw { vs: "vs_dye", strip: true, ..full("dye", dye_draw, "fs_dye", &[&l.globals, &l.dye], &[(HDR, Some(SUM)), (TAU, Some(SUM))]) },
-        ),
-        dye_over: draw(
-            dev,
-            Draw {
-                depth: Some((Always, false)),
-                samples: MSAA,
-                ..full("dye over", dye_over, "fs_dye_over", &[&l.globals, &l.dye_over], over)
-            },
-        ),
-        volume: draw(dev, full("volume", volume, "fs_volume", &[&l.globals, &l.volume], &[(HDR, None), (HIT, None)])),
-        composite: draw(
-            dev,
-            Draw {
-                depth: Some((Always, false)),
-                samples: MSAA,
-                ..full("composite", volume, "fs_composite", &[&l.globals, &l.composite], over)
-            },
-        ),
-        bright: draw(dev, full("bright", post, "fs_bright", &[&l.globals, &l.post], plain)),
-        down: draw(dev, full("down", post, "fs_down", &[&l.globals, &l.post], plain)),
-        up: draw(dev, full("up", post, "fs_up", &[&l.globals, &l.post], &[(HDR, Some(ADD))])),
-        last: draw(dev, full("last", post, "fs_final", &[&l.globals, &l.last], &[(OUT, None)])),
-        cs_smoke: compute(dev, "cs_smoke", smoke, &[&l.globals, &l.nodes_rw]),
-        cs_stream: compute(dev, "cs_stream", stream_cs, &[&l.globals, &l.lines_rw]),
-        cs_air: compute(dev, "cs_air", air, &[&l.globals, &l.lines_rw]),
-        cs_drops: compute(dev, "cs_drops", drops, &[&l.globals, &l.drops_rw]),
-        cs_area: compute(dev, "cs_area", drops, &[&l.globals, &l.drops_rw]),
-        cs_halve: compute(dev, "cs_halve", drops, &[&l.globals, &l.drops_rw]),
-        cs_track: compute(dev, "cs_track", drops, &[&l.globals, &l.drops_rw]),
-        cs_show: compute(dev, "cs_show", occupancy, &[&l.globals, &l.show_w]),
-        cs_dye: compute(dev, "cs_dye", dye, &[&l.globals, &l.dye_rw]),
-        cs_oil: compute(dev, "cs_oil", oil, &[&l.globals, &l.dye_rw]),
-        cs_peak: compute(dev, "cs_peak", peak, &[&l.globals, &l.peak_w]),
-        cs_guess: compute(dev, "cs_guess", cloud, &[&l.globals, &l.cloud_w]),
-        cs_carry: compute(dev, "cs_carry", cloud, &[&l.globals, &l.cloud_w]),
-        cs_mean: compute(dev, "cs_mean", mean, &[&l.globals, &l.mean_w]),
-        cs_light: compute(dev, "cs_light", light, &[&l.globals, &l.light_w]),
-    };
-    (l, p)
+fn pipes(m: &Maker) -> Pipes {
+    Pipes {
+        air: air::Pipes::new(m),
+        bodies: bodies::Pipes::new(m),
+        drops: drops::Pipes::new(m),
+        dye: dye::Pipes::new(m),
+        mean: mean::Pipes::new(m),
+        oil: oil::Pipes::new(m),
+        overlay: overlay::Pipes::new(m),
+        post: post::Pipes::new(m),
+        smoke: smoke::Pipes::new(m),
+        studio: studio::Pipes::new(m),
+        vortices: vortices::Pipes::new(m),
+    }
 }
 
 /// Everything whose size follows the output.
@@ -548,8 +388,6 @@ pub struct Targets {
     pub hdr: TextureView,
     pub vol: TextureView,
     pub hit: TextureView,
-    /// Output pixels per texel of `vol` and `hit`.
-    pub vol_div: u32,
     /// Colour and optical depth of the dye, summed.
     pub dye: [TextureView; 2],
     pub dye_over: BindGroup,
@@ -562,9 +400,9 @@ pub struct Targets {
     pub composite: BindGroup,
 }
 
-/// Fine structure is worth a full march, except on 4K-class outputs. `fs_volume`
+/// Output pixels per texel of the vortices. Fine structure is worth a full march, except on 4K-class outputs. `fs_volume`
 /// makes the same choice.
-pub fn volume_div(w: u32, h: u32) -> u32 {
+fn volume_div(w: u32, h: u32) -> u32 {
     if w as f32 * h as f32 > 3.2e6 { 2 } else { 1 }
 }
 
@@ -593,14 +431,10 @@ fn volume_targets(dev: &Device, l: &Layouts, w: u32, h: u32, div: u32, depth: &T
 }
 
 impl Targets {
-    /// Match the vortex layer's resolution to the mode. True if it was remade.
-    pub fn set_volume_div(&mut self, dev: &Device, l: &Layouts, div: u32) -> bool {
-        if div == self.vol_div {
-            return false;
-        }
-        self.vol_div = div;
-        (self.vol, self.hit, self.composite) = volume_targets(dev, l, self.w, self.h, div, &self.depth);
-        true
+    /// Particles in a buffer to draw, and what tells how much fog is in front of them.
+    pub fn sprites(&self, card: &Card, particles: &Buffer) -> BindGroup {
+        let view = |v| BindingResource::TextureView(v);
+        group(&card.dev, &card.l.smoke, &[(0, particles.as_entire_binding()), (1, view(&self.vol)), (2, view(&self.hit))])
     }
 }
 
@@ -614,8 +448,7 @@ pub fn targets(dev: &Device, l: &Layouts, w: u32, h: u32) -> Targets {
     let r8 = TextureFormat::R8Unorm;
     let hdr = v(t("hdr", w, h, 1, HDR, bind));
     let depth = v(t("depth", w, h, MSAA, DEPTH, bind));
-    let vol_div = volume_div(w, h);
-    let (vol, hit, composite) = volume_targets(dev, l, w, h, vol_div, &depth);
+    let (vol, hit, composite) = volume_targets(dev, l, w, h, volume_div(w, h), &depth);
     let mask = v(t("mask", w, h, 1, r8, bind));
     let bloom: Vec<_> =
         (0..BLOOM_LEVELS).map(|i| v(t("bloom", w >> (i + 1), h >> (i + 1), 1, HDR, bind))).collect();
@@ -629,7 +462,6 @@ pub fn targets(dev: &Device, l: &Layouts, w: u32, h: u32) -> Targets {
         dye_over: group(dev, &l.dye_over, &[(0, view(&dye[0])), (1, view(&dye[1]))]),
         dye,
         composite,
-        vol_div,
         color_ms: v(t("color", w, h, MSAA, HDR, none)),
         mask_ms: v(t("mask msaa", w, h, MSAA, r8, none)),
         out_tex,
@@ -653,7 +485,8 @@ mod tests {
         let Ok(ad) = pollster::block_on(inst.request_adapter(&Default::default())) else { return };
         let (dev, _) = pollster::block_on(ad.request_device(&Default::default())).unwrap();
         let scope = dev.push_error_scope(ErrorFilter::Validation);
-        let (l, _) = build(&dev);
+        let l = layouts(&dev);
+        pipes(&Maker::new(&dev, &l));
         targets(&dev, &l, 1, 1);
         targets(&dev, &l, 333, 77);
         assert!(pollster::block_on(scope.pop()).is_none());

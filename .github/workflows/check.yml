@@ -1,0 +1,44 @@
+# Runs for everything that is pushed or proposed: does it still build, on both systems, without a warning,
+# and do the tests pass that need no graphics card? The others are run by hand, see DESIGN.md.
+name: check
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+# A newer push makes the older run of the same branch pointless.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  # Fixed, because every new clippy knows new complaints. Raise it by hand.
+  RUSTUP_TOOLCHAIN: 1.100.1
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --component clippy
+        shell: bash
+      - name: No warnings
+        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
+      - name: Tests that need no graphics card
+        run: cargo test --release --locked --workspace --exclude k3d-sim
+      - name: The same of the solver
+        run: cargo test --release --locked -p k3d-sim --lib
+      - name: It draws a picture without a graphics card
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+          cargo build --release --locked -p kutta3d
+          timeout 900 target/release/kutta3d --preset wing --cells 1 --shot shot.png --seconds 1
+          test -s shot.png

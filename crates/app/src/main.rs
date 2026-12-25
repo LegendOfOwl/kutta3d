@@ -1,44 +1,20 @@
 //! Kutta 3D: a real-time 3D wind tunnel.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod actions;
-mod analysis;
-mod app;
-mod builder;
-mod camera_path;
+mod areas;
 mod cli;
-mod compare;
 mod diagnostics;
-mod engine;
-#[cfg(test)]
-mod engine_checks;
-mod export;
-mod files;
-mod film;
-mod gizmo;
-mod gpu;
-mod headless;
-mod history;
-mod i18n;
-mod import;
-mod input;
-mod metrics;
-mod overlay;
 mod panels;
-mod plots;
-mod readout;
-mod remote;
-mod reshape;
-mod rotor;
-mod script;
-mod section_editor;
-mod settings;
-mod setup;
-mod theme;
-mod timeline;
-mod tuning;
-mod viewport;
+mod shell;
 
+use k3d_core::{
+    flow::{engine::Engine, gpu, headless},
+    project::{
+        files, film, settings,
+        setup::{self, Setup},
+    },
+    text::{Lang, Message},
+};
 use k3d_geom::presets;
 use std::{sync::Arc, time::Instant};
 
@@ -58,22 +34,27 @@ fn run() -> Result<(), String> {
         Some(path) => files::open(path),
         None => presets::get(&options.preset)
             .map(|scene| (scene, setup::of_preset(&options.preset)))
-            .ok_or_else(|| i18n::Message::with_detail("Bilinmeyen hazır sahne", "unknown preset", &options.preset)),
+            .ok_or_else(|| Message::with_detail("Bilinmeyen hazır sahne", "unknown preset", &options.preset)),
     };
     // The window opens with the default wing and shows the error; a capture fails.
     let ((scene, extras), error) = match loaded {
         Ok(loaded) => (loaded, None),
         Err(e) if options.shot.is_none() => ((presets::get("wing").ok_or("default preset missing")?, Default::default()), Some(e)),
-        Err(e) => return Err(e.text(i18n::Lang::English).into()),
+        Err(e) => return Err(e.text(Lang::English).into()),
     };
     let scene = Arc::new(scene);
     let mut cards = gpu::Cards::new(&options.gpu, options.plain);
     let hidden = options.film.is_some() || options.shot.is_some();
     if hidden {
-        let setup = cards.open().map_err(|e| e.text(i18n::Lang::English).to_string())?;
+        let card = cards.open().map_err(|e| e.text(Lang::English).to_string())?;
         return match (&options.film, &options.out, &options.shot) {
-            (Some(plan), Some(out), _) => film::run(&setup, &options, plan, out),
-            (_, _, Some(path)) => headless::shot(&setup, scene, &extras, &options, path),
+            (Some(plan), Some(out), _) => film::run(&card, plan, out, &options.only, options.still),
+            (_, _, Some(path)) => {
+                let conditions = extras.setup.as_ref().map(Setup::conditions);
+                let engine = Engine::new(&card.device, &card.queue, &card.adapter, scene, conditions, options.cells);
+                let camera = extras.camera.map(|k| k.camera());
+                headless::shot(engine, &card.adapter.get_info().name, camera, options.seconds, options.size.unwrap_or(cli::DEFAULT_SIZE), path)
+            }
             _ => Ok(()),
         };
     }
@@ -83,10 +64,10 @@ fn run() -> Result<(), String> {
     let settings = if remembers { settings::Settings::load() } else { Default::default() };
     let size = options.size.map(|size| size.map(|n| n as f32)).or(settings.window);
     loop {
-        let setup = match cards.open() {
-            Ok(setup) => setup,
+        let card = match cards.open() {
+            Ok(card) => card,
             // Scripts have nobody who could close a dialog.
-            Err(e) if !remembers => return Err(e.text(i18n::Lang::English).into()),
+            Err(e) if !remembers => return Err(e.text(Lang::English).into()),
             Err(e) => {
                 let text = e.both();
                 let dialog = rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Kutta 3D");
@@ -95,7 +76,8 @@ fn run() -> Result<(), String> {
                 return Err("no usable graphics card".into());
             }
         };
-        let adapter = setup.adapter.clone();
+        let gpu::Card { instance, adapter, device, queue } = card;
+        let existing = eframe::egui_wgpu::WgpuSetupExisting { instance, adapter: adapter.clone(), device, queue };
         let mut native = eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()
                 .with_icon(icon())
@@ -107,13 +89,13 @@ fn run() -> Result<(), String> {
             persist_window: false,
             ..Default::default()
         };
-        native.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::Existing(setup);
+        native.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::Existing(existing);
         let (options, settings, error) = (options.clone(), settings.clone(), error.clone());
-        let opened = app::Opened { scene: scene.clone(), extras: extras.clone(), error };
+        let opened = shell::app::Opened { scene: scene.clone(), extras: extras.clone(), error };
         let window = eframe::run_native(
             "Kutta 3D",
             native,
-            Box::new(move |cc| Ok(Box::new(app::Studio::new(cc, options, settings, opened, started)?))),
+            Box::new(move |cc| Ok(Box::new(shell::app::Studio::new(cc, options, settings, opened, started)?))),
         );
         match window {
             // The card computes but cannot show anything on this screen; another one may.

@@ -1,0 +1,6 @@
+{"size": [960, 540], "fps": 30, "shots": [
+ {"name": "a", "preset": "wing", "cells": 3, "seconds": 0.5, "warmup": 3, "blur": 2, "tracks": {"alpha": [[0, 4], [0.5, 12]], "vortices.opacity": [[0, 0.2], [0.5, 0.6]]}, "cuts": [[0.2, {"dye": {"on": false}}]]},
+ {"name": "b", "preset": "winglet", "beside": "wing", "cells": 3, "seconds": 0.4, "warmup": 2, "view": {"arrows": {"show": true}}},
+ {"name": "c", "preset": "helicopter", "cells": 3, "seconds": 0.4, "warmup": 2, "real": [7.7, 30], "view": {"drops": {"on": true}}},
+ {"name": "d", "preset": "flap_demo", "cells": 3, "seconds": 0.4, "warmup": 2}
+]}

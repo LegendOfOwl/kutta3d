@@ -198,7 +198,7 @@ fn slender_delta() {
     let p = plane(vec![surface(Kind::Main, st, true)], 16.0, 8.0, 2.0, 8.0);
     let o = Options { chordwise: 20, spanwise: 14, ..Default::default() };
     let a = 1.0;
-    close(inviscid(&p, a, &o).cl / (a as f64).to_radians(), PI * ar / 2.0, 0.08, "slender delta slope");
+    close(inviscid(&p, a, &o).cl / f64::to_radians(a), PI * ar / 2.0, 0.08, "slender delta slope");
 }
 
 #[test]

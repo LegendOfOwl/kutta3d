@@ -12,11 +12,33 @@ UI language: Turkish on Turkish systems, English elsewhere, switchable. Code and
 
 | crate | path | role | may depend on |
 |---|---|---|---|
-| `k3d-geom` | crates/geom | sections, lofts, mesh import, SDF baking, scene model, file formats | aero (only the shape of a blade) |
-| `k3d-aero` | crates/aero | fast classical analysis: section solver, lifting line, vortex lattice, stability, rotors | - |
+| `k3d-geom` | crates/geom | sections, lofts, mesh import, SDF baking, scene model, file formats | aero (only the shapes of a blade and a rocket) |
+| `k3d-aero` | crates/aero | fast classical analysis: section solver, lifting line, vortex lattice, stability, rotors, rockets | - |
 | `k3d-sim` | crates/sim | GPU lattice-Boltzmann solver, loads, `validate` example | geom |
 | `k3d-render` | crates/render | offscreen 3D renderer | geom (sim only as a dev-dependency for the `shots` example) |
-| `kutta3d` | crates/app | window, UI, editor, timeline | all |
+| `k3d-core` | crates/core | everything of the program that is not interface: engine, reports, scene files, undo, films, settings | geom, aero, sim, render; never egui or eframe |
+| `kutta3d` | crates/app | window, panels, input; shows what core knows and passes on what the user does | all |
+
+### Where to find what
+
+`core` calculates, reads and writes; `app` shows. If something would make sense without a window, it belongs to `core`. Check: `cargo tree -p k3d-core` lists no egui.
+
+| folder | holds |
+|---|---|
+| `core/src/flow` | the simulated flow: `engine` (one frame, loads, rotors in the flow, trust), `pair` (two flows), `builder`, `metrics`, `tuning`, `gpu`, `headless` (`--shot`) |
+| `core/src/analysis` | the fast analysis of the scene: `wing`, `rotor`, `rocket`, their drawing on the wing (`lattice`), `readout`, `compare` |
+| `core/src/project` | `setup`, `history`, `files`, `import`, `export`, `section`, `reshape`, `objects`, `keys`, `camera_path`, `film`, `settings` |
+| `core/src/text.rs`, `colours.rs` | both languages and numbers in words; colours that picture and window share |
+| `app/src/shell` | the window and its state (`app`), `actions`, `input`, `viewport`, `gizmo`, `timeline`, `compare`, `script`, `remote`, `theme`, `plots` |
+| `app/src/panels` | the panels for any kind of model, and the editor for the outline of a section |
+| `app/src/areas` | the interface of one subject only: `wing`, `rotor`, `rocket`; `mod.rs` alone knows which there are |
+
+Shell and panels never ask what a scene is about: they call a function of `areas/mod.rs`, which passes the question to the area that has the answer (the areas are
+private modules, so nothing else can reach them). A new subject in `app` costs a file in `areas/`, a place in `Subject` and a line in those functions of `areas/mod.rs` in which
+it differs from other bodies; two plots of its own also need their names in `shell::app::Plot`, a page of its own one in `project::setup::Page`, tables of its own in `project::export::Table`.
+
+Directions: `app` uses `core`, never the other way round. Inside `core` `project` may use `flow`, `flow` may use `analysis`; not back, except in tests. The areas do not call
+each other. In `core` an item is `pub` only when `app` uses it, else `pub(crate)`. The names of files below without a crate are those of `core/src` or `app/src`.
 
 Each crate has one owner at a time. Do not edit another crate; if its contract blocks you,
 say so in your report. `crates/geom/src/types.rs` (Domain, Sdf, Part) is frozen.
@@ -48,6 +70,7 @@ pub enum Shape {
     Ellipsoid { size: Vec3 }, Cylinder { d: f32, len: f32 }, Box { size: Vec3 },
     Fuselage { length: f32, diameter: f32, nose: f32, tail: f32 },
     Rotor(RotorParams) /*alias "Propeller": files of 0.1 to 0.3*/,
+    Rocket(RocketParams),
     Model { path: String, mesh: EmbeddedMesh /*compact, so scenes are self-contained*/, size: f32, up_z: bool, shell: bool },
 }
 ```
@@ -124,14 +147,22 @@ open meshes. Must bake a wing at ~100x40x500 voxels in under ~150 ms in release.
 * SVG import: every filled subpath a Prism (usvg), scaled to unit length, y flipped.
 * Presets: `wing` (default: NACA 2412, AR 6, taper 0.6, sweep 10, flap + aileron), `delta`, `winglet`,
   `airliner` (fuselage, wing with a kink, tail), `sailplane` (three panels), `car` (Prism from a side silhouette, ground on),
-  `sphere`, `cylinder`, `propeller`, `neko` (the cat), `flap_demo` (animated).
+  `sphere`, `cylinder`, `propeller`, `rocket`, `neko` (the cat), `flap_demo` (animated).
 
 * `rotor.rs`: `RotorParams` (kind, diameter, blades, chord at 75 %, pitch or twist, rpm; taper, section, root cut-out; mass and the assumptions about
   a helicopter). `blade(metres)` makes the `k3d_aero::rotor::Rotor`, and `mesh()` lofts the very same `Rotor::at`, so what is seen is what is
   calculated. The rotor pulls along -x (propeller) or +y (helicopter) of its object and turns right-handed about that axis. `Shape::is_solid` is
   false for it alone: its part has a distance field without extent, which the solver leaves out. `Scene::is_led_by_rotor`: without a wing the
   diameter is the reference length, and the reference area is the frontal area of the solid bodies. A rotor always needs the whole tunnel, because swirl
-  has no mirror image. Fields of the old wind-driven propeller become pitch, chord and root; its `rpm` stays 0 until `app/rotor.rs::adopt` knows the real speed.
+  has no mirror image. Fields of the old wind-driven propeller become pitch, chord and root; its `rpm` stays 0 until `adopt` in `core/src/analysis/rotor.rs` knows the real speed.
+
+* `rocket.rs`: `RocketParams` (nose, body, tail cone, fins; mass and centre of gravity, which therefore take part in undo, files and comparisons). `rocket(metres)`
+  makes the `k3d_aero::rocket::Rocket`, `mesh()` draws the very same outline. The body and every fin are closed shells of their own that overlap, as
+  hub and blades do. `check` names what is impossible; `Scene::from_json` refuses such a file, `mesh` draws the nearest possible one.
+  For the walls of the flow `Scene::build` bakes another mesh, with fins of at least `FIN_CELLS` = 1.5 cells and at half the usual sample distance: thinner ones let
+  the air through between the cells. `Scene::is_led_by_rocket` (no wing, no rotor): reference length is the whole length, reference area the frontal area of the body
+  without fins, the pivot is the middle of the axis, and the free space of the box goes by 1.5 diameters (`Extent::room`) instead of the length.
+  `Scene::lead_length` is the length that a rotor or a rocket gives to `Setup::real_chord`.
 
 ## k3d-sim
 
@@ -160,7 +191,7 @@ D3Q19 on the GPU, all WGSL (generate the per-direction code from Rust so it is u
   this conserves mass and momentum and reproduces the second-order moments.
   Smagorinsky LES: tau_eff = (tau + sqrt(tau^2 + 18 sqrt(2) Cs^2 |Pi|/rho))/2, |Pi| = sqrt(Pi_ab Pi_ab), Cs = 0.12.
   Beyond 2..6 cells from a body Cs^2 becomes max(0.17 Cs^2, |F|^1.5 (1 - F) / 22), F = Q / E (coherent structure model), read from
-  the derived texture of the last batch, so plain shear is not damped.
+  the derived texture of the last batch, so plain shear is not damped. The first batch of a flow takes it as zero (`Params::begun`).
   Clamp |u| <= 0.35 and rho in [0.5, 2] as a safety net.
   `Options::isotropic` (on): D3Q19 has no fourth-order isotropy left for its ghost moments, which pulls a round jet into a star of four points within two
   diameters. A small term in the equilibrium (`lattice::ghost`) takes the preference for the axes out. It must not touch the non-equilibrium part, or the
@@ -260,6 +291,20 @@ pub struct Arrow { pub from: Vec3, pub to: Vec3, pub color: [f32;3] }
 ```
 `ViewSettings` (Clone, PartialEq, Serialize, Deserialize, Default) holds every toggle below.
 
+| file of `render/src` | holds |
+|---|---|
+| `lib.rs` | what goes in (`Fields`, `Frame`, `Overlay`) and `Renderer`; `render` is the list of what happens for one picture |
+| `gpu.rs` | bind group layouts, the making of pipelines (`Maker`, `Draw`), render targets; `globals.rs` the uniform block |
+| `smoke.rs`, `dye.rs`, `oil.rs`, `air.rs`, `drops.rs` | one layer each: smoke (and where the streamlines start), dye and its ports, friction lines, grid of air, particles with weight |
+| `mean.rs`, `vortices.rs` | the averaged flow with the streamlines; vortices as surface, vapour or smoke with their light |
+| `bodies.rs`, `studio.rs`, `overlay.rs`, `post.rs` | bodies and selection; room, rake and slice planes; arrows and analysis graphics; bloom and tone mapping |
+| `view.rs`, `palette.rs`, `camera.rs` | settings, colours, camera |
+
+A layer has the same parts everywhere: `Pipes::new` makes its pipelines, `Layer` holds clock, plan, buffers and bind groups, `prepare` brings it to a picture and
+returns a `Work` (on or off, how far to advance), `uniforms` fills its place in `Globals`, `compute` and `draw` go into the passes that `lib.rs` opens. These are
+plain structs, no trait. `Moment` says once for all what a picture is about: box, lengths, how far the wind moved. The order in `Renderer::prepare` counts: the grid
+of air before the mean flow (which averages longer for it), drops before the graphics that show their path; the uniforms only when all clocks have been advanced.
+
 Layers: (1) dark studio background, tunnel box outline, fine floor grid; (2) bodies, lit
 physically plausibly, soft contact shading, coloured neutral / surface Cp / near-wall speed;
 selection outline; (3) slice planes on x, y, z, each with position, field (speed, Cp, vorticity
@@ -323,7 +368,7 @@ the counts of the rain. Smoke leaves the tips over the arc that they swept since
 `wind` is the speed of the undisturbed air in the unit of the fields; colours that mean "faster or slower than the wind" compare with it. Rain needs a
 wind and is off near hover.
 In film mode `Engine::lead` hands the fraction of a solver step to what the flow carries, so lines pass evenly at any pace.
-Film mode (`crates/app/src/film.rs`): a JSON plan of shots (camera keys, tracks over time, cuts of layer settings), rendered with a fixed
+Film mode (`crates/core/src/project/film.rs`): a JSON plan of shots (camera keys, tracks over time, cuts of layer settings), rendered with a fixed
 flow step per frame and piped to ffmpeg. The camera panel writes such a plan and starts a second process.
 Frame cost target: < 5 ms at 1600x900 on the RTX 4080 with everything on except fog.
 A `shots` example runs solver + renderer headlessly and writes PNGs; it is how the look is checked.
@@ -345,9 +390,20 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
 * `rotor`: sections at all angles from polars of `foil`, blade elements with momentum theory in axial flow (`axial`, after Ning), a rotor in edgewise flow
   with flapping blades and its trim (`forward`, Glauert and Drees), power over speed of a helicopter (`helicopter`). Checked against NACA and NASA reports in the
   example `rotor_compare`; its numbers from the propeller database of the University of Illinois have no licence and are not in the repository, the example skips them.
-* App side: `analysis.rs` runs on a worker thread, converts the scene to an `Airplane` and caches section polars;
-  `panels/analysis.rs` is the window (key A).
-* On the wing: `app/overlay.rs` turns a report into `k3d_render::Overlay` (sheet of panels, fills, strokes; world units),
+* `rocket`: finned rockets below Mach 0.8 (`MAX_MACH`) and 10 degrees (`MAX_ANGLE`); beyond them it returns `Problem` or None, never a number.
+  `normal`: slopes and centres of nose, tail cone and fins after Barrowman and Barrowman (1966) with Prandtl's rule for the fins, and the crossflow lift of the
+  body after Allen and Jorgensen (NASA TR R-474). Of the interference only the gain of the fins, 1 + r / (s + r), is counted. The lift that the fins leave on
+  the body (NACA Report 1307) would raise the slope of the Arcas from 9.8 to 12.8, measured about 10 near zero angle, and move the centre back, the
+  dangerous way. The factor for six fins (half the gain) is that of R. Nakka's appendix B; five lie between.
+  `drag`: chapter 4 of Barrowman's thesis (NASA TM-2001-209983). Two changes: his corrections with K fit the value at Mach 1 but
+  lower the one at rest; here the curve goes through both. Equation 4-50 has a misprint (0.29 for 0.029), and 3-96 lacks a pi / 4, so it is not used.
+  There is no curve for elliptic noses, they count as ogives. Fins have a round front and a square back.
+  `Verdict::of` takes the Mach number: beyond 0.6 it asks for up to 0.8 calibres more (`allowance`), because the Arcas lost that much there.
+  `tests/rocket.rs` holds theory, limits and the Arcas (NASA TN D-4013, read from its figures; works of the US government); `--nocapture` prints the table.
+  Nothing comes from OpenRocket or RASAero.
+* In the program: `analysis/wing/` runs on a worker thread, converts the scene to an `Airplane` and caches section polars;
+  `panels/analysis.rs` is the frame of the window (key A), `areas/wing/analysis.rs` its pages about wings.
+* On the wing: `analysis/lattice.rs` turns a report into `k3d_render::Overlay` (sheet of panels, fills, strokes; world units),
   `Renderer::set_overlay` keeps it until the next one. Switches: `ViewSettings::lattice`. Places come from `geom::wing::Skin`
   (span share, x/c, side of the loft) and the matrices of the drawn parts, never from the lattice's own corners, so a late
   report cannot leave the wing; totals and balance points are hidden until the report fits the scene. Panels are matched by
@@ -355,27 +411,49 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   Span lift and induced drag use the circulation of a strip, not its `cl`: the outermost strip also holds the pull on the tip edge.
 * Section polars exist for every section that is given (`geom::wing::sections`), each at five Reynolds numbers; between two of them the polars are blended
   like the outline. Those that are missing are calculated at the same time.
-* Skin friction on the wing (`Lattice::friction`, `Settings::friction`): `analysis.rs` solves the sections of up to nine strips per half at their
-  own Re and lift with `foil::at_cl` and interpolates between them; `overlay.rs` lays the result over both sides with the transition line.
-* The bar under the coefficients (`measure.rs`, `drag_shares`) divides the drag that stands large above it: friction, form and induced drag for
+* Skin friction on the wing (`Lattice::friction`, `Settings::friction`): `analysis/wing/friction.rs` solves the sections of up to nine strips per half at their
+  own Re and lift with `foil::at_cl` and interpolates between them; `lattice.rs` lays the result over both sides with the transition line.
+* The bar under the coefficients (`panels/measure.rs`, `breakdown`; the shares of the fast analysis in `areas/wing/measure.rs`) divides the drag that stands large above it: friction, form and induced drag for
   the fast analysis; friction by the wall law and all the rest for the simulation.
-* Signs: positive `beta` in the scene is nose toward +z, in `Flight` wind from +z; `analysis.rs` turns it round and moves the
+* Signs: positive `beta` in the scene is nose toward +z, in `Flight` wind from +z; `analysis/wing/mod.rs` turns it round and moves the
   main wing to z = 0, where the lattice mirrors.
-* `app/readout.rs` decides where the large CD and L/D of the measurement panel come from: the fast analysis for a scene of
+* `analysis/readout.rs` decides where the large CD and L/D of the measurement panel come from: the fast analysis for a scene of
   wings only, at rest, symmetric, away from the ground, not stalled and with a current report; the simulation otherwise. The last report is held for
   2.5 s while a new one is made, and the analysis comes back after 0.4 s of being usable, so the source does not flicker.
   Trim beyond the first stall gives a reason (`TrimProblem`), no numbers. Up to four reports are kept for comparison (`Analysis::keep`);
   they are pale lines on the wing page and extra rows with a `curve` column in the wing polar CSV.
   CL, Cm, the plots and the CSV files of the measurement panel are always those of the simulation, and say so.
-* `app/export.rs` writes the tables (CSV, and the polar text of XFOIL and XFLR5, which some readers take apart by line and column).
-* `app/reshape.rs` changes a whole section (flap, thickness, camber, trailing edge, blend) from the outline it had when the
+* `project/export/` writes the tables (CSV, and the polar text of XFOIL and XFLR5, which some readers take apart by line and column).
+* `project/reshape.rs` changes a whole section (flap, thickness, camber, trailing edge, blend) from the outline it had when the
   group was opened, and `profile::fit` turns the result into nodes: least squares for the handles, more nodes until the
   outline is within 0.02 % of the chord (0.052 % measured at worst, between nodes beside a flap hinge). Custom sections go to the analysis
   through `profile::open_path`, which finds a blunt trailing edge.
 * Checks: examples `foil_compare` and `wing_compare` against `validation/xflr5`. XFLR5's lifting line ignores sweep, so
   it is no reference for swept wings.
+* `foil::polar` walks outwards from zero lift. A bubble at the trailing edge can leave a gap of two degrees without a solution far below stall, and
+  Newton can settle on a second, false solution there with lift that drops. So a branch ends only after four failures and four degrees, and within five degrees of the
+  first solution a drop of the lift by more than 0.1 is refused.
 
-## kutta3d (app)
+## Checking a change against the state before it
+
+`python validation/regression/compare.py` builds the last commit and the files on disk, puts both through the same work (pictures without a
+window, scenes of earlier versions, the interface driven by scripts, films) and compares pictures, numbers and saved files byte for byte. `--quick` takes two
+minutes, `--only rocket` one subject; a tag, a commit or a program file as first argument compares with that. The old program runs again
+wherever a difference shows up, so that what it cannot repeat itself is called "unsteady" and not a change. Through Vulkan an NVIDIA card (driver 621.47) now and then rounds
+differently for some seconds: the same solver steps on the same data then end in other last digits. The same work through DirectX 12 (149 repeats)
+and on an Intel card (35) was equal to the bit, so where the old program wanders, DirectX 12 settles it. A tidying step may leave no
+"DIFFERENT"; after a change on purpose the pictures of the differences show whether anything else moved. The numbers depend on the graphics card, so
+nothing is stored. Scripts wait with `ready` until all is built and calculated; fixed times made slow starts look like changes.
+
+Without a graphics card GitHub checks every push (`.github/workflows/check.yml`, Windows and Linux): no clippy warning, all tests that need no
+card, and one picture drawn by software. What clippy may not complain about stands in the root `Cargo.toml`. The same by hand, with the
+tests on the card, which GitHub cannot run:
+
+    cargo clippy --release --workspace --all-targets -- -D warnings
+    cargo test --release --workspace
+    cargo test --release --workspace -- --ignored --test-threads=1
+
+## The program (core and app)
 
 * Central 3D viewport: orbit (left drag on empty space), pan (right/middle drag), zoom (wheel), F frames
   the model, 1/3/7 axis views. Click selects an object; gizmo W move, E rotate, R scale.
@@ -384,28 +462,28 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   polar, CL-CD, spanwise load against the ellipse, force history. View controls grouped by layer.
 * Bottom: timeline (scrub, keys, drag keys, copy/paste pose, loop length, play), and the section editor
   as a mode: pen, drag nodes and handles, insert/delete, auto-smooth, cut into two parts, NACA/.dat/SVG load.
-* Wings with breaks (`panels/stations.rs`): a table with a row per station takes the place of the sliders for taper, sweep, twist and dihedral; span and chord
+* Wings with breaks (`areas/wing/stations.rs`): a table with a row per station takes the place of the sliders for taper, sweep, twist and dihedral; span and chord
   then scale the whole wing. An edit in the table keeps all other stations at their lengths (that of the root chord or the tip changes the shares of the
   others). `Studio::station` is the chosen row; the picture marks its section line, an open section editor follows it, handles at the leading edge move breaks along the span.
 * Undo/redo by snapshots of scene and `Setup`. File: new, open, save, save as, import model, export CSV, screenshot.
-* `app/setup.rs`: `Setup` holds what belongs to a scene besides its objects (alpha, beta, tunnel Re, inlet speed, turbulence, margin,
+* `project/setup.rs`: `Setup` holds what belongs to a scene besides its objects (alpha, beta, tunnel Re, inlet speed, turbulence, margin,
   clearance, real chord and speed, Ncrit, trip, mass, CG, camera path). The controls change engine and analysis directly;
   `Studio::note_setup` compares once per frame and records a step of undo, one per drag or typed number. A sweep borrows the angle, UDP and
   the demo are adopted without a step. In the file they are extra fields behind those of `Scene` (`Extras`: setup, camera, page of the
   analysis window). `version` stays 1: 0.1 skips the fields, and a file without them opens as before.
 * Two Reynolds numbers, one rule: everything of the simulation is at `Engine::effective_re()` (the one asked for, or the highest that the
-  grid resolves), everything of the fast analysis at `analysis::Settings::re()` = real speed * mean chord / 1.5e-5 m2/s. Nothing is
+  grid resolves), everything of the fast analysis at `analysis::wing::Settings::re()` = real speed * mean chord / 1.5e-5 m2/s. Nothing is
   calculated back from the other. The default real aircraft (0.15 m, 10 m/s) has the Re at which the tunnel starts.
-* `app/metrics.rs`, steadiness: after the time that a change needs, the newest 6 passages (at first half of the time since the change) are
+* `flow/metrics.rs`, steadiness: after the time that a change needs, the newest 6 passages (at first half of the time since the change) are
   split into halves. A change of CL or CD from half to half beyond the limits, and beyond what chance does in a swaying flow, keeps the
   verdict open; then the scatter decides between `Steady` and `Fluctuating`. After a verdict only a new change opens it again. The limits
-  were set on recorded loads (`tests/data/flow`: wing at 6, 16 and 40 degrees, after a sweep, sphere, car; made by `record_histories`).
+  were set on recorded loads (`crates/core/tests/data/flow`: wing at 6, 16 and 40 degrees, after a sweep, sphere, car; made by `record_histories`).
   In a sweep the average over whole periods of the wander decides, as before. `FlowState` has hysteresis (0.28/0.20 and 0.08/0.05).
 * Below 32 cells per chord (24 along other bodies) the simulated CD and L/D are not shown.
-* `Tunnel::margin` is None until the user chooses: 1 with a wing, 1.3 for a rotor without one, 2 for the rest.
-* `app/import.rs`: files are read on a thread of their own, vertices for the picture are made by the builder's worker. A model replaces an
+* `Tunnel::margin` is None until the user chooses: 1 with a wing or for a rocket, 1.3 for a rotor without one, 2 for the rest.
+* `project/import.rs`, `shell/import.rs`: files are read on a thread of their own, vertices for the picture are made by the builder's worker. A model replaces an
   untouched preset, else it lands beside the others; a `.dat` for the selected wing becomes its section.
-* Two designs side by side (`app/compare.rs`, key C). A is the scene that is edited, B a frozen `Scene` in `History::beside`; the undo history decides
+* Two designs side by side (`flow/pair.rs`, `analysis/compare.rs`, `shell/compare.rs`, key C). A is the scene that is edited, B a frozen `Scene` in `History::beside`; the undo history decides
   whether there is a comparison, so freezing, replacing, swapping and ending are steps of undo. B is not part of the file and never makes it dirty.
   `Pair` holds the second `Engine` (`Engine::twin`, sharing the compiled shaders of the renderer) and knows nothing of the window; films use it too
   (`Shot::beside`, a file or a preset). `Pair::follow` runs once per frame: `Engine::mirror` copies camera, layers and the state of the air; ground
@@ -419,7 +497,14 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   The panel compares only within one source: the fast analysis if it knows both, else the simulation. Differences below the
   fluctuation of the two are "unclear", the simulated drag of wings is left out, and a wing against another body gets no difference, because their
   reference areas are of different kinds. A full memory or a refused tunnel ends the comparison; a lost device still ends the program, because the window hangs on it.
-* Rotors (`app/rotor.rs`, `panels/rotor.rs`). `Engine::rotors` holds the reports, so that films and pictures without a window have them too; its thread starts with the
+* Rockets (`analysis/rocket.rs`, `areas/rocket.rs`). `RocketReport::of` takes microseconds and is made anew wherever it is needed, so nothing is kept or late.
+  `summary` takes the place of the coefficients in the measurement panel. Large numbers and the verdict are at zero angle, the centre of pressure at the present one;
+  the simulation gives normal force and centre in a small table beside them, never a drag. Fields are in centimetres; the ranges of the sliders follow each other, so that no
+  impossible rocket can be made with them; a value that another change left outside its range is shown as it is. With the centre of gravity outside the
+  body there is no margin. A new length changes `Setup::real_chord` with it in one step of undo, as for rotors. `Engine::cells_across` counts
+  cells per diameter there. No sweep of angles: at 160 cells along the body one angle takes a minute.
+  `flow/engine/checks.rs`: `a_rocket_against_the_fast_analysis` prints the comparison with the flow (`KUTTA3D_MEASURE="5 4 0 1;8 4 0 1"`).
+* Rotors (`analysis/rotor.rs`, `flow/engine/rotors.rs`, `areas/rotor/`). `Engine::rotors` holds the reports, so that films and pictures without a window have them too; its thread starts with the
   first rotor. A `Job` is one rotor with its real size, speed and angle to the wind; polars are cached per section and Reynolds number (1.8^k), so sliders are
   followed live (about 6 ms for a propeller with its curve, 35 ms for a helicopter). A propeller is calculated in axial flow; a helicopter in hover likewise,
   else trimmed to its weight with the disc as it stands in the scene. The blades' angles are never entered.

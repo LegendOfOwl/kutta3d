@@ -4,6 +4,7 @@ pub mod exchange;
 pub mod mesh;
 pub mod presets;
 pub mod profile;
+pub mod rocket;
 pub mod rotor;
 pub mod scene;
 pub mod sdf;

@@ -1,18 +1,21 @@
-//! The panels around the picture.
+//! The panels around the picture and the windows over it, for any kind of model: bars, scene and inspector on the
+//! left with layers and tunnel, measurements on the right, the frame of the analysis window, dialogs.
+//!
+//! What only a wing, a rotor or a rocket has stands in `areas`.
 
 pub mod analysis;
 pub mod bars;
 pub mod camera;
 pub mod dialogs;
-mod inspector;
+pub mod inspector;
 mod layers;
 pub mod measure;
-pub mod rotor;
+pub mod plot;
 mod scene;
+pub mod section_editor;
 mod solver;
-pub mod stations;
 
-use crate::{
+use crate::shell::{
     app::{LeftTab, Studio},
     theme,
 };
@@ -46,28 +49,4 @@ pub fn left(app: &mut Studio, ui: &mut Ui) {
 fn collapse_button(ui: &mut Ui, arrow: &str, help: &str) -> bool {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.small_button(arrow).on_hover_text(help).clicked())
         .inner
-}
-
-/// Group digits so that large numbers can be read: 100 000.
-pub fn grouped(value: f32) -> String {
-    let digits = format!("{:.0}", value.abs());
-    let mut out = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push('\u{2009}');
-        }
-        out.push(digit);
-    }
-    if value < 0.0 { format!("−{out}") } else { out }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn digits_in_threes() {
-        let plain = |v| super::grouped(v).replace('\u{2009}', " ");
-        assert_eq!(plain(100_000.0), "100 000");
-        assert_eq!(plain(999.0), "999");
-        assert_eq!(plain(1_234_567.0), "1 234 567");
-    }
 }

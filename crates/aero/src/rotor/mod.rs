@@ -13,9 +13,6 @@
 //! axis against a climb. Seen from above the blades turn counter-clockwise; azimuth 0 is over
 //! the tail and 90 degrees the advancing side.
 
-// `!(x > 0.0)` is meant: it also catches values that are not numbers.
-#![allow(clippy::neg_cmp_op_on_partial_ord)]
-
 mod axial;
 mod blade;
 mod forward;

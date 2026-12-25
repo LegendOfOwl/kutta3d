@@ -3,8 +3,9 @@
 //! catch efficiency. `drops.wgsl` moves them, `drops_draw.wgsl` draws them.
 
 use crate::{
-    PartGpu,
-    gpu::{self, group},
+    Moment,
+    bodies::PartGpu,
+    gpu::{self, Card, Draw, Maker, group},
     world_box,
 };
 use bytemuck::{Pod, Zeroable};
@@ -218,8 +219,8 @@ pub(crate) struct Layer {
     /// The meshes that `samples` belong to.
     sampled: Vec<Arc<TriMesh>>,
     track: Buffer,
-    pub rw: BindGroup,
-    pub ro: BindGroup,
+    rw: BindGroup,
+    ro: BindGroup,
     plan: Option<Plan>,
     clock: f64,
     window: Window,
@@ -238,15 +239,40 @@ pub(crate) struct Layer {
     wanted: Option<Vec3>,
     /// Points written, and the way since the last one.
     points: Option<(u32, f32)>,
-    pub path: Track,
+    path: Track,
+}
+
+pub(crate) struct Pipes {
+    advance: ComputePipeline,
+    area: ComputePipeline,
+    halve: ComputePipeline,
+    track: ComputePipeline,
+    draw: RenderPipeline,
+}
+
+impl Pipes {
+    pub fn new(m: &Maker) -> Pipes {
+        let compute = |entry| m.compute(entry, "drops", &m.l.drops_rw);
+        Pipes {
+            advance: compute("cs_drops"),
+            area: compute("cs_area"),
+            halve: compute("cs_halve"),
+            track: compute("cs_track"),
+            draw: m.draw(Draw {
+                shader: "drops_draw",
+                group: Some(&m.l.smoke),
+                ..Draw::in_scene("drops", "vs_drops", "fs_drops", (CompareFunction::Greater, false))
+            }),
+        }
+    }
 }
 
 /// What one picture has to do.
 pub(crate) struct Work {
     count: u32,
-    pub shown: u32,
+    shown: u32,
     pub uniforms: [Vec4; 6],
-    fill: bool,
+    advance: bool,
     restart: bool,
     halve: bool,
     track: bool,
@@ -258,12 +284,13 @@ fn storage(dev: &Device, label: &str, size: u64) -> Buffer {
 }
 
 impl Layer {
-    pub fn new(dev: &Device, l: &gpu::Layouts, t: &gpu::Targets, parts: &Buffer) -> Layer {
+    pub fn new(card: &Card, t: &gpu::Targets, parts: &Buffer) -> Layer {
+        let dev = &card.dev;
         let drops = storage(dev, "drops", 32);
         let caught = storage(dev, "caught", 16);
         let samples = storage(dev, "surface samples", 16);
         let track = storage(dev, "followed path", TRACK_HEAD + 64 * u64::from(TRACK_POINTS));
-        let (rw, ro) = groups(dev, l, t, &drops, &track, &caught, &samples, parts);
+        let (rw, ro) = groups(card, t, &drops, &track, &caught, &samples, parts);
         let slots = (0..3)
             .map(|_| Slot {
                 buf: dev.create_buffer(&BufferDescriptor {
@@ -305,8 +332,8 @@ impl Layer {
         }
     }
 
-    pub fn rebind(&mut self, dev: &Device, l: &gpu::Layouts, t: &gpu::Targets, parts: &Buffer) {
-        (self.rw, self.ro) = groups(dev, l, t, &self.drops, &self.track, &self.caught, &self.samples, parts);
+    pub fn rebind(&mut self, card: &Card, t: &gpu::Targets, parts: &Buffer) {
+        (self.rw, self.ro) = groups(card, t, &self.drops, &self.track, &self.caught, &self.samples, parts);
     }
 
     /// Start over with the next picture.
@@ -330,29 +357,32 @@ impl Layer {
         self.path = Track::default();
     }
 
+    /// The followed path, once there is one.
+    pub fn track(&self) -> Option<&Track> {
+        Some(&self.path).filter(|p| !p.heavy.is_empty())
+    }
+
     /// Counts can be read while the layer runs and nothing moves.
     fn is_counting(&self) -> bool {
         !self.unsettled
     }
 
     /// The bookkeeping of one picture. Returns the work, and whether the bind groups changed.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
-        (dev, q): (&Device, &Queue),
-        d: &Domain,
+        Card { dev, queue: q, .. }: &Card,
+        m: &Moment,
         parts: &[PartGpu],
         (world, visible): (&[Mat4], &[bool]),
-        motion: DropMotion,
-        advance: f32,
-        economy: bool,
+        (motion, kind): (DropMotion, DropKind),
         show_catch: bool,
     ) -> (Work, bool) {
+        let (d, advance) = (&m.d, m.advance);
         let mut rebind = false;
         let bounds = body_box(parts, world, visible);
         let (window, needed) = release_window(d, bounds, motion.fall);
         let quarter = 0.25 * d.n[0] as f32;
-        let plan = Plan { count: if economy { DROPS_ECONOMY } else { DROPS }, life: (needed / quarter).ceil().max(5.0) * quarter, motion };
+        let plan = Plan { count: if m.economy { DROPS_ECONOMY } else { DROPS }, life: (needed / quarter).ceil().max(5.0) * quarter, motion };
         self.window = window;
 
         let moved = self.placed.0 != world || self.placed.1 != visible;
@@ -437,42 +467,53 @@ impl Layer {
             Vec4::new(window.half[0], window.half[1], counts as u32 as f32, (counts && show_catch) as u32 as f32),
             // Dimmed until something has arrived.
             Vec4::new(scale as f32, (self.wind / 2.0).min(1.0), self.sample_area, speed),
-            Vec4::new(self.points.map_or(0, |p| p.0 - 1) as f32, advance, less, 0.0),
+            Vec4::new(self.points.map_or(0, |p| p.0 - 1) as f32, advance, less, kind as u32 as f32),
         ];
-        (Work { count: plan.count, shown: plan.count / SHOWN, uniforms, fill, restart, halve, track }, rebind)
+        (Work { count: plan.count, shown: plan.count / SHOWN, uniforms, advance: fill || advance > 0.0, restart, halve, track }, rebind)
     }
 
-    /// Before the compute pass.
-    pub fn clear(&self, enc: &mut CommandEncoder, w: &Work) {
+    pub fn encode(&mut self, enc: &mut CommandEncoder, card: &Card, globals: &BindGroup, w: &Work) {
         if w.restart {
             enc.clear_buffer(&self.track, 0, Some(16));
             enc.clear_buffer(&self.caught, 0, None);
         }
+        {
+            let mut p = enc.begin_compute_pass(&ComputePassDescriptor { label: Some("drops"), timestamp_writes: None });
+            p.set_bind_group(0, globals, &[]);
+            self.compute(&mut p, &card.p.drops, w);
+        }
+        self.read(enc);
     }
 
-    pub fn compute(&self, p: &mut ComputePass, pipes: &gpu::Pipes, w: &Work, advance: f32) {
+    fn compute(&self, p: &mut ComputePass, pipes: &Pipes, w: &Work) {
         p.set_bind_group(1, &self.rw, &[]);
         if w.restart && self.caught.size() > 16 {
-            p.set_pipeline(&pipes.cs_area);
+            p.set_pipeline(&pipes.area);
             p.dispatch_workgroups(self.sample_count.div_ceil(64).min(65535), 1, 1);
         }
-        if w.fill || advance > 0.0 {
-            p.set_pipeline(&pipes.cs_drops);
+        if w.advance {
+            p.set_pipeline(&pipes.advance);
             p.dispatch_workgroups(w.count.div_ceil(64), 1, 1);
         }
         if w.track {
-            p.set_pipeline(&pipes.cs_track);
+            p.set_pipeline(&pipes.track);
             p.dispatch_workgroups(1, 1, 1);
         }
         if w.halve {
-            p.set_pipeline(&pipes.cs_halve);
+            p.set_pipeline(&pipes.halve);
             let n = (self.caught.size() / 8) as u32;
             p.dispatch_workgroups(n.min(1 << 20).div_ceil(64), n.div_ceil(1 << 20), 1);
         }
     }
 
+    pub fn draw(&self, p: &mut RenderPass, pipes: &Pipes, w: &Work) {
+        p.set_pipeline(&pipes.draw);
+        p.set_bind_group(1, &self.ro, &[]);
+        p.draw(0..4, 0..w.shown);
+    }
+
     /// Copy the counts and the path out. They arrive some pictures later, see `poll`.
-    pub fn read(&mut self, enc: &mut CommandEncoder) {
+    fn read(&mut self, enc: &mut CommandEncoder) {
         let points = self.points.map_or(0, |p| p.0);
         let Some(s) = self.slots.iter_mut().find(|s| s.state.load(Acquire) == FREE) else { return };
         enc.copy_buffer_to_buffer(&self.track, 0, &s.buf, 0, TRACK_HEAD + 64 * u64::from(points));
@@ -507,7 +548,6 @@ impl Layer {
             s.state.store(FREE, Release);
         }
     }
-
 }
 
 /// The points up to the end of the flight.
@@ -522,13 +562,12 @@ fn flight<'a>(points: impl Iterator<Item = &'a TrackPoint>) -> Vec<TrackPoint> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn groups(dev: &Device, l: &gpu::Layouts, t: &gpu::Targets, drops: &Buffer, track: &Buffer, caught: &Buffer, samples: &Buffer, parts: &Buffer) -> (BindGroup, BindGroup) {
+fn groups(card: &Card, t: &gpu::Targets, drops: &Buffer, track: &Buffer, caught: &Buffer, samples: &Buffer, parts: &Buffer) -> (BindGroup, BindGroup) {
     let view = |v| BindingResource::TextureView(v);
     let all = [drops, track, caught, samples, parts].map(|b| b.as_entire_binding());
     (
-        group(dev, &l.drops_rw, &(0..).zip(all).collect::<Vec<_>>()),
-        group(dev, &l.smoke, &[(0, drops.as_entire_binding()), (1, view(&t.vol)), (2, view(&t.hit))]),
+        group(&card.dev, &card.l.drops_rw, &(0..).zip(all).collect::<Vec<_>>()),
+        group(&card.dev, &card.l.smoke, &[(0, drops.as_entire_binding()), (1, view(&t.vol)), (2, view(&t.hit))]),
     )
 }
 
@@ -685,7 +724,7 @@ mod tests {
             for k in 0..200 {
                 gpu.frame_with(&mut r, &only_drops(), &[], [0.4, 1.6, 0.0, 2.9][k % 4], motion);
             }
-            let layer = r.falling.as_ref().unwrap();
+            let layer = r.drops.as_ref().unwrap();
             let w = layer.window;
             let along = vec3(1.0, -motion.fall, 0.0);
             let up = vec3(motion.fall, 1.0, 0.0).normalize();
@@ -735,7 +774,7 @@ mod tests {
             }
             let e = r.caught().unwrap().efficiency().unwrap();
             let end = *r.track().unwrap().heavy.last().unwrap();
-            let layer = r.falling.as_ref().unwrap();
+            let layer = r.drops.as_ref().unwrap();
             let scale = 4096.0 / 256.0 / layer.free as f32;
             // By the cosine of the angle to the wind, in tenths.
             let mut bins = [[0f32; 2]; 10];

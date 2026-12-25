@@ -4,9 +4,6 @@
 //! sources for the displacement of the layers, two-equation integral layers with a lag of the
 //! turbulent shear stress, e^N transition, all in one Newton system.
 
-// `!(x > 0.0)` is meant: it also catches values that are not numbers.
-#![allow(clippy::neg_cmp_op_on_partial_ord)]
-
 mod closure;
 mod coupled;
 mod dual;

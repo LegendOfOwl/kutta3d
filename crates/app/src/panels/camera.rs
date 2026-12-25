@@ -1,10 +1,12 @@
 //! Exact camera placement, a path through saved positions, and videos along it.
 
-use crate::{
+use crate::shell::{
     app::Studio,
+    theme::{self, DEGREES, LOG, PLAIN},
+};
+use k3d_core::project::{
     camera_path::{CameraKey, camera_at},
     film,
-    theme::{self, DEGREES, LOG, PLAIN},
 };
 use eframe::egui::*;
 use k3d_render::PITCH_LIMIT;

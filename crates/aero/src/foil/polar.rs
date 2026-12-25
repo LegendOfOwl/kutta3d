@@ -7,18 +7,26 @@ use rayon::prelude::*;
 
 /// Smallest step towards an angle that failed directly.
 const MIN_STEP: f64 = 0.1;
-/// Failures in a row after which a branch counts as stalled for good.
-const GIVE_UP: usize = 4;
+/// Failures in a row, and degrees since the last solution, after which a branch counts as stalled
+/// for good. Bubbles that open and close at the trailing edge can leave a gap of two degrees far below stall.
+const GIVE_UP: (usize, f64) = (4, 4.0);
+/// So near to the first solution, in degrees, no section stalls: lift that drops there by more than
+/// `DROP` while the angle moves away belongs to a second, false solution.
+const ATTACHED: f64 = 5.0;
+const DROP: f64 = 0.1;
 /// Angles tried for a first solution.
 const SEEDS: usize = 8;
 
 /// Walks `alphas` (ordered away from `seed`), each from the solution before it.
 fn branch(panels: &Panels, c: &Conditions, alphas: &[f64], seed: Solved) -> Vec<Point> {
     let mut out = Vec::new();
-    let mut last = Some((seed.point.alpha, seed));
+    let first = seed.point.alpha;
+    let mut solved = seed.point;
+    let mut last = Some((first, seed));
     let mut failed = 0;
     for &a in alphas {
-        let mut next = attempt(panels, a, c, last.as_ref().map(|l| &l.1)).map(|r| r.1);
+        let real = |p: &Point| (a - first).abs() > ATTACHED || (p.cl - solved.cl) * (a - first).signum() > -DROP;
+        let mut next = attempt(panels, a, c, last.as_ref().map(|l| &l.1)).map(|r| r.1).filter(|s| real(&s.point));
         if next.is_none()
             && let Some((from, _)) = last
             && (a - from).abs() < 5.0
@@ -28,7 +36,7 @@ fn branch(panels: &Panels, c: &Conditions, alphas: &[f64], seed: Solved) -> Vec<
             let mut step = 0.5 * (a - from);
             while step.abs() >= MIN_STEP {
                 let to = if (a - at).abs() <= step.abs() * 1.001 { a } else { at + step };
-                match attempt(panels, to, c, last.as_ref().map(|l| &l.1)) {
+                match attempt(panels, to, c, last.as_ref().map(|l| &l.1)).filter(|r| real(&r.1.point)) {
                     Some((_, s)) if to == a => {
                         next = Some(s);
                         break;
@@ -43,11 +51,12 @@ fn branch(panels: &Panels, c: &Conditions, alphas: &[f64], seed: Solved) -> Vec<
         }
         if let Some(s) = next {
             out.push(s.point);
+            solved = s.point;
             last = Some((a, s));
             failed = 0;
         } else {
             failed += 1;
-            if failed >= GIVE_UP {
+            if failed >= GIVE_UP.0 && (a - solved.alpha).abs() >= GIVE_UP.1 {
                 break;
             }
         }

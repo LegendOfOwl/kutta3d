@@ -1,11 +1,14 @@
 //! What to draw: smoke, streamlines, vortices, slices, surface colours.
 
 use crate::{
-    app::{Plot, Studio},
-    i18n::Lang,
-    theme::{self, LOG, PLAIN},
-    viewport::{field_help, field_name},
+    areas,
+    shell::{
+        app::{Plot, Studio},
+        theme::{self, LOG, PLAIN},
+        viewport::{field_help, field_name},
+    },
 };
+use k3d_core::text::Lang;
 use eframe::egui::*;
 use k3d_render::{BodyColor, DropKind, DyeColor, Field, Palette, Sheets, Slice, SmokeTint, ViewSettings, VortexMode};
 
@@ -38,7 +41,7 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
     }
     let view = &mut app.engine.view;
     ui.separator();
-    super::analysis::lattice_switches(&mut view.lattice, ui, l);
+    areas::layer_switches(&mut view.lattice, ui, l);
     ui.separator();
     surroundings(view, ui, l);
     ui.separator();

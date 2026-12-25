@@ -54,6 +54,9 @@ cargo run --release -p kutta3d
 - **Propellers and helicopter rotors:** diameter, blades, chord, pitch or twist, and rotation. Blade elements give thrust, power, efficiency
   and, for a helicopter of the mass you enter, the power over speed; the program finds the blade angles by itself. The flow gets that thrust
   and swirl as a disc, so you see the slipstream speed up, contract and turn, and what it does to a wing behind it.
+- **Rockets below the speed of sound:** nose, body, boat tail and three to six fins, with the mass and the centre of gravity that you enter.
+  Whether it is stable, by how many calibres, where the centre of pressure lies and what the drag is made of comes from the method of Barrowman and
+  changes while you drag; both centres are marked on the rocket. The flow shows it coasting, with the motor off. No motors, flight paths, stages or supersonic flow.
 - **Compare two designs (key C):** freezes the present design as B and shows its flow beside the one you go on editing, with the same
   wind, angle, camera and cells; the differences stand in the measurement panel, each from one source.
 - **Fast analysis (key A):** CL, CD, L/D, Cm, polars, span loading and stability of wings within seconds, from classical methods, shown
@@ -76,6 +79,8 @@ cargo run --release -p kutta3d
 ![The fast analysis drawn on an airliner](docs/hizli-hesap.jpg)
 
 ![A propeller in front of a wing, with the suction of the washed part in deeper blue, and a helicopter in forward flight](docs/rotor.jpg)
+
+![A model rocket with its centre of pressure and centre of gravity, and the stability margin on the right](docs/roket.jpg)
 
 ![A sailplane of three panels, with the table of its stations](docs/planor.jpg)
 
@@ -121,6 +126,16 @@ another program of the same kind and not an experiment:
 | Lifting line, six wings, using XFLR5's section polars | CL within 0.0035, CD within 0.00025 |
 | Vortex lattice, rectangular NACA 2412 wing, 5° | CL 0.526 / 0.524, CD 0.0219 / 0.0214 |
 
+Sections compared with wind tunnel measurements, drag at the same lift, about twelve points of each measured curve:
+
+| Case | Lift slope | Drag |
+|---|---|---|
+| NACA 0012, Re 6e6, tripped layers (Ladson, NASA TM 4074), -4° to 14° | 7% high | 4% (rms) |
+| E387 and SD2030, Re 2e5 to 5e5 (UIUC), five curves | 1-7% high | 7-11% (rms), nearly always too low, 29% at worst |
+| E387, Re 1e5 (UIUC) | 9% high | 25% (rms), 20% too low on average, 40% at worst |
+
+So the calculated drag is on the optimistic side, more so the smaller and slower the wing is. Whole wings were not compared with measurements.
+
 Propellers and rotors: blade elements with momentum theory, forward flight after Glauert and Drees. Compared with measurements:
 
 | Case | Thrust | Power or torque |
@@ -134,6 +149,25 @@ Propellers and rotors: blade elements with momentum theory, forward flight after
 So take thrust as good to about 10% in forward flight, 15 to 25% too high in hover, and more than that for short wide blades; the program says so from a chord of 1/8 of the radius on. Near the end of
 the thrust curve the differences are larger. Weak: the vortex ring state, retreating blade stall (the warning comes late), blades below Re 50 000.
 Drag area, tail rotor power and engine power of a helicopter are assumptions that you can change. Ground effect is not in the numbers.
+
+Rockets: slender bodies and thin fins after Barrowman (1966, 1967), lift of the body at an angle after Allen and Jorgensen. Compared with the Arcas
+sounding rocket in the tunnel ([NASA TN D-4013](https://ntrs.nasa.gov/citations/19670020050)), a short model of 18.2 and a long one of 23.8 diameters:
+
+| Case | Measured | Here |
+|---|---|---|
+| Centre of pressure within 2°, per cent of the length, Mach 0.6, short / long | 74.7 / 76.7 | 76.8 / 77.4 (0.4 / 0.2 calibres too far back) |
+| The same at Mach 0.8 | 71.0 / 75.6 | 77.4 / 78.1 (1.2 / 0.6 calibres too far back) |
+| Normal force at 4° and Mach 0.6, short / long | 0.92 / 0.87 | 0.78 / 0.82 |
+| The same at 8° | 2.20 / 2.20 | 1.75 / 1.92 |
+| Body without fins at 8°, short / long | 0.48 / 0.53 | 0.49 / 0.65 |
+| Drag at 0° without the base, Mach 0.6, short / long | 0.298 / 0.347 | 0.303 / 0.355 |
+| The same at Mach 0.8 | 0.332 / 0.372 | 0.383 / 0.433 |
+
+The measured values are read from printed curves. So keep a reserve in the margin, more of it near Mach 0.8. At Mach 0.6 and 4° to 8° the real centre
+lay 0.5 to 1.7 calibres further back than calculated, on the safe side; near Mach 0.8 that holds at 8° only. Above Mach 0.6 the verdict asks for up to 0.8 calibres
+more, a precaution after this one rocket. For the launch enter the centre of gravity with the full motor: it lies further back. The drag at the base was not compared, because the tunnel held the model there. The surface counts as
+painted and turbulent all along, so a small, smooth rocket has less drag. Above Mach 0.8 and 10° the program shows no numbers. That one calibre is enough and more
+than two are many is a rule of thumb, not theory.
 
 Sections are weakest at deep stall below Re 2e5. Not compared: aircraft with a tail, stability, the lattice on swept wings. Fuselages are not counted.
 
@@ -170,7 +204,8 @@ Blodgett (1946). Measured with 26 cells across the cylinder and 32 across the sp
 - **Rain and dust:** a drop of 1 mm falls at 3.82 m/s in still air (measured in nature: 4.03). Near K = 0.2, where hardly anything strikes, the catch is a
   guess (cylinder 0.026 instead of 0.014). Thin noses are coarser: the default wing at 4° catches 20-22% of cloud droplets with 20 to 47 cells per chord,
   with no experiment to compare. Particles count as points, do not splash off or freeze, and the ice does not change the shape.
-- **Lift** is a fair estimate from about 32 cells per chord.
+- **Lift** is a fair estimate from about 32 cells per chord. The slopes in the table were measured in a narrow tunnel whose walls should add about 9%, so in
+  free air they are 9% (44 cells) to 19% (24 cells) too low.
 - **Drag** of wings comes out about twice too high, because the thin nose is not resolved. For wings in attached flow the program
   therefore shows the drag of the fast analysis.
 - **Skin friction** of the simulation comes from its wall law. It depends on how high the first cell lies above the wall: at one
@@ -184,6 +219,10 @@ Blodgett (1946). Measured with 26 cells across the cylinder and 32 across the sp
   that sways by itself gets an average with its spread instead.
 - **Coarse models:** a whole airliner has 16 cells per chord at 8 million cells. Below 32 cells per chord (24 along other bodies) the
   program does not show the simulated CD and L/D and says why.
+- **Rockets:** the fins are thinner than the cells, so in the flow they get at least 1.5 cells of thickness (the picture keeps the true ones). With 5 and 8 million
+  cells, 10 and 12 across the body, the preset has a normal force up to a quarter above the fast analysis at 4° and up to 11% above it at 8°, and a centre of
+  pressure 0.2 to 0.7 calibres further forward; the turbulence of the air moves the force by up to 0.2. The simulated drag is 3 to 5 times too high (0.43 instead of 0.27 for the body
+  without fins), so the panel does not write it.
 - **Propellers and rotors:** the blades are drawn, not simulated. The flow gets the calculated thrust and swirl spread over the disc, so there are no
   single blades or tip vortices in it (the spirals of smoke leave the drawn blade tips), and what a body does to the inflow of the rotor is not
   given back to the blades. In the program the slipstream was within 2% of the speed that belongs to the thrust on screen. The rotor needs a
@@ -210,6 +249,7 @@ On the first start the program measures the card and picks a resolution that sui
 | `crates/sim` | the lattice-Boltzmann solver |
 | `crates/aero` | the fast analysis |
 | `crates/render` | offscreen 3D renderer |
+| `crates/core` | the program without its window: engine, reports, files, undo, films |
 | `crates/app` | window, editor, timeline |
 
 Details are in [DESIGN.md](DESIGN.md). Tests: `cargo test --release` (some need a graphics card).

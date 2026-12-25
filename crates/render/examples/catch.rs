@@ -7,8 +7,8 @@
 //!    out here: particles with Stokes drag in the exact potential flow, the way that just touches the body
 //!    found by halving. Beside it the fits to the curves of Langmuir and Blodgett (1946) as they are usually
 //!    quoted; K = Stokes number on the radius:
-//!      cylinder  E = K / (K + pi/2)  for K > 1.1,  0.466 (log10 8K)^2  for 1/8 < K <= 1.1
-//!      sphere    E = K^2 / (K + 1/2)^2  for K > 0.2
+//!    cylinder  E = K / (K + pi/2)  for K > 1.1,  0.466 (log10 8K)^2  for 1/8 < K <= 1.1
+//!    sphere    E = K^2 / (K + 1/2)^2  for K > 0.2
 //!    Measured are the particles of the renderer, once in the same potential flow put on the grid and once
 //!    in that of the solver.
 //! 3. How often the sign of the helicity differs from the sense of rotation about the wind (`helicity`).

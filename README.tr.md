@@ -51,6 +51,7 @@ cargo run --release -p kutta3d
 - **Türbülans:** gelen havanın dalgalanması ayarlanır (varsayılan %1). 0 seçilirse akış düşük açılarda tamamen durulabilir.
 - **Yüzey akışı (Tünel sekmesi):** otomatik, türbülanslı veya laminer. Otomatik seçim yalnız küre, elipsoit ve silindirden oluşan sahnelerde, Re 300 000'in altında laminerdir. Sahneyle birlikte saklanır.
 - **Pervane ve helikopter rotoru:** çap, pal sayısı, veter, hatve ya da burulma ve devir girilir. Pal elemanı hesabı itkiyi, gücü ve verimi verir; helikopterde kütleyi girince hıza göre güç eğrisi çıkar, pal açılarını program bulur. Akışa bu itki ve dönme bir disk olarak verilir: izin hızlandığı, daraldığı, döndüğü ve arkasındaki kanada etkisi görülür.
+- **Ses hızının altında roket:** burun, gövde, kuyruk konisi ve üç ile altı arasında kanatçık; kütleyi ve ağırlık merkezini sen girersin. Kararlı mı, kaç kalibre payı var, basınç merkezi nerede, sürükleme nelerden oluşuyor: hepsi Barrowman yöntemiyle, sen sürüklerken hesaplanır. İki merkez roketin üzerinde işaretlidir. Akış, roketi motoru sönük süzülürken gösterir. Motor, uçuş yolu, kademe ve ses üstü yoktur.
 - **İki tasarımı karşılaştır (C tuşu):** tasarımın şimdiki hâlini B olarak dondurur, akışını düzenlemeye devam ettiğin A'nın yanında gösterir. Rüzgâr, açı, kamera ve hücre boyu ikisinde aynıdır. Farklar ölçüm panelinde durur, her satır tek bir kaynaktandır.
 - **Hızlı hesap (Analiz penceresi, A tuşu):** kanat ve kesit için saniyeler içinde CL, CD, L/D, Cm, açıklık dağılımı, polarlar ve stabilite. Akış simülasyonundan ayrı, klasik yöntemlerle hesaplanır; kanatlarda sayı gerekiyorsa buna bak. "Bu eğriyi sakla" ile dört kanada kadar polar üst üste karşılaştırılır.
 - **Sahne dosyası (`.k3d`):** nesnelerle birlikte açıyı, yan kaymayı, Re'yi, gerçek boyut ve hızı, kütleyi, ağırlık merkezini ve kamera yolunu saklar. Geri al hepsini kapsar.
@@ -67,6 +68,8 @@ cargo run --release -p kutta3d
 ![Hızlı hesabın kanat üzerinde gösterimi](docs/hizli-hesap.jpg)
 
 ![Kanat önünde pervane, izin yıkadığı yer daha koyu mavi; ileri uçan helikopter](docs/rotor.jpg)
+
+![Model roket: üzerinde basınç ve ağırlık merkezi, sağda kararlılık payı](docs/roket.jpg)
 
 ![Üç bölümlü kanadıyla planör ve kesit tablosu](docs/planor.jpg)
 
@@ -141,8 +144,8 @@ simülasyonun akışında, Re 1e5'te, silindirde çapta 26, kürede 32 hücreyle
 - **Yağmur ve toz:** 1 mm'lik damla durgun havada 3,82 m/s ile düşer (doğada ölçülen 4,03). Neredeyse hiçbir şeyin çarpmadığı K = 0,2 civarında sonuç
   güvenilmez (silindirde 0,014 yerine 0,026). İnce burunlar daha kabadır: varsayılan kanat 4°'de, veterde 20 ile 47 hücre arasında bulut damlacıklarının
   %20-22'sini tutar; karşılaştıracak deney yok. Parçacıklar nokta sayılır, sıçramaz ve donmaz, buz kanadın biçimini değiştirmez.
-- **Kaldırma:** veter boyunca 32 hücreden sonra kullanılabilir bir tahmin. Eğim yaklaşık %10 düşük kalır, tek bir açıdaki
-  değer ±0,06 oynayabilir. Tünel duvarları kaldırmayı bir miktar artırır.
+- **Kaldırma:** veter boyunca 32 hücreden sonra kullanılabilir bir tahmin. Tablodaki eğimler, duvarları kaldırmayı
+  yaklaşık %9 artırması gereken dar bir tünelde ölçüldü; serbest havada %9 (44 hücre) ile %19 (24 hücre) arası düşük kalır. Tek bir açıdaki değer ±0,06 oynayabilir.
 - **Simülasyonun sürüklemesi ve L/D'si:** değer olarak kullanılmaz; kanatta bu yüzden hızlı hesabınki öne çıkar. Kanatta yaklaşık iki kat yüksek çıkar; fazlalık
   hücum kenarında doğar ve hücreler küçüldükçe azalır. Kanadın hücrelerin arasında nereye denk geldiği bile değeri iki
   kattan fazla değiştirebilir: aynı kanatta 3,5°'de 0,061, 4,5°'de 0,034 okundu. "Polar tara" bu yüzden modeli her açıda bir hücre içinde
@@ -152,6 +155,9 @@ simülasyonun akışında, Re 1e5'te, silindirde çapta 26, kürede 32 hücreyle
   Kendiliğinden dalgalanan akışta onun yerine ortalama ve oynama payı yazar.
 - **Karmaşık modeller:** yolcu uçağının veterine 8 milyon hücrede yalnızca 16 hücre düşer. Veterde 32 hücrenin (kanat dışı cisimlerde boyda 24)
   altında program simülasyonun CD ve L/D'sini göstermez, nedenini yazar.
+- **Roket:** kanatçıklar hücrelerden incedir, bu yüzden akışta en az 1,5 hücre kalın sayılır (görüntüde gerçek kalınlıktadır). 5 ve 8 milyon hücrede gövde
+  çapına 10 ve 12 hücre düşer; hazır rokette normal kuvvet hızlı hesaptan 4°'de dörtte bire kadar, 8°'de %11'e kadar büyük, basınç merkezi 0,2-0,7 kalibre daha önde çıktı.
+  Gelen havanın türbülansı kuvveti 0,2'ye kadar oynatır. Simülasyonun sürüklemesi 3-5 kat yüksektir (kanatçıksız gövdede 0,27 yerine 0,43), panel onu yazmaz.
 - **Pervane ve rotor:** pallar çizilir, simüle edilmez. Akış, hesaplanan itki ve dönmeyi diske yayılmış olarak alır; tek tek pallar ve uç girdapları
   içinde yoktur (duman sarmalları çizilen pal uçlarından çıkar). Bir cismin rotora gelen havada yaptığı değişiklik pallara geri verilmez. Programda
   iz hızı, ekrandaki itkiye karşılık gelen hızın %2'si içinde çıktı. Rotorun yarıçapı en az 6, iyisi 12 hücre olmalı. Askıda tünelde indüklenen
@@ -179,6 +185,16 @@ işi yapan XFLR5 6.61 ile karşılaştırıldı. Bu, deneyle değil başka bir p
 | Girdap ağı, dikdörtgen NACA 2412 kanat, 5° | CL 0,526 / 0,524, CD 0,0219 / 0,0214 |
 | Aynı kanat, 14°'ye kadar | CL en çok 0,011, CD en çok 0,0046 |
 
+Kesitlerin rüzgâr tüneli ölçümleriyle karşılaştırması; sürükleme aynı kaldırmada, her ölçüm eğrisinden yaklaşık on iki nokta:
+
+| Durum | Kaldırma eğimi | Sürükleme |
+|---|---|---|
+| NACA 0012, Re 6e6, sınır tabaka zorla türbülanslı (Ladson, NASA TM 4074), -4° ile 14° arası | %7 yüksek | %4 (rms) |
+| E387 ve SD2030, Re 2e5-5e5 (UIUC), beş eğri | %1-7 yüksek | %7-11 (rms), neredeyse hep düşük, en kötüsü %29 |
+| E387, Re 1e5 (UIUC) | %9 yüksek | %25 (rms), ortalama %20 düşük, en kötüsü %40 |
+
+Yani hesaplanan sürükleme iyimserdir; kanat küçüldükçe ve yavaşladıkça daha da iyimser olur. Kanadın tamamı ölçümle karşılaştırılmadı.
+
 Pervane ve rotor: momentum kuramıyla pal elemanları, ileri uçuşta Glauert ve Drees. Ölçümlerle karşılaştırma:
 
 | Durum | İtki | Güç veya tork |
@@ -193,6 +209,25 @@ Yani itkiyi ileri uçuşta yaklaşık %10 doğru, dururken %15-25, kısa ve geni
 Zayıf yerler: girdap halkası, geri giden palda kopma (uyarı geç gelir), Re 50 000'in altındaki pallar. Helikopterin sürükleme alanı, kuyruk rotoru payı
 ve motor gücü değiştirilebilen varsayımlardır. Zemin etkisi bu sayılarda yoktur.
 
+Roket: ince gövde ve ince kanatçık kuramı (Barrowman 1966, 1967), eğik gövdenin kaldırması Allen ve Jorgensen'den. Tünelde ölçülmüş Arcas roketiyle
+karşılaştırma ([NASA TN D-4013](https://ntrs.nasa.gov/citations/19670020050)); kısa model 18,2, uzun model 23,8 çap boyunda:
+
+| Durum | Ölçülen | Burada |
+|---|---|---|
+| Basınç merkezi, 2° içinde, boyun yüzdesi, Mach 0,6, kısa / uzun | 74,7 / 76,7 | 76,8 / 77,4 (0,4 / 0,2 kalibre fazla geride) |
+| Aynısı, Mach 0,8 | 71,0 / 75,6 | 77,4 / 78,1 (1,2 / 0,6 kalibre fazla geride) |
+| Normal kuvvet, 4°, Mach 0,6, kısa / uzun | 0,92 / 0,87 | 0,78 / 0,82 |
+| Aynısı, 8° | 2,20 / 2,20 | 1,75 / 1,92 |
+| Kanatçıksız gövde, 8°, kısa / uzun | 0,48 / 0,53 | 0,49 / 0,65 |
+| 0°'de tabansız sürükleme, Mach 0,6, kısa / uzun | 0,298 / 0,347 | 0,303 / 0,355 |
+| Aynısı, Mach 0,8 | 0,332 / 0,372 | 0,383 / 0,433 |
+
+Ölçülen değerler basılı eğrilerden okundu. Yani marjda pay bırak, Mach 0,8'e yaklaştıkça daha çok. Mach 0,6'da, 4° ile 8°'de gerçek merkez
+hesaplanandan 0,5-1,7 kalibre daha gerideydi; bu güvenli taraftır. Mach 0,8'e yakın bu yalnız 8°'de geçerlidir. Mach 0,6'nın üstünde hüküm 0,8 kalibreye kadar
+daha çok pay ister; bu tek bir roketin ölçümüne dayanan bir önlemdir. Fırlatma için ağırlık merkezini dolu motorla gir: daha geridedir. Taban sürüklemesi karşılaştırılamadı, çünkü tünelde model oradan tutuluyordu. Yüzey boyalı ve baştan sona türbülanslı
+sayılır; küçük ve pürüzsüz bir roketin sürüklemesi daha azdır. Mach 0,8'in ve 10°'nin üstünde program sayı göstermez. "Bir kalibre yeter, ikiden çoğu
+fazladır" bir kuram değil, yaygın bir kuraldır.
+
 - **En zayıf yeri:** kesitte düşük Reynolds sayısında (1e5-2e5) derin perdövites.
 - **Kaldırma çizgisi karşılaştırması:** XFLR5'in kendi kesit polarları kullanılarak yapıldı, yalnızca kanat yöntemini sınar.
 - **Ok açılı kanat:** Cm yaklaşık %5 farklı, nedeni bulunamadı. Girdap ağı ok açılı kanatta karşılaştırılmadı.
@@ -206,8 +241,9 @@ Kendin üretmek için `cargo run --release -p k3d-aero --example foil_compare` (
 |---|---|
 | `crates/geom` | kesitler, kanat örme, model yükleme, işaretli mesafe alanı, sahne dosyaları |
 | `crates/sim` | GPU'da D3Q19 Lattice-Boltzmann çözücü: özyinelemeli düzenlileştirme, LES, duvar modeli, ara değerli duvarlar |
-| `crates/aero` | hızlı hesap: kesit çözücüsü, kaldırma çizgisi, girdap ağı, stabilite, pervane ve rotor |
+| `crates/aero` | hızlı hesap: kesit çözücüsü, kaldırma çizgisi, girdap ağı, stabilite, pervane ve rotor, roket |
 | `crates/render` | ekran dışı 3B görüntüleme |
+| `crates/core` | programın penceresiz kısmı: motor, hesap raporları, dosyalar, geri alma, film |
 | `crates/app` | pencere, düzenleyici, zaman çizelgesi |
 
 Ayrıntılar [DESIGN.md](DESIGN.md) dosyasında. Testler: `cargo test --release` (bir kısmı ekran kartı ister).

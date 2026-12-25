@@ -1,11 +1,16 @@
 //! Menu bar and status bar.
 
-use super::grouped;
 use crate::{
-    app::{Replace, Studio},
-    files,
-    i18n::Message,
-    theme,
+    areas,
+    shell::{
+        app::{Replace, Studio},
+        import::How,
+        theme,
+    },
+};
+use k3d_core::{
+    project::export,
+    text::{self, Message},
 };
 use eframe::egui::*;
 
@@ -100,7 +105,7 @@ fn file_name(app: &Studio, ui: &mut Ui) {
 }
 
 /// A menu entry with its shortcut on the right. Closes the menu when clicked.
-fn entry(ui: &mut Ui, enabled: bool, text: &str, shortcut: &str) -> bool {
+pub fn entry(ui: &mut Ui, enabled: bool, text: &str, shortcut: &str) -> bool {
     let button = Button::new(text).shortcut_text(shortcut);
     ui.add_enabled(enabled, button).clicked()
 }
@@ -112,10 +117,10 @@ fn file_menu(app: &mut Studio, ui: &mut Ui) {
         app.replace_scene(Replace::Preset("wing".into()));
     }
     if entry(ui, true, l.t("Aç veya içe aktar…", "Open or import…"), "Ctrl+O") {
-        app.open_dialog(crate::import::How::Open);
+        app.open_dialog(How::Open);
     }
     if entry(ui, app.compare.is_some() || app.comparable().is_ok(), l.t("B olarak aç…", "Open as B…"), "") {
-        app.open_dialog(crate::import::How::Beside);
+        app.open_dialog(How::Beside);
     }
     if entry(ui, true, l.t("Kaydet", "Save"), "Ctrl+S") {
         app.save(false);
@@ -127,17 +132,14 @@ fn file_menu(app: &mut Studio, ui: &mut Ui) {
     let has_polar = !app.engine.metrics.polar.is_empty();
     if entry(ui, has_polar, l.t("Poları CSV olarak aktar…", "Export polar as CSV…"), "") {
         let engine = &app.engine;
-        let csv = files::polar_csv(&engine.metrics, engine.effective_re(), engine.cells_per_chord());
+        let csv = export::polar_csv(&engine.metrics, engine.effective_re(), engine.cells_per_chord());
         app.export_csv("polar.csv", csv);
     }
     if entry(ui, true, l.t("Kuvvet geçmişini CSV olarak aktar…", "Export force history as CSV…"), "") {
-        let csv = files::history_csv(&app.engine.metrics);
+        let csv = export::history_csv(&app.engine.metrics);
         app.export_csv("forces.csv", csv);
     }
-    let wing = matches!(app.selected_object().map(|o| &o.shape), Some(k3d_geom::scene::Shape::Wing(_)));
-    if entry(ui, wing, l.t("Seçili kanadı XFLR5 veya CSV olarak aktar…", "Export selected wing for XFLR5 or as CSV…"), "") {
-        app.export_wing();
-    }
+    areas::export_entry(app, ui);
     if entry(ui, true, l.t("Ekran görüntüsü…", "Screenshot…"), "") {
         app.screenshot_dialog();
     }
@@ -201,10 +203,10 @@ pub fn status(app: &mut Studio, ui: &mut Ui) {
             let million = sim.domain().cells() as f32 / 1e6;
             let cells = l.t("M hücre", "M cells");
             let per_chord = app.engine.cells_name(l);
-            ui.small(l.digits(format!("{million:.1} {cells} · {:.0} {per_chord}", app.engine.cells_per_chord())));
+            ui.small(l.digits(format!("{million:.1} {cells} · {:.0} {per_chord}", app.engine.cells_across())));
             ui.separator();
         }
-        ui.small(format!("{} {}", l.t("Tünel Re", "Tunnel Re"), grouped(app.engine.effective_re())));
+        ui.small(format!("{} {}", l.t("Tünel Re", "Tunnel Re"), text::grouped(app.engine.effective_re())));
         ui.separator();
         let text = l.t("Sonuçlar nitel, doğrulanmış CFD değildir", "Results are qualitative, not validated CFD");
         ui.label(RichText::new(text).size(12.0).color(theme::MUTED));

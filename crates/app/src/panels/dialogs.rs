@@ -1,6 +1,7 @@
 //! Help, the unsaved-changes question, and messages.
 
-use crate::{app::Studio, i18n::Lang, theme};
+use crate::shell::{app::Studio, theme};
+use k3d_core::text::Lang;
 use eframe::egui::*;
 use std::time::Duration;
 

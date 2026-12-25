@@ -133,11 +133,6 @@ pub struct ForwardResult {
 }
 
 impl ForwardResult {
-    /// Lift over the drag that stands for the induced and profile power.
-    pub fn lift_drag(&self, speed: f64) -> f64 {
-        self.lift * speed / (self.split.induced + self.split.profile).max(1e-9)
-    }
-
     /// Retreating blade stall: more than a tenth of the sector that counts.
     pub fn stall_warning(&self) -> bool {
         self.retreating > 0.1

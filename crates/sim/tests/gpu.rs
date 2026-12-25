@@ -51,6 +51,22 @@ fn sphere_has_drag_only_and_is_the_same_everywhere() {
     assert!((a.x - b.x).abs() < 0.02 * a.x, "{a} {b}");
 }
 
+/// A flow that is started anew takes nothing over from the one before, not even its vorticity.
+#[test]
+fn a_restart_is_a_fresh_start() {
+    let g = device();
+    let mut s = Solver::new(&g.device, &g.queue, domain([96, 48, 48], 12.0, false, false), SimParams { turbulence: 0.01, ..params(1e5) });
+    s.set_parts(&[shapes::sphere(1.0, 1.0 / 32.0)]);
+    s.set_transforms(&[Mat4::IDENTITY], &[true], true);
+    let mut start = || {
+        s.reset();
+        (0..4).for_each(|_| drop(s.run(12)));
+        read_state(&s)
+    };
+    let first = start();
+    assert!(first == start(), "the second start differs");
+}
+
 /// Pausing, parts without transforms and hidden parts are ordinary situations.
 #[test]
 fn refresh_without_steps_and_hidden_parts() {

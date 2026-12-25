@@ -5,6 +5,7 @@
 use crate::finite_or;
 use crate::mesh::{self, Material, TriMesh};
 use crate::profile::Profile;
+use crate::rocket::RocketParams;
 use crate::rotor::{RotorKind, RotorParams};
 use crate::sdf;
 use crate::types::{Domain, MAX_PARTS, Part, Sdf};
@@ -17,6 +18,8 @@ use std::sync::Arc;
 
 pub const EXTENSION: &str = "k3d";
 const KEY_EPS: f32 = 1e-3;
+/// Least thickness of the fins of a rocket in the flow, cells.
+pub const FIN_CELLS: f32 = 1.5;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -140,6 +143,8 @@ pub enum Shape {
     /// A propeller or a helicopter rotor. Its blades are only drawn; on the air it acts as a disc.
     #[serde(alias = "Propeller")]
     Rotor(RotorParams),
+    /// A finned rocket without its motor's jet.
+    Rocket(RocketParams),
     /// An imported mesh, centred, its longest extent scaled to `size`.
     Model { path: String, mesh: Arc<EmbeddedMesh>, size: f32, up_z: bool, shell: bool },
 }
@@ -381,6 +386,7 @@ impl Shape {
                 one("fuselage", fuselage(pos(*length), pos(*diameter), *nose, *tail))
             }
             Shape::Rotor(p) => one("rotor", p.mesh()),
+            Shape::Rocket(p) => one("rocket", p.mesh()),
             Shape::Model { mesh, size, up_z, .. } => {
                 let mut m = mesh.to_mesh();
                 if m.tri.is_empty() {
@@ -468,6 +474,8 @@ impl Object {
         let _ = match &self.shape {
             // The rotation and the weight of the helicopter bend no blade.
             Shape::Rotor(p) => serde_json::to_writer(&mut w, &("rotor", p.drawn())),
+            // Nor does its weight a rocket.
+            Shape::Rocket(p) => serde_json::to_writer(&mut w, &("rocket", p.drawn())),
             shape => serde_json::to_writer(&mut w, shape),
         };
         std::hash::Hasher::finish(&w.0)
@@ -641,8 +649,10 @@ impl Scene {
             return Err(format!("scene version {} is newer than this program", s.version));
         }
         for o in &mut s.objects {
-            if let Shape::Wing(p) = &o.shape {
-                p.check()?;
+            match &o.shape {
+                Shape::Wing(p) => p.check()?,
+                Shape::Rocket(p) => p.check().map_err(|e| format!("rocket: {}", crate::rocket::explain(e)))?,
+                _ => {}
             }
             o.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
         }
@@ -680,7 +690,11 @@ impl Scene {
             let good = |b: &Baked| if cache.exact { b.vox == want } else { (0.75..1.34).contains(&(b.vox / want)) };
             let k = entries.iter().position(good).unwrap_or_else(|| {
                 let shell = matches!(o.shape, Shape::Model { shell: true, .. }).then_some(1.5 * want);
-                let bake = |p: Piece| if o.shape.is_solid() { bake_piece(p, want, shell) } else { (p.name, Arc::new(p.mesh), Arc::new(no_wall())) };
+                let bake = |p: Piece| if let Shape::Rocket(r) = &o.shape {
+                    // Thin fins would slip through between the cells; the picture keeps the true ones.
+                    let walls = r.mesh_with(FIN_CELLS * want);
+                    (p.name, Arc::new(p.mesh), Arc::new(sdf::bake(&walls, 0.5 * want, None)))
+                } else if o.shape.is_solid() { bake_piece(p, want, shell) } else { (p.name, Arc::new(p.mesh), Arc::new(no_wall())) };
                 let pieces = o.build_meshes().into_iter().map(bake).collect();
                 entries.push(Baked { vox: want, used: false, pieces });
                 cache.baked += 1;
@@ -770,7 +784,7 @@ impl Scene {
                     && p.breaks.iter().all(|b| b.section.as_ref().is_none_or(flat) && b.dihedral_deg == 0.0 && b.twist_deg == 0.0)
                     && !(0..p.controls.len()).any(used);
             }
-            if !upright {
+            if !upright || matches!(&o.shape, Shape::Rocket(p) if !p.is_mirrored()) {
                 return false;
             }
             // Off-centre objects need a mirrored twin (wheels, nacelles).
@@ -846,6 +860,12 @@ impl Scene {
             let z = (a.min(b), a.max(b));
             return RefValues { area, chord: pf.mac * s, span, aspect: span * span / area, is_wing: true, z };
         }
+        // The frontal area is that of the body alone, as everybody counts it for rockets.
+        if let (true, Some((_, p, pose))) = (self.is_led_by_rocket(), self.main_rocket()) {
+            let s = pose.scale.max(1e-3);
+            let (area, span, z) = (p.frontal_area() * s * s, p.body_diameter() * s, pose.pos.z);
+            return RefValues { area, chord: p.full_length() * s, span, aspect: span * span / area, is_wing: false, z: (z - 0.5 * span, z + 0.5 * span) };
+        }
         let tris = self.rest_triangles(|o| o.shape.is_solid());
         let shadow = |tris: &[[Vec3; 3]]| {
             let (lo, hi) = tris.iter().flatten().fold((Vec3::MAX, Vec3::MIN), |(a, b), p| (a.min(*p), b.max(*p)));
@@ -888,6 +908,29 @@ impl Scene {
         self.main_wing().is_none() && self.main_rotor().is_some()
     }
 
+    /// The longest rocket in sight with its object and its pose at rest.
+    pub fn main_rocket(&self) -> Option<(usize, &RocketParams, Pose)> {
+        let rockets = self.objects.iter().enumerate().filter(|(_, o)| o.visible).filter_map(|(i, o)| match &o.shape {
+            Shape::Rocket(p) => Some((i, p, o.pose_at(0.0).0)),
+            _ => None,
+        });
+        rockets.max_by(|a, b| (a.1.full_length() * a.2.scale).total_cmp(&(b.1.full_length() * b.2.scale)))
+    }
+
+    /// Without a wing and a rotor the rocket is what a scene is about.
+    pub fn is_led_by_rocket(&self) -> bool {
+        self.main_wing().is_none() && self.main_rotor().is_none() && self.main_rocket().is_some()
+    }
+
+    /// Diameter of the rotor or length of the rocket where one of them is the measure of the scene.
+    pub fn lead_length(&self) -> Option<f32> {
+        if self.is_led_by_rotor() {
+            return self.rotor_diameter();
+        }
+        let (_, p, pose) = self.main_rocket().filter(|_| self.is_led_by_rocket())?;
+        Some(p.full_length() * pose.scale.max(1e-3))
+    }
+
     pub fn has_wing(&self) -> bool {
         self.objects.iter().any(|o| o.visible && matches!(o.shape, Shape::Wing(_)))
     }
@@ -899,6 +942,10 @@ impl Scene {
     pub fn pivot(&self) -> Vec3 {
         if let Some((p, pose)) = self.main_wing() {
             return pose.matrix().transform_point3(wing::planform(p).quarter_mac);
+        }
+        if let (true, Some((_, _, pose))) = (self.is_led_by_rocket(), self.main_rocket()) {
+            // The middle of its axis; fins may reach further to one side than to the other.
+            return pose.pos;
         }
         let tris = self.rest_triangles(|_| true);
         if tris.is_empty() {
@@ -951,15 +998,21 @@ impl Scene {
             hi: own.hi.max(b.hi),
             height: (own.height.0.min(b.height.0), own.height.1.max(b.height.1)),
             chord: own.chord.max(b.chord),
+            room: own.room.max(b.room),
         };
         Domain { ref_len: own.chord, ..fit_domain(both, d) }
     }
 
     fn extent(&self, d: &DomainParams) -> Extent {
         let objects: Vec<_> = self.objects.iter().filter(|o| o.visible).map(|o| (o, o.build_meshes())).collect();
+        let mut room = None;
         let (pivot, chord) = if let Some((p, pose)) = self.main_wing() {
             let pf = wing::planform(p);
             (pose.matrix().transform_point3(pf.quarter_mac), pf.mac * pose.scale.max(1e-3))
+        } else if let (true, Some((_, p, pose))) = (self.is_led_by_rocket(), self.main_rocket()) {
+            // A slender body disturbs the air no further than a few of its diameters.
+            room = Some(1.5 * p.body_diameter() * pose.scale.max(1e-3));
+            (pose.pos, p.full_length() * pose.scale.max(1e-3))
         } else {
             // The fallback chord needs only the rest bounds, not the rasterized frontal area.
             let (lo, hi) = objects.iter().flat_map(|(o, pieces)| rest_triangles(o, pieces)).flatten()
@@ -1038,7 +1091,7 @@ impl Scene {
         if lo.x > hi.x {
             (lo, hi, ylo, yhi) = (Vec3::splat(-0.5), Vec3::splat(0.5), -0.5, 0.5);
         }
-        Extent { lo, hi, height: (ylo, yhi), chord }
+        Extent { lo, hi, height: (ylo, yhi), chord, room: room.unwrap_or(chord) }
     }
 }
 
@@ -1049,15 +1102,17 @@ struct Extent {
     /// Of the body alone, for the ground clearance.
     height: (f32, f32),
     chord: f32,
+    /// The length that the free space goes by, normally the chord.
+    room: f32,
 }
 
-fn fit_domain(Extent { lo, hi, height: (ylo, yhi), chord }: Extent, d: &DomainParams) -> Domain {
+fn fit_domain(Extent { lo, hi, height: (ylo, yhi), chord, room }: Extent, d: &DomainParams) -> Domain {
     let ext = hi - lo;
     let margin = finite_or(d.margin, 1.0).clamp(0.2, 5.0);
     // Disturbances scale with the lifting surfaces, not the overall length: the caps keep
     // an assembly many chords long (an airliner) from getting an ocean of empty cells.
-    let l = ext.x.max(ext.y).max(chord).min((4.0 * chord).max(2.0 * ext.y));
-    let m = (0.5 * l).max(1.2 * ext.y.max(ext.z.min(l).min(3.0 * chord))) * margin;
+    let l = ext.x.max(ext.y).max(room).min((4.0 * room).max(2.0 * ext.y));
+    let m = (0.5 * l).max(1.2 * ext.y.max(ext.z.min(l).min(3.0 * room))) * margin;
     let mut min = vec3(lo.x - (1.2 * l * margin).max(m), lo.y - m, lo.z - m);
     let max = vec3(hi.x + (2.8 * l * margin).max(m), hi.y + m, hi.z + m);
     if d.ground {

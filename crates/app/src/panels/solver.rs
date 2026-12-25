@@ -1,13 +1,20 @@
 //! Flow conditions, grid resolution and speed.
 
-use super::grouped;
 use crate::{
-    actions::{Edit, SPEED_RANGE},
-    app::Studio,
-    builder::CELL_CHOICES,
-    i18n::Lang,
-    metrics::{MAX_STEPS, MIN_STEPS},
-    theme::{self, PLAIN, Unit},
+    areas,
+    shell::{
+        actions::Edit,
+        app::Studio,
+        theme::{self, PLAIN, Unit},
+    },
+};
+use k3d_core::{
+    flow::{
+        builder::CELL_CHOICES,
+        metrics::{MAX_STEPS, MIN_STEPS},
+    },
+    project::setup::SPEED_RANGE,
+    text::{self, Lang},
 };
 use eframe::egui::*;
 use k3d_geom::scene::{DRAG_CRISIS, SurfaceFlow};
@@ -79,7 +86,7 @@ fn flow_conditions(app: &mut Studio, ui: &mut Ui) {
         let text = format!(
             "{} {}",
             l.t("Izgaranın desteklediği en yüksek Re:", "Highest Re this grid supports:"),
-            grouped(app.engine.effective_re())
+            text::grouped(app.engine.effective_re())
         );
         ui.label(RichText::new(text).size(12.0).color(theme::WARNING));
     }
@@ -116,7 +123,7 @@ fn surface_flow(app: &mut Studio, ui: &mut Ui) {
         );
         ui.label(RichText::new(text).size(12.0).color(theme::WARNING));
     } else if chosen == SurfaceFlow::Auto {
-        let limit = grouped(DRAG_CRISIS);
+        let limit = text::grouped(DRAG_CRISIS);
         let text = if app.engine.laminar {
             format!("{} {limit}{}", l.t("Seçilen: laminer. Pürüzsüz yuvarlak cisim, Re <", "Chosen: laminar. Smooth round body, Re <"), ".")
         } else {
@@ -165,16 +172,16 @@ fn grid(app: &mut Studio, ui: &mut Ui) -> bool {
     if let Some(sim) = &app.engine.sim {
         let [x, y, z] = sim.domain().n;
         theme::row(ui, l.t("Izgara", "Grid"), format!("{x} × {y} × {z}"));
-        let name = if app.engine.reference.is_some_and(|r| r.is_wing) { l.t("Hücre/veter", "Cells/chord") } else { l.t("Hücre/boy", "Cells/length") };
-        theme::row(ui, name, format!("{:.0}", app.engine.cells_per_chord()));
+        let name = areas::cells_name(app);
+        theme::row(ui, name, format!("{:.0}", app.engine.cells_across()));
         let layer = if app.engine.laminar { sim.domain().cells() * Solver::LAMINAR_BYTES } else { 0 };
         let megabytes = (Solver::memory_bytes(sim.domain(), app.engine.tunnel.compact) + layer) / 1_000_000;
         theme::row(ui, l.t("Ekran kartı belleği", "GPU memory"), format!("{megabytes} MB"));
     }
     let margin = l.t("Çevre payı", "Free space");
     let help = l.t(
-        "Büyük pay duvar etkisini azaltır, çözünürlüğü düşürür. Seçmezseniz kanatlı sahnede 1, yalnız rotor olanda 1,3, ötekilerde 2 olur.",
-        "More space means less wall effect and coarser cells. Unless you choose, it is 1 for scenes with a wing, 1.3 for a rotor and 2 for all others.",
+        "Büyük pay duvar etkisini azaltır, çözünürlüğü düşürür. Seçmezseniz kanatlı sahnede ve rokette 1, yalnız rotor olanda 1,3, ötekilerde 2 olur.",
+        "More space means less wall effect and coarser cells. Unless you choose, it is 1 for a rocket and scenes with a wing, 1.3 for a rotor and 2 for all others.",
     );
     let mut chosen = app.engine.tunnel.margin_for(app.scene());
     let row = ui.scope(|ui| theme::slider(ui, margin, &mut chosen, 0.6..=2.5, PLAIN));
@@ -183,9 +190,7 @@ fn grid(app: &mut Studio, ui: &mut Ui) -> bool {
     }
     row.response.on_hover_text(help);
     ui.checkbox(&mut app.engine.tunnel.symmetry, l.t("Simetrikse yarısını hesapla", "Simulate half when symmetric"));
-    if app.scene().main_rotor().is_some() {
-        theme::note(ui, l.t("Pervanenin izi bir yana döner, yarısı ötekinin aynası değildir: tünelin tamamı hesaplanır.", "The slipstream turns one way, so one half does not mirror the other: the whole tunnel is simulated."));
-    }
+    areas::tunnel_note(app, ui);
     theme::button(ui, l.t("Tüneli modele sığdır", "Fit the tunnel to the model")).clicked()
 }
 

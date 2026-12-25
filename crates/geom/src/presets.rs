@@ -1,13 +1,14 @@
 //! Ready-made scenes.
 
 use crate::profile::{self, Node, Profile};
+use crate::rocket::RocketParams;
 use crate::rotor::{RotorKind, RotorParams};
 use crate::scene::{Key, Object, Pose, Scene, Shape};
 use crate::wing::{Break, Control, WingParams};
 use glam::{Vec3, vec3};
 
-pub const NAMES: [&str; 13] =
-    ["wing", "delta", "winglet", "airliner", "sailplane", "propeller", "propeller_wing", "helicopter", "car", "sphere", "cylinder", "neko", "flap_demo"];
+pub const NAMES: [&str; 14] =
+    ["wing", "delta", "winglet", "airliner", "sailplane", "propeller", "propeller_wing", "helicopter", "rocket", "car", "sphere", "cylinder", "neko", "flap_demo"];
 
 pub fn get(name: &str) -> Option<Scene> {
     let (objects, loop_len, ground) = match name {
@@ -39,6 +40,7 @@ pub fn get(name: &str) -> Option<Scene> {
         "propeller" => (vec![propeller(2.0)], 0.0, false),
         "propeller_wing" => (propeller_wing(), 0.0, false),
         "helicopter" => (helicopter(), 0.0, false),
+        "rocket" => (vec![rocket()], 0.0, false),
         "neko" => (vec![neko()], 0.0, false),
         "flap_demo" => (vec![flap_demo()], 6.0, false),
         _ => return None,
@@ -277,6 +279,13 @@ fn car() -> Vec<Object> {
         out.push(w);
     }
     out
+}
+
+/// 0.9 m long to the unit of a metre, 0.9 kg.
+fn rocket() -> Object {
+    let mut o = Object::new("rocket", Shape::Rocket(RocketParams::default()));
+    o.color = [0.88, 0.34, 0.12];
+    o
 }
 
 /// The cat of the 2D original (cmd/kutta/neko.go), nose upstream.

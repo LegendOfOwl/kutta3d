@@ -1,0 +1,1 @@
+{"version": 1, "name": "yarim", "objects": [{"name": "wing", "shape": {"Wing": {"both_sides": false, "span": 2.4}}, "base": {"pos": [0, 0, 1.0], "rot": [0, 0, 0], "scale": 1.0}}]}

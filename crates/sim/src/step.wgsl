@@ -16,7 +16,7 @@ struct Params {
     gusts: f32,    // waves of oncoming turbulence, 0 for smooth air
     csm: f32,      // 18 sqrt(2) C of the coherent structure model, 0 for plain Smagorinsky
     unit: f32,     // speed that the outputs are measured in
-    pad0: f32,
+    begun: f32,    // 0 in the first batch of a flow: `derived_in` is still that of another one
     pad1: f32,
     pad2: f32,
     walls: array<vec4f, 96>, // three rows per part: wall velocity = row.xyz . cell + row.w
@@ -348,7 +348,7 @@ fn neighbour_drho(p: vec3i) -> f32 {
 // separates too early on these grids. `CSM_LEAST` keeps the free flow stable.
 fn smagorinsky(p: vec3i, phi: f32) -> f32 {
     if P.csm == 0.0 { return P.smag; }
-    let d = textureLoad(derived_in, p, 0);
+    let d = select(vec4f(0.0), textureLoad(derived_in, p, 0), P.begun > 0.0);
     let f = clamp(d.w / max(0.5 * dot(d.xyz, d.xyz) - d.w, 1e-6), -1.0, 1.0);
     let free = max(CSM_LEAST * P.smag, P.csm * pow(abs(f), 1.5) * (1.0 - f));
     return mix(P.smag, free, smoothstep(2.0, 6.0, phi));

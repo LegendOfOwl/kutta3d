@@ -98,6 +98,31 @@ fn polar_goes_through_stall_and_is_repeatable() {
     assert!(q[1].points[6].cd > p.points[6].cd);
 }
 
+/// A thin, slightly cambered section as on model aircraft.
+fn thin(thickness: f64, camber: f64) -> Foil {
+    let n = 60;
+    let p: Vec<[f64; 2]> = (0..=2 * n)
+        .map(|i| {
+            let x = 0.5 * (1.0 + (PI * f64::from(i) / f64::from(n)).cos());
+            let half = 0.5 * thickness * x.sqrt() * (1.0 - x) / 0.3849;
+            [x, 4.0 * camber * x * (1.0 - x) + if i <= n { half } else { -half }]
+        })
+        .collect();
+    Foil::new(&p).unwrap()
+}
+
+#[test]
+fn a_gap_below_stall_does_not_end_the_polar() {
+    let alphas: Vec<f64> = (-24..=40).map(|i| f64::from(i) * 0.5).collect();
+    // Four angles around zero have no solution here; the sweep once took that for stall.
+    let p = polar(&thin(0.085, 0.018), &at(2e5), &alphas);
+    assert!((-10..=20).map(f64::from).filter(|a| p.points.iter().any(|p| p.alpha == *a)).count() >= 28, "{:?}", p.points.last());
+    // Here Newton once settled on a false solution whose lift falls while the angle grows.
+    let p = polar(&thin(0.085, 0.022), &at(2.5e5), &alphas);
+    let near = p.points.iter().filter(|p| (-4.0..=5.0).contains(&p.alpha)).collect::<Vec<_>>();
+    assert!(near.len() > 14 && near.windows(2).all(|w| w[1].cl > w[0].cl - 0.05), "{near:?}");
+}
+
 #[test]
 fn trips_and_noise_move_transition() {
     let foil = naca("0012");

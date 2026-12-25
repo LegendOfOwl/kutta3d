@@ -373,7 +373,6 @@ impl Panels {
     }
 
     /// Adds the speed along `t` at `at` per flux through the chain `q`.
-    #[allow(clippy::too_many_arguments)]
     fn sources_at(&self, q: &[P], len: &[f64], wake: bool, at: P, t: P, floor: f64, row: &mut [f64]) {
         for j in 0..q.len() - 1 {
             let m = middle(q[j], q[j + 1]);

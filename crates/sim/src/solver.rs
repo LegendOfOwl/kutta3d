@@ -182,7 +182,8 @@ struct StepParams {
     gusts: f32,
     coherent: f32,
     unit: f32,
-    pad: [f32; 3],
+    begun: f32,
+    pad: [f32; 2],
     walls: [Vec4; 3 * MAX_PARTS],
     gust: [Gust; GUSTS],
 }
@@ -795,7 +796,6 @@ impl Solver {
         buffer(dev, "friction sums", parts.max(1) as u64 * 12, B::STORAGE | B::COPY_SRC | B::COPY_DST)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn make_shear_group(
         dev: &wgpu::Device,
         l: &wgpu::BindGroupLayout,
@@ -925,7 +925,6 @@ impl Solver {
         group(dev, l, &[wgpu::BindingResource::Buffer(one), geo.as_entire_binding(), atlas.as_entire_binding()])
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn make_step_groups(
         dev: &wgpu::Device,
         l: &wgpu::BindGroupLayout,
@@ -1131,7 +1130,8 @@ impl Solver {
             gusts: if self.p.turbulence > 0.0 { GUSTS as f32 } else { 0.0 },
             coherent: if self.p.coherent && self.p.cs > 0.0 { 18.0 * 2f32.sqrt() * COHERENT } else { 0.0 },
             unit: self.p.measure(),
-            pad: [0.0; 3],
+            begun: if self.need_init { 0.0 } else { 1.0 },
+            pad: [0.0; 2],
             walls,
             gust: gusts(self.p.turbulence, self.p.u, (self.d.ref_len / self.d.dx) as f64, self.drift),
         }
