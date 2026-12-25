@@ -55,6 +55,8 @@ cargo run --release -p kutta3d
 - **Ses hızının altında roket:** burun, gövde, kuyruk konisi ve üç ile altı arasında kanatçık; kütleyi ve ağırlık merkezini sen girersin. Kararlı mı, kaç kalibre payı var, basınç merkezi nerede, sürükleme nelerden oluşuyor: hepsi Barrowman yöntemiyle, sen sürüklerken hesaplanır. İki merkez roketin üzerinde işaretlidir. Akış, roketi motoru sönük süzülürken gösterir. Motor, uçuş yolu, kademe ve ses üstü yoktur.
 - **İki tasarımı karşılaştır (C tuşu):** tasarımın şimdiki hâlini B olarak dondurur, akışını düzenlemeye devam ettiğin A'nın yanında gösterir. Rüzgâr, açı, kamera ve hücre boyu ikisinde aynıdır. Farklar ölçüm panelinde durur, her satır tek bir kaynaktandır.
 - **Hızlı hesap (Analiz penceresi, A tuşu):** kanat ve kesit için saniyeler içinde CL, CD, L/D, Cm, açıklık dağılımı, polarlar ve stabilite. Akış simülasyonundan ayrı, klasik yöntemlerle hesaplanır; kanatlarda sayı gerekiyorsa buna bak. "Bu eğriyi sakla" ile dört kanada kadar polar üst üste karşılaştırılır.
+- **Uçuş (Analiz penceresinde):** kütleyi gir; süzülme oranını, en az çökmeyi ve en düşük hızı gör. Elektrik motoru, pil ve pervane girersen havada kalma süresi, menzil, tırmanış ve en yüksek hız da çıkar, her biri hangi hızda olduğuyla.
+- **Ölçü taraması (Analiz penceresinde):** açıklık, sivrilme, burulma ya da ok açısını bir aralıkta değiştirir, gerisi aynı kalır. Süzülme oranını ve bedelini, yani aynı yükte kök momentini ve en düşük hızı gösterir; beğenilen ölçü tek tıkla kanada geçer. Büyüyen kanadın ağırlığı sayılmaz.
 - **Sahne dosyası (`.k3d`):** nesnelerle birlikte açıyı, yan kaymayı, Re'yi, gerçek boyut ve hızı, kütleyi, ağırlık merkezini ve kamera yolunu saklar. Geri al hepsini kapsar.
 - **Hızlı hesap kanadın üzerinde:** panel yükleri, toplam kuvvetler, açıklık boyunca kaldırma ve sürükleme, aşağı akım, türbülansa geçiş ve denge noktaları 3B görüntüde; her biri Analiz penceresinden veya Görünüm sekmesinden açılır.
 - **Ölçümler:** CL, CD, moment, basınç merkezi, açıklık boyunca yük, otomatik polar taraması, CSV. Her sayının kaynağı yanında yazar: yalnız kanattan oluşan bir modelde ve tutunmuş akışta büyük CD ve L/D hızlı hesaptan, diğer her şey simülasyondan gelir.
@@ -67,6 +69,10 @@ cargo run --release -p kutta3d
 ![Kürede sürtünme çizgileri; mavi, kopmanın arkasında geri dönen akış](docs/surtunme.jpg)
 
 ![Analiz penceresinde kanat karşılaştırma](docs/analiz.jpg)
+
+![Küçük bir elektrikli uçağın havada kalma süresi, menzili ve tırmanışı](docs/ucus.jpg)
+
+![Kanadın açıklığı değişince ne kazanılır, ne ödenir](docs/olcu.jpg)
 
 ![Hızlı hesabın kanat üzerinde gösterimi](docs/hizli-hesap.jpg)
 
@@ -236,7 +242,14 @@ fazladır" bir kuram değil, yaygın bir kuraldır.
 - **En zayıf yeri:** kesitte düşük Reynolds sayısında (1e5-2e5) derin perdövites.
 - **Kaldırma çizgisi karşılaştırması:** XFLR5'in kendi kesit polarları kullanılarak yapıldı, yalnızca kanat yöntemini sınar.
 - **Ok açılı kanat:** Cm yaklaşık %5 farklı, nedeni bulunamadı. Girdap ağı ok açılı kanatta karşılaştırılmadı.
-- **Karşılaştırılmayanlar:** kuyruklu uçak, stabilite değerleri, gövdenin etkisi.
+- **Gövde sürüklemesi:** yüzey sürtünmesi, kalınlık payı (Hoerner) ve eğik gövdeyi enine geçen akış. NACA'nın tünel ölçümlerine göre boyu çapının 5 katı olan sivri ve küt iki
+  gövdede (TN 614) Re 5-26 milyonda %9 az ile %1 fazla arasında; Re 1,35 ve 2,85 milyonda %3-27 fazla, çünkü akış orada kısmen laminerdi. Yuvarlak gövdede (TR 540) 0-12°'de %7 az ile
+  %2 fazla, 16°'de %13 fazla. Kanat ile gövde birbirinin bir kısmını örttüğü için ölçülen ek sürükleme %7-24 daha azdı; program tamamını ekler. Kapı aralığı, anten ve iniş takımı yok.
+  Hazır planörün en iyi L/D'si gövdesiyle 42, gövdesiz 50 çıkıyor. Yüklenen model ya da kutu gibi cisimler sayılmaz, program bunu yazar.
+- **Uçuş başarımı:** her hız için ağırlığı taşıyan açı ve o hızın Reynolds sayısı; pervane ideal disk (momentum kuramı) ve senin girdiğin verim. Durgun hava, deniz seviyesi; dengeleme sürüklemesi, iniş takımı ve
+  kalkış yok, bu yüzden üst sınır say. Hesap, parabol polarının kapalı formülleriyle sınandı; gerçek bir uçuşla karşılaştırılmadı. 15 m ve 350 kg'lık hazır planör 100 km/sa hızda 42'ye 1 süzülüyor, en az 0,61 m/s
+  çöküyor. En yüksek hız, pervanenin hatvesi yetiyorsa geçerlidir.
+- **Karşılaştırılmayanlar:** kuyruklu uçak, stabilite değerleri, gövdenin kaldırması ve momenti (gerçek statik marj daha küçüktür).
 
 Kendin üretmek için `cargo run --release -p k3d-aero --example foil_compare` (kanatlar için `wing_compare`, rotorlar için `rotor_compare`). XFLR5 verisi `validation/xflr5` klasöründedir.
 

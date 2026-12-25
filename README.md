@@ -65,6 +65,11 @@ cargo run --release -p kutta3d
   wind, angle, camera and cells; the differences stand in the measurement panel, each from one source.
 - **Fast analysis (key A):** CL, CD, L/D, Cm, polars, span loading and stability of wings within seconds, from classical methods, shown
   as plots and in 3D on the wing. This is where to look for numbers. "Keep this curve" compares the polars of up to four wings.
+- **Flight (in the Analysis window):** enter the mass and see glide ratio, least sink and slowest speed; with an electric motor, a battery and a propeller also
+  endurance, range, climb and top speed, each with the speed at which it is reached.
+- **Change a measure (in the Analysis window):** span, taper, twist or sweep over a range, everything else as it is. Shows the glide ratio and
+  what it costs, bending at the root and the slowest speed with the same load; a click takes the chosen wing over. The weight of a larger wing is
+  not counted.
 - **Section editor:** nodes and Bézier handles, flap, thickness, camber, trailing edge gap and blending with another section; saves `.dat`.
 - **Timeline:** key frames for objects and control surfaces; the motion is part of the simulation.
 - **Export:** polars and span loading as CSV, section polars also in the text format of XFOIL and XFLR5.
@@ -81,6 +86,10 @@ cargo run --release -p kutta3d
 ![Skin friction lines on a sphere; blue marks flow running backwards behind the separation](docs/surtunme.jpg)
 
 ![Comparing wings in the analysis window](docs/analiz.jpg)
+
+![Endurance, range and climb of a small electric airplane](docs/ucus.jpg)
+
+![The wing with another span: what it gains and what it costs](docs/olcu.jpg)
 
 ![The fast analysis drawn on an airliner](docs/hizli-hesap.jpg)
 
@@ -143,6 +152,24 @@ Sections compared with wind tunnel measurements, drag at the same lift, about tw
 | E387, Re 1e5 (UIUC) | 9% high | 25% (rms), 20% too low on average, 40% at worst |
 
 So the calculated drag is on the optimistic side, more so the smaller and slower the wing is. Whole wings were not compared with measurements.
+
+Fuselages, booms and pods: friction of a turbulent layer on the skin, raised for the thickness (Hoerner), and the flow across an inclined body. Lift and
+moment of bodies are left out, so the real static margin is smaller. Only bodies that end in a slender tail and lie along the wind are counted; for an
+imported model or a box the program says that something is missing. Compared with the variable-density tunnel of the NACA:
+
+| Case | Drag |
+|---|---|
+| Two fuselage forms of fineness 5, a pointed and a blunt one, Re 5e6 to 26e6 on the length (TN 614) | 9% low to 1% high |
+| The same, Re 1.35e6 and 2.85e6, where a part of the layer was laminar | 3 to 27% high |
+| Round fuselage of fineness 5.9, at 0 to 12° / at 16° (TR 540) | 7% low to 2% high / 13% high |
+
+What a fuselage adds to a wing through its middle was 7 to 24% less in the same tunnel than its drag alone, as each hides a part of the other; the program
+adds all of it. Gaps, antennas and landing gear are not in it. The ready-made glider comes to a best L/D of 42 with its fuselage, 50 without.
+
+Flight performance: at every speed the angle that carries the weight, with the Reynolds number of that speed; the propeller is an ideal disc (momentum theory)
+times an efficiency that you enter. Still air at sea level, without trim drag, landing gear and take-off, so take it as the upper limit. The arithmetic is tested against
+the closed formulas of a parabolic polar; no real flight was compared. The ready-made glider of 15 m and 350 kg glides 42 to 1 at 100 km/h and sinks 0.61 m/s
+at least. The top speed assumes that the pitch of the propeller is enough for it.
 
 Propellers and rotors: blade elements with momentum theory, forward flight after Glauert and Drees. Compared with measurements:
 

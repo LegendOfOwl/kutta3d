@@ -37,7 +37,7 @@ pub fn drag_help(app: &Studio) -> &'static str {
 pub fn standing_note(app: &Studio) -> Option<&'static str> {
     let l = app.lang;
     Some(match app.readout.standing {
-        Standing::Bodies => l.t("Hızlı hesap yalnız kanatlarındır, gövde sayılmaz.", "The fast analysis is of the wings only, the body is not counted."),
+        Standing::Bodies => l.t("Hızlı hesap kanatları ve düzgün gövdeleri sayar; bu sahnede saymadığı bir cisim var.", "The fast analysis counts wings and streamlined bodies; something in this scene is left out."),
         Standing::Stalled => l.t("Kopma açısının üstünde: hızlı hesap geçerli değil.", "Beyond stall: the fast analysis is not valid."),
         Standing::Tilted => l.t("Eğik veya kaymış kanat: hızlı hesap yaklaşık.", "Tilted or shifted wing: the fast analysis is approximate."),
         Standing::Ground => l.t("Hızlı hesap zemin etkisini saymaz.", "The fast analysis leaves out the ground."),
@@ -53,11 +53,15 @@ pub fn drag_shares(app: &Studio) -> Option<Shares> {
 }
 
 fn shares_of(c: &Coefficients, l: Lang) -> Shares {
-    vec![
+    let mut shares = vec![
         (l.t("Sürtünme", "Friction"), (c.cdv - c.cdp) as f32, theme::LATTICE_PROFILE),
         (l.t("Biçim", "Form"), c.cdp as f32, theme::MUTED),
         (l.t("İndüklenen", "Induced"), c.cdi as f32, theme::LATTICE_INDUCED),
-    ]
+    ];
+    if c.cdb > 0.0 {
+        shares.push((l.t("Gövde", "Bodies"), c.cdb as f32, theme::BODY));
+    }
+    shares
 }
 
 /// Rows below the moment.
@@ -168,5 +172,7 @@ mod tests {
         let s = shares_of(&Coefficients { cdi: 0.010, cdv: 0.008, cdp: 0.002, cd: 0.018, ..Default::default() }, Lang::English);
         assert_eq!(s.iter().map(|s| s.0).collect::<Vec<_>>(), ["Friction", "Form", "Induced"]);
         assert!((s.iter().map(|s| s.1).sum::<f32>() - 0.018).abs() < 1e-6 && (s[0].1 - 0.006).abs() < 1e-6);
+        let s = shares_of(&Coefficients { cdi: 0.010, cdv: 0.008, cdp: 0.002, cdb: 0.006, cd: 0.024, ..Default::default() }, Lang::English);
+        assert!(s.len() == 4 && (s.iter().map(|s| s.1).sum::<f32>() - 0.024).abs() < 1e-6);
     }
 }

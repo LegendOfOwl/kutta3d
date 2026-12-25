@@ -19,6 +19,15 @@ pub struct Series<'a> {
     pub color: Color32,
 }
 
+/// A line at one x with a dot on every curve.
+pub struct Mark<'a> {
+    pub x: f32,
+    pub color: Color32,
+    /// Beside the line; may be empty.
+    pub name: &'a str,
+    pub dashed: bool,
+}
+
 #[derive(Default)]
 pub struct Chart<'a> {
     pub x_label: &'a str,
@@ -37,7 +46,15 @@ pub struct Chart<'a> {
     pub stacked: usize,
     /// In points; 0: the usual one.
     pub height: f32,
+    /// Least range of y as a share of the largest value; 0: the usual one.
+    pub least: f32,
+    pub marks: Vec<Mark<'a>>,
+    /// A click or a drag chooses an x.
+    pub pick: bool,
 }
+
+/// A curve that varies less than this share of its values is not drawn steeper.
+const LEAST: f32 = 0.05;
 
 /// A value range with round tick marks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,13 +65,13 @@ struct Scale {
 }
 
 impl Scale {
-    fn fit(values: impl Iterator<Item = f32>, include_zero: bool, ticks: f32) -> Self {
+    fn fit(values: impl Iterator<Item = f32>, include_zero: bool, ticks: f32, least: f32) -> Self {
         let start = if include_zero { (0.0, 0.0) } else { (f32::MAX, f32::MIN) };
         let (mut low, mut high) = values.fold(start, |(a, b), v| (a.min(v), b.max(v)));
         if low > high {
             (low, high) = (0.0, 1.0);
         }
-        let least = (low.abs().max(high.abs()) * 0.05).max(0.02);
+        let least = (low.abs().max(high.abs()) * least).max(0.02);
         if high - low < least {
             let middle = (low + high) * 0.5;
             (low, high) = (middle - least * 0.5, middle + least * 0.5);
@@ -93,9 +110,10 @@ fn round_step(raw: f32) -> f32 {
     [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * decade).find(|s| *s >= raw * 0.999).unwrap_or(raw)
 }
 
-pub fn show(ui: &mut Ui, chart: &Chart) {
+/// Returns the x that was clicked, where the chart has `pick`.
+pub fn show(ui: &mut Ui, chart: &Chart) -> Option<f32> {
     let height = if chart.height > 0.0 { chart.height } else { HEIGHT };
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), if chart.pick { Sense::click_and_drag() } else { Sense::hover() });
     theme::mark(ui, "plot", rect);
     let plot = Rect::from_min_max(rect.min + vec2(LEFT, TOP), rect.max - vec2(RIGHT, BOTTOM));
     let points = || {
@@ -105,14 +123,14 @@ pub fn show(ui: &mut Ui, chart: &Chart) {
     if points().next().is_none() {
         let font = FontId::proportional(13.0);
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, chart.empty, font, theme::MUTED);
-        return;
+        return None;
     }
-    let x = Scale::fit(points().map(|p| p[0]), false, 4.0);
+    let x = Scale::fit(chart.series.iter().flat_map(|s| &s.points).map(|p| p[0]).filter(|x| x.is_finite()), false, 4.0, LEAST);
     let mut values: Vec<f32> = points().map(|p| p[1]).collect();
     if chart.clip_spikes {
         drop_spikes(&mut values);
     }
-    let y = Scale::fit(values.into_iter(), chart.from_zero, 4.0);
+    let y = Scale::fit(values.into_iter(), chart.from_zero, 4.0, if chart.least > 0.0 { chart.least } else { LEAST });
     let write = |text: String| theme::digits(ui.ctx(), text);
     let place = |p: [f32; 2]| {
         pos2(remap(p[0], x.low..=x.high, plot.x_range()), remap(p[1], y.low..=y.high, plot.bottom()..=plot.top()))
@@ -126,10 +144,37 @@ pub fn show(ui: &mut Ui, chart: &Chart) {
     for series in &chart.series {
         draw_series(&inside, series, &place);
     }
+    for (i, mark) in chart.marks.iter().enumerate() {
+        let other = chart.marks.iter().enumerate().find(|(k, _)| *k != i).map(|(_, m)| m.x);
+        draw_mark(&inside, plot, mark, other, &chart.series, &place);
+    }
     legend(ui, plot, &chart.series);
     if let Some(pointer) = response.hover_pos() {
         crosshair(ui, plot, chart, pointer, &place, &write);
     }
+    let held = response.clicked() || response.dragged();
+    response.interact_pointer_pos().filter(|_| chart.pick && held).map(|p| remap_clamp(p.x, plot.x_range(), x.low..=x.high))
+}
+
+/// `other` is the x of another mark, over which the name should not run.
+fn draw_mark(painter: &Painter, plot: Rect, mark: &Mark, other: Option<f32>, series: &[Series], place: &impl Fn([f32; 2]) -> Pos2) {
+    let x = place([mark.x, 0.0]).x;
+    let ends = [pos2(x, plot.top()), pos2(x, plot.bottom())];
+    if mark.dashed {
+        painter.extend(Shape::dashed_line(&ends, Stroke::new(1.0, mark.color.gamma_multiply(0.6)), 3.0, 4.0));
+    } else {
+        painter.line_segment(ends, Stroke::new(1.5, mark.color));
+    }
+    for s in series {
+        if let Some(p) = s.points.iter().find(|p| p[0] == mark.x && p[1].is_finite()) {
+            painter.circle(place(*p), 4.0, if mark.dashed { theme::PANEL } else { mark.color }, Stroke::new(1.5, mark.color));
+        }
+    }
+    // The present state above, what was chosen at the bottom.
+    let left = name_goes_left(x, other.map(|o| place([o, 0.0]).x), plot.x_range());
+    let (dx, h) = if left { (-7.0, Align::Max) } else { (7.0, Align::Min) };
+    let (y, v) = if mark.dashed { (plot.top() + 2.0, Align::Min) } else { (plot.bottom() - 4.0, Align::Max) };
+    painter.text(pos2(x + dx, y), Align2([h, v]), mark.name, FontId::proportional(12.0), mark.color);
 }
 
 /// A chart with its title above.
@@ -254,9 +299,25 @@ fn place_centered(x: f32, width: f32, least: f32, most: f32) -> f32 {
     (x - width * 0.5).min(most - width).max(least)
 }
 
+/// Away from the other mark if there is room, else to the wider side.
+fn name_goes_left(x: f32, other: Option<f32>, plot: Rangef) -> bool {
+    const ROOM: f32 = 90.0;
+    let wider = x > plot.center();
+    other.filter(|o| *o != x).map(|o| o > x).filter(|left| if *left { x - plot.min > ROOM } else { plot.max - x > ROOM }).unwrap_or(wider)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_keep_clear_of_the_other_mark() {
+        let plot = Rangef::new(0.0, 600.0);
+        assert!(!name_goes_left(450.0, Some(420.0), plot) && name_goes_left(420.0, Some(450.0), plot));
+        // No room at the edge, and nothing else in the way.
+        assert!(name_goes_left(590.0, Some(420.0), plot));
+        assert!(name_goes_left(400.0, None, plot) && !name_goes_left(100.0, None, plot));
+    }
 
     #[test]
     fn readout_stays_in_the_panel() {
@@ -268,16 +329,16 @@ mod tests {
 
     #[test]
     fn scales_are_round() {
-        let s = Scale::fit([-0.31, 0.87].into_iter(), false, 4.0);
+        let s = Scale::fit([-0.31, 0.87].into_iter(), false, 4.0, LEAST);
         assert!((s.low + 0.5).abs() < 1e-5 && (s.high - 1.0).abs() < 1e-5, "{s:?}");
         assert_eq!(s.label(-1e-9), "0.0");
-        let flat = Scale::fit([0.4, 0.4].into_iter(), false, 4.0);
+        let flat = Scale::fit([0.4, 0.4].into_iter(), false, 4.0, LEAST);
         assert!(flat.low < 0.4 && flat.high > 0.4 && flat.ticks().count() < 9, "{flat:?}");
         let mut spiky = vec![0.5; 50];
         spiky.extend([0.1, 14.0, -3.0]);
         spiky.extend([0.55; 20]);
         drop_spikes(&mut spiky);
         assert!(spiky.len() == 70, "{}", spiky.len());
-        assert!(Scale::fit([2.0, 3.0].into_iter(), true, 4.0).low == 0.0);
+        assert!(Scale::fit([2.0, 3.0].into_iter(), true, 4.0, LEAST).low == 0.0);
     }
 }

@@ -4,6 +4,8 @@
 pub mod analysis;
 pub mod export;
 pub mod fields;
+pub mod flight;
 pub mod measure;
 pub mod picture;
 pub mod stations;
+pub mod sweep;

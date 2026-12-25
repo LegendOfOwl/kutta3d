@@ -31,12 +31,16 @@ pub const KEPT: [Color32; 4] = [
 ];
 /// The design B of a comparison: its name, its numbers and its lines.
 pub const DESIGN_B: Color32 = Color32::from_rgb(214, 178, 138);
+/// What was picked in a chart.
+pub const CHOSEN: Color32 = Color32::from_rgb(255, 180, 84);
 /// The fast analysis on the wing; the first three as in its plots.
 pub const LATTICE_LIFT: Color32 = of(colours::LATTICE_LIFT);
 pub const LATTICE_INDUCED: Color32 = of(colours::LATTICE_INDUCED);
 pub const LATTICE_PROFILE: Color32 = of(colours::LATTICE_PROFILE);
 pub const LATTICE_DOWNWASH: Color32 = of(colours::LATTICE_DOWNWASH);
 pub const LATTICE_TRANSITION: Color32 = of(colours::LATTICE_TRANSITION);
+/// Drag of fuselages in the shares and the build-up.
+pub const BODY: Color32 = Color32::from_rgb(198, 156, 240);
 /// Blade sections beyond their stall.
 pub const STALLED: Color32 = of(colours::STALLED);
 /// x, y, z.

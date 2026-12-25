@@ -1,7 +1,10 @@
 //! Which source the large drag number and L/D come from: the fast analysis for wings in attached
 //! flow, the flow simulation for everything else.
 
-use crate::analysis::{origin::Origin, wing::Report};
+use crate::analysis::{
+    origin::Origin,
+    wing::{Report, bodies::is_counted},
+};
 use k3d_geom::scene::{Scene, Shape};
 use std::{
     sync::Arc,
@@ -28,7 +31,7 @@ pub enum Standing {
     Stalled,
     /// Calculated as a symmetric wing although it is not.
     Tilted,
-    /// Good for the wings, but other bodies are not counted.
+    /// Good for the wings, but some other body is not counted.
     Bodies,
     Good,
 }
@@ -68,7 +71,7 @@ pub(crate) fn judge(report: Option<&Report>, now: &Present) -> (Standing, bool) 
         Standing::Stalled
     } else if r.tilted {
         Standing::Tilted
-    } else if r.ignores_bodies || seen().any(|o| !matches!(o.shape, Shape::Wing(_))) {
+    } else if r.ignores_bodies || seen().any(|o| !is_counted(o, now.playhead)) {
         Standing::Bodies
     } else {
         Standing::Good
@@ -149,7 +152,11 @@ mod tests {
         assert_eq!(standing(preset("wing"), 4.0), Standing::Good);
         assert_eq!(standing(preset("winglet"), 4.0), Standing::Good);
         assert_eq!(standing(preset("wing"), 20.0), Standing::Stalled);
-        assert_eq!(standing(preset("airliner"), 3.0), Standing::Bodies);
+        // The skin of fuselage and pods is counted, a box is not.
+        assert_eq!(standing(preset("airliner"), 3.0), Standing::Good);
+        let mut with_box = preset("airliner");
+        with_box.objects.push(Object::new("box", Shape::Box { size: glam::Vec3::splat(0.2) }));
+        assert_eq!(standing(with_box, 3.0), Standing::Bodies);
         assert_eq!(standing(preset("propeller_wing"), 4.0), Standing::Washed);
         for name in ["car", "sphere", "propeller", "helicopter"] {
             assert_eq!(standing(preset(name), 0.0), Standing::Absent, "{name}");
@@ -161,9 +168,11 @@ mod tests {
         wing.objects[0].base.rot.x = 20.0;
         assert_eq!(standing(wing, 4.0), Standing::Tilted);
         // A body that is hidden does not count.
-        let mut airliner = preset("airliner");
-        airliner.objects.iter_mut().for_each(|o: &mut Object| o.visible = matches!(o.shape, Shape::Wing(_)));
-        assert_eq!(standing(airliner, 3.0), Standing::Good);
+        let mut hidden = preset("wing");
+        hidden.objects.push(Object::new("box", Shape::Box { size: glam::Vec3::splat(0.2) }));
+        assert_eq!(standing(hidden.clone(), 4.0), Standing::Bodies);
+        hidden.objects[1].visible = false;
+        assert_eq!(standing(hidden, 4.0), Standing::Good);
     }
 
     #[test]

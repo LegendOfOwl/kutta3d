@@ -17,7 +17,7 @@ use k3d_geom::scene::Shape;
 /// The kinds of table with their names and what is in them.
 pub fn tables(l: Lang) -> [(Table, &'static str, &'static str); 4] {
     [
-        (Table::WingPolar, l.t("Kanat poları, CSV…", "Wing polar, CSV…"), "α, CL, CD, CDi, CDv, Cm, L/D"),
+        (Table::WingPolar, l.t("Kanat poları, CSV…", "Wing polar, CSV…"), "α, CL, CD, CDi, CDv, CD_bodies, Cm, L/D"),
         (Table::Span, l.t("Açıklık dağılımı, CSV…", "Span loads, CSV…"), l.t("Şu anki hücum açısında", "At the present angle of attack")),
         (Table::SectionPolars, l.t("Kesit polarları, CSV…", "Section polars, CSV…"), l.t("Tüm Reynolds sayıları tek dosyada", "All Reynolds numbers in one file")),
         (

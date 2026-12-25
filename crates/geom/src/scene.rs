@@ -411,12 +411,11 @@ impl Shape {
     }
 }
 
-fn fuselage(length: f32, diameter: f32, nose: f32, tail: f32) -> TriMesh {
+/// The length of the tail of a fuselage as it is built, and its radius as a share of the largest one at length fraction t.
+fn fuselage_shape(nose: f32, tail: f32) -> (f32, impl Fn(f32) -> f32) {
     let nose = finite_or(nose, 0.25).clamp(0.02, 0.6);
     let tail = finite_or(tail, 0.25).clamp(0.02, 0.95 - nose);
-    let r = diameter * 0.5;
-    // Radius as a share of r at length fraction t.
-    let shape = |t: f32| {
+    let shape = move |t: f32| {
         if t < nose {
             let u = 1.0 - t / nose;
             (1.0 - u * u).max(0.0).sqrt()
@@ -427,6 +426,23 @@ fn fuselage(length: f32, diameter: f32, nose: f32, tail: f32) -> TriMesh {
             1.0
         }
     };
+    (tail, shape)
+}
+
+/// Height of the middle and radius of a `Shape::Fuselage` at x. None before its nose and behind its tail.
+pub fn fuselage_line(length: f32, diameter: f32, nose: f32, tail: f32, x: f32) -> Option<(f32, f32)> {
+    let (tail, shape) = fuselage_shape(nose, tail);
+    let (r, t) = (diameter * 0.5, x / length + 0.5);
+    if !(0.0..=1.0).contains(&t) {
+        return None;
+    }
+    let radius = r * shape(t);
+    Some((if t > 1.0 - tail { (r - radius) * 0.65 } else { 0.0 }, radius))
+}
+
+fn fuselage(length: f32, diameter: f32, nose: f32, tail: f32) -> TriMesh {
+    let r = diameter * 0.5;
+    let (tail, shape) = fuselage_shape(nose, tail);
     // Cluster stations toward both ends, where the curvature is.
     let ease = |t: f32| 0.5 * t + 0.25 * (1.0 - (std::f32::consts::PI * t).cos());
     let mut m = mesh::revolve(72, 48, Vec2::ONE, |i| {

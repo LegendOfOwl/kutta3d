@@ -3,7 +3,7 @@
 use super::*;
 
 /// Drag coefficient of a long circular cylinder across the flow, below the drag crisis ([3], figure 1).
-const CROSS_DRAG: f64 = 1.2;
+pub(crate) const CROSS_DRAG: f64 = 1.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {

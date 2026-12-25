@@ -300,6 +300,7 @@ mod tests {
         let setup = Setup {
             alpha: 3.7, beta: -2.0, re: 2.5e5, inlet_speed: 0.06, turbulence: 0.3, margin: Some(1.4), clearance: 0.1,
             real_chord: 1.2, real_speed: 33.3, ncrit: 11.0, trip: 0.3, stability: true, mass: 412.5, cg: 31.0,
+            power: crate::analysis::wing::flight::Power { on: false, battery_wh: 740.0, usable: 70.0, efficiency: 55.0, watts: 2400.0, propeller: 0.55, electronics: 12.0 },
             camera_path: vec![camera, CameraKey { t: 2.5, yaw: 40.1, ..camera }],
         };
         let extras = Extras { setup: Some(setup), camera: Some(camera), analysis: Some(crate::project::setup::Page::Span), note: None };

@@ -150,7 +150,7 @@ fn large_numbers(app: &Studio, ui: &mut Ui) {
         )
         .to_string();
         if let Some((_, cd)) = fast {
-            let name = l.t("Yalnız kanatların sürüklemesi, hızlı hesap", "Drag of the wings alone, fast analysis");
+            let name = l.t("Kanatların ve düzgün gövdelerin sürüklemesi, hızlı hesap", "Drag of wings and streamlined bodies, fast analysis");
             text += &format!("\n{name}{}: {}", at(real_re), l.digits(format!("{cd:.4}")));
         }
         theme::note(ui, &text);
@@ -179,8 +179,8 @@ fn differences(app: &Studio, ui: &mut Ui) {
         rows.extend(t.cd.map(|c| ("CD", c, (|v| format!("{v:.4}")) as fn(f32) -> String)));
         rows.extend(t.ratio.map(|c| ("L/D", c, (|v| format!("{v:.1}")) as fn(f32) -> String)));
         rows.push(("Cm", t.cm, |v| format!("{v:.3}")));
-        let wings_only = [&app.readout, &c.readout].iter().any(|r| r.standing == Standing::Bodies);
-        let title = if wings_only { l.t("Hızlı hesap, yalnız kanatlar", "Fast analysis, wings only") } else { l.t("Hızlı hesap", "Fast analysis") };
+        let incomplete = [&app.readout, &c.readout].iter().any(|r| r.standing == Standing::Bodies);
+        let title = if incomplete { l.t("Hızlı hesap, eksik cisim var", "Fast analysis, a body left out") } else { l.t("Hızlı hesap", "Fast analysis") };
         theme::compared_rows(ui, l, title, theme::ACCENT, &rows).on_hover_text(l.t(
             "İkisi de aynı Reynolds sayısında, her birinin kendi ortalama veteriyle. Kanatların sürükleme farkı için buna bakın.",
             "Both at the same Reynolds number, each on its own mean chord. For the drag difference of wings look here.",
@@ -232,13 +232,21 @@ fn breakdown(app: &Studio, ui: &mut Ui) {
     let whole: f32 = shares.iter().map(|s| s.1).sum();
     let block = ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            for (name, cd, color) in &shares {
-                let text = format!("{name} {}", l.percent(100.0 * cd / whole, 0));
-                ui.label(RichText::new(text).size(12.0).color(*color));
+        let name = |ui: &mut Ui, (name, cd, color): &(&str, f32, Color32)| {
+            let text = format!("{name} {}", l.percent(100.0 * cd / whole, 0));
+            ui.label(RichText::new(text).size(12.0).color(*color));
+        };
+        if shares.len() > 3 {
+            // More do not fit beside one another, and would push the panel out of the window.
+            for pair in shares.chunks(2) {
+                ui.columns(2, |c| pair.iter().zip(c).for_each(|(s, ui)| name(ui, s)));
             }
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                shares.iter().for_each(|s| name(ui, s));
+            });
+        }
         theme::share_bar(ui, shares.iter().map(|(_, cd, color)| (cd / whole, *color)));
     });
     let mut help = String::from(match is_fast {
@@ -406,7 +414,8 @@ pub fn real_speed(app: &mut Studio, ui: &mut Ui) {
     });
 }
 
-fn linked(app: &mut Studio, change: impl FnOnce(&mut Studio)) {
+/// A change of the real size or speed. A tunnel that had the Reynolds number of the real thing follows.
+pub fn linked(app: &mut Studio, change: impl FnOnce(&mut Studio)) {
     let wanted = |app: &Studio| app.analysis.settings.re().clamp(50.0, 1.0e7);
     let before = wanted(app);
     change(app);

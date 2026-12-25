@@ -37,6 +37,10 @@ pub struct Coefficients {
     pub cdv: f64,
     /// The part of `cdv` that is form drag, pressure on the sections; the rest is friction.
     pub cdp: f64,
+    /// Of the bodies beside the wings.
+    #[serde(default)]
+    pub cdb: f64,
+    /// All of it.
     pub cd: f64,
     /// Toward starboard.
     pub cy: f64,
@@ -88,7 +92,7 @@ pub struct Panel {
 pub struct VlmResult {
     pub flight: Flight,
     pub coef: Coefficients,
-    /// Total force including profile drag, N, geometry axes.
+    /// Total force including the drag of sections and bodies, N, geometry axes.
     pub force: [f64; 3],
     /// Vector moment r x F about the reference point, geometry axes.
     pub moment: [f64; 3],
@@ -689,6 +693,10 @@ impl<'a> Lattice<'a> {
             moment = add(moment, add(col_moment[k], cross(sub(at, reference.point), total)));
             strips.push(strip);
         }
+        // Without section data the answer is that of a flow without friction.
+        let counted = if sections.is_empty() { &[][..] } else { &self.plane.bodies[..] };
+        let bodies = counted.iter().fold(0.0, |sum, b| sum + b.drag_area(stream, f.speed, f.nu));
+        force = add(force, mul(stream, q * bodies));
 
         // Bending moment from the strips further out on the same half.
         for k in 0..ncols {
@@ -730,7 +738,8 @@ impl<'a> Lattice<'a> {
             cdi: induced_drag / qs,
             cdv: viscous_drag / qs,
             cdp: form_drag / qs,
-            cd: (induced_drag + viscous_drag) / qs,
+            cdb: bodies / reference.area,
+            cd: (induced_drag + viscous_drag) / qs + bodies / reference.area,
             cy: dot(force, side) / qs,
             croll: moment[0] / (qs * reference.span),
             cm: -moment[2] / (qs * reference.chord),

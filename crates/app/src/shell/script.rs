@@ -272,6 +272,8 @@ fn is_waiting(script: &mut Script, app: &Studio, command: &Command, elapsed: f32
             let analyses = [Some(&app.analysis), app.compare.as_ref().map(|c| &c.analysis)];
             engines.into_iter().flatten().any(|e| e.sim.is_none() || e.is_building() || e.has_plans() || !e.rotors_ready())
                 || analyses.into_iter().flatten().any(|a| a.is_busy())
+                || app.sweep_page.is_busy()
+                || app.flight_page.is_busy()
                 || app.readout.is_waiting()
         }
         Command::Perf(seconds) | Command::Idle(seconds) => {

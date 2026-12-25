@@ -8,8 +8,6 @@ use k3d_aero::{
 use k3d_geom::profile::{self, Profile};
 use std::sync::Arc;
 
-/// Reynolds numbers of the section polars, as shares of the range that the wing covers.
-const RE_POINTS: usize = 5;
 
 /// Section polars of one surface at several Reynolds numbers, for each of the sections that are given.
 /// Between them the wing blends its outline, and this the polars.
@@ -83,10 +81,32 @@ pub(crate) fn outline(profile: &Profile) -> Vec<[f64; 2]> {
 }
 
 /// Enough for an airplane whose wing has a section at every break, and a few steps of undo.
-pub(super) const MOST_CACHED: usize = 32;
+const MOST_CACHED: usize = 32;
 
 /// Kept between requests: section polars are the slow part and rarely change.
-pub(super) type Cache = Vec<((Profile, [u64; 3]), Arc<Vec<Polar>>)>;
+pub(super) struct Cache {
+    kept: Vec<((Profile, [u64; 3]), Arc<Vec<Polar>>)>,
+    /// Reynolds numbers over the range that is asked for.
+    points: usize,
+}
+
+impl Cache {
+    /// For one speed: what differs is the chord.
+    pub(super) const fn new() -> Self {
+        Cache { kept: Vec::new(), points: 5 }
+    }
+
+    /// For slow and fast flight in one.
+    pub(super) const fn fine() -> Self {
+        Cache { kept: Vec::new(), points: 10 }
+    }
+
+    /// The oldest go. One that this airplane still needs is calculated again, which is rare.
+    pub(super) fn trim(&mut self) {
+        let surplus = self.kept.len().saturating_sub(MOST_CACHED);
+        self.kept.drain(..surplus);
+    }
+}
 
 fn cache_key(profile: &Profile, re: [f64; 2], s: &Settings) -> (Profile, [u64; 3]) {
     (profile.clone(), [re[0].to_bits(), re[1].to_bits(), (u64::from(s.ncrit.to_bits()) << 32) | u64::from(s.trip.to_bits())])
@@ -97,42 +117,43 @@ pub(super) fn prepare_polars<'a>(cache: &mut Cache, wanted: impl Iterator<Item =
     let mut missing: Vec<((Profile, [u64; 3]), [f64; 2])> = vec![];
     for (profile, re) in wanted {
         let key = cache_key(profile, re, s);
-        if !cache.iter().any(|c| c.0 == key) && !missing.iter().any(|m| m.0 == key) {
+        if !cache.kept.iter().any(|c| c.0 == key) && !missing.iter().any(|m| m.0 == key) {
             missing.push((key, re));
         }
     }
+    let points = cache.points;
     let done: Vec<_> = std::thread::scope(|scope| {
-        let work: Vec<_> = missing.iter().map(|(key, re)| scope.spawn(move || calculate_polars(&key.0, *re, s))).collect();
+        let work: Vec<_> = missing.iter().map(|(key, re)| scope.spawn(move || calculate_polars(&key.0, *re, points, s))).collect();
         work.into_iter().map(|w| w.join()).collect()
     });
     for ((key, _), polars) in missing.into_iter().zip(done) {
         if let Ok(Ok(polars)) = polars {
-            cache.push((key, Arc::new(polars)));
+            cache.kept.push((key, Arc::new(polars)));
         }
     }
 }
 
 pub(super) fn section_polars(cache: &mut Cache, profile: &Profile, re: [f64; 2], s: &Settings) -> Result<Arc<Vec<Polar>>, Problem> {
     let key = cache_key(profile, re, s);
-    if let Some(i) = cache.iter().position(|c| c.0 == key) {
-        let hit = cache.remove(i);
+    if let Some(i) = cache.kept.iter().position(|c| c.0 == key) {
+        let hit = cache.kept.remove(i);
         let polars = hit.1.clone();
-        cache.push(hit);
+        cache.kept.push(hit);
         return Ok(polars);
     }
-    let polars = Arc::new(calculate_polars(profile, re, s)?);
-    cache.push((key, polars.clone()));
-    if cache.len() > MOST_CACHED {
-        cache.remove(0);
+    let polars = Arc::new(calculate_polars(profile, re, cache.points, s)?);
+    cache.kept.push((key, polars.clone()));
+    if cache.kept.len() > MOST_CACHED {
+        cache.kept.remove(0);
     }
     Ok(polars)
 }
 
-fn calculate_polars(profile: &Profile, re: [f64; 2], s: &Settings) -> Result<Vec<Polar>, Problem> {
+fn calculate_polars(profile: &Profile, re: [f64; 2], points: usize, s: &Settings) -> Result<Vec<Polar>, Problem> {
     let foil = Foil::new(&outline(profile)).map_err(|_| Problem::Section(profile.label(), re))?;
-    let conditions: Vec<Conditions> = (0..RE_POINTS)
+    let conditions: Vec<Conditions> = (0..points)
         .map(|i| Conditions {
-            re: (re[0].ln() + (re[1] / re[0]).ln() * i as f64 / (RE_POINTS - 1) as f64).exp(),
+            re: (re[0].ln() + (re[1] / re[0]).ln() * i as f64 / (points - 1) as f64).exp(),
             ncrit: f64::from(s.ncrit),
             trip: [f64::from(s.trip); 2],
             ..Default::default()

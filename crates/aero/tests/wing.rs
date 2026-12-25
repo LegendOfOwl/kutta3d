@@ -30,7 +30,7 @@ fn surface(kind: Kind, stations: Vec<Station>, symmetric: bool) -> Surface {
 }
 
 fn plane(surfaces: Vec<Surface>, area: f64, chord: f64, span: f64, x: f64) -> Airplane {
-    Airplane { surfaces, reference: Reference { area, chord, span, point: [x, 0.0, 0.0] }, mass: None }
+    Airplane { surfaces, reference: Reference { area, chord, span, point: [x, 0.0, 0.0] }, mass: None, bodies: vec![] }
 }
 
 fn rect(ar: f64) -> Airplane {

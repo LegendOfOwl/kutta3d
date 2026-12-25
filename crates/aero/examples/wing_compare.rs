@@ -117,7 +117,7 @@ fn read_plane(xml: &str) -> Option<(Airplane, String)> {
     let span = 2.0 * stations.last()?.le[2];
     let reference = Reference { area, chord: moment / area, span, point: [0.0; 3] };
     let surfaces = vec![Surface { stations, symmetric: true, ..Default::default() }];
-    Some((Airplane { surfaces, reference, mass: None }, foil))
+    Some((Airplane { surfaces, reference, mass: None, bodies: vec![] }, foil))
 }
 
 fn main() -> Result<(), String> {

@@ -403,6 +403,17 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
   Nothing comes from OpenRocket or RASAero.
 * In the program: `analysis/wing/` runs on a worker thread, converts the scene to an `Airplane` and caches section polars;
   `panels/analysis.rs` is the frame of the window (key A), `areas/wing/analysis.rs` its pages about wings.
+* Bodies: `aero/src/body.rs` has the drag of one, `analysis/wing/bodies.rs` finds those of the scene (`is_counted`: fuselages and long ellipsoids along the
+  wind), measures their skin on the mesh and leaves out what lies inside another body. `Coefficients::cdb`, part of `cd`; `readout` calls a scene complete
+  when every visible object is counted.
+* Flight: `aero/src/performance.rs` turns pairs of CL and CD at one weight (`Level`) and a `Drive` into glide, climb, endurance and range, and is cheap enough
+  for the thread of the window. `analysis/wing/flight.rs` makes the pairs on a thread: `Analysis::FixedLift`, every angle at its own speed, polars at ten
+  Reynolds numbers (`Cache::fine`) because 1 to 6 times the slowest speed is a wide range. `Settings::power` belongs to the setup of the scene; the other
+  analyses set it to its default before they compare questions, so that a new battery starts nothing anew.
+* One measure over a range: `analysis/wing/sweep.rs` flies the scene again for every value on a thread with polars of its own and tells after each;
+  `areas/wing/sweep.rs` is the page. All designs keep the metres per scene unit of the present one, so the mean chord in metres follows the shape (with a
+  fixed mean chord a change of taper would secretly resize the wing). They carry one load: what the present wing carries at its best glide, kept after a
+  design was taken, or every answer would ask for a longer wing. Between whole degrees two parabolas in CL are blended; the finer angles only find the stall.
 * On the wing: `analysis/lattice.rs` turns a report into `k3d_render::Overlay` (sheet of panels, fills, strokes; world units),
   `Renderer::set_overlay` keeps it until the next one. Switches: `ViewSettings::lattice`. Places come from `geom::wing::Skin`
   (span share, x/c, side of the loft) and the matrices of the drawn parts, never from the lattice's own corners, so a late

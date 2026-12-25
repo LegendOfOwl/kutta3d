@@ -27,6 +27,10 @@ pub enum Page {
     Section,
     Span,
     Stability,
+    /// Glide, climb and range with the mass of the airplane.
+    Flight,
+    /// One measure of the wing over a range.
+    Measures,
     /// Propeller or helicopter, where the scene has one.
     Rotor,
 }
@@ -51,6 +55,8 @@ pub struct Setup {
     pub(crate) stability: bool,
     pub mass: f32,
     pub(crate) cg: f32,
+    /// Motor and battery of the real aircraft.
+    pub power: wing::flight::Power,
     pub camera_path: Vec<CameraKey>,
 }
 
@@ -72,6 +78,7 @@ impl Default for Setup {
             stability: s.stability,
             mass: s.mass,
             cg: s.cg,
+            power: s.power,
             camera_path: vec![],
         }
     }
@@ -94,6 +101,7 @@ impl Setup {
             stability: settings.stability,
             mass: settings.mass,
             cg: settings.cg,
+            power: settings.power,
             camera_path: camera_path.to_vec(),
         }
     }
@@ -115,6 +123,7 @@ impl Setup {
         fit(&mut self.trip, 0.02, 1.0, fresh.trip);
         fit(&mut self.mass, 0.05, 5e4, fresh.mass);
         fit(&mut self.cg, -20.0, 120.0, fresh.cg);
+        self.power = self.power.within_limits();
         self.margin = self.margin.filter(|m| m.is_finite()).map(|m| m.clamp(0.6, 2.5));
         self.camera_path.retain(|k| k.is_sane());
         self.camera_path.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -139,6 +148,7 @@ impl Setup {
     pub fn put_into_analysis(&self, s: &mut wing::Settings) {
         (s.chord_m, s.speed, s.ncrit, s.trip) = (self.real_chord, self.real_speed, self.ncrit, self.trip);
         (s.stability, s.mass, s.cg) = (self.stability, self.mass, self.cg);
+        s.power = self.power;
     }
 }
 
@@ -150,7 +160,7 @@ pub fn of_preset(name: &str) -> Extras {
         "helicopter" => (7.7, 0.0, 0.0),
         // 15 m of span, 350 kg, about 100 km/h.
         "sailplane" => {
-            let setup = Setup { real_chord: 0.704, real_speed: 28.0, re: 1.31e6, alpha: 3.0, mass: 350.0, ..Default::default() };
+            let setup = Setup { real_chord: 0.704, real_speed: 28.0, re: 1.31e6, alpha: 3.0, mass: 350.0, power: wing::flight::Power { on: false, ..Default::default() }, ..Default::default() };
             return Extras { setup: Some(setup), ..Default::default() };
         }
         // The Reynolds number of the real one, on its length; the grid resolves what it can.
@@ -198,6 +208,7 @@ fn without_preset(now: Setup) -> Setup {
     Setup {
         re: back(now.re, p.re, fresh.re),
         mass: back(now.mass, p.mass, fresh.mass),
+        power: if now.power == p.power { fresh.power } else { now.power },
         real_chord: fresh.real_chord,
         real_speed: fresh.real_speed,
         ..now

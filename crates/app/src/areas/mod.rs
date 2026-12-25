@@ -13,6 +13,10 @@ mod wing;
 
 /// A handle on a wing that the mouse holds. The window keeps it from one frame to the next.
 pub use wing::stations::StationDrag;
+/// What the page that changes one measure of the wing is asked for, and its answers.
+pub use wing::sweep::SweepPage;
+/// Likewise the page about flying.
+pub use wing::flight::FlightPage;
 
 use crate::{
     panels::measure::Shares,
@@ -361,6 +365,9 @@ pub fn pages(app: &Studio) -> Vec<(Page, &'static str)> {
     let mut pages = vec![];
     if Subject::of(app.scene()) != Subject::Rotor {
         pages.extend(wing::analysis::pages(app.lang));
+        if Subject::of(app.scene()) == Subject::Wing {
+            pages.extend([wing::flight::page(app.lang), wing::sweep::page(app.lang)]);
+        }
     }
     if app.scene().main_rotor().is_some() {
         pages.push(rotor::page::PAGE);
@@ -372,6 +379,8 @@ pub fn pages(app: &Studio) -> Vec<(Page, &'static str)> {
 pub fn page_settings(app: &mut Studio, ui: &mut Ui) {
     match app.analysis_page {
         Page::Rotor => rotor::page::settings(app, ui),
+        Page::Measures => wing::sweep::compare(app, ui),
+        Page::Flight => wing::flight::settings(app, ui),
         Page::Wing | Page::Section | Page::Span | Page::Stability => wing::analysis::settings(app, ui),
     }
 }
@@ -380,6 +389,8 @@ pub fn page_settings(app: &mut Studio, ui: &mut Ui) {
 pub fn page(app: &mut Studio, ui: &mut Ui) {
     match app.analysis_page {
         Page::Rotor => rotor::page::show(app, ui),
+        Page::Measures => wing::sweep::show(app, ui),
+        Page::Flight => wing::flight::show(app, ui),
         _ if app.analysis.report.is_none() && Subject::of(app.scene()) == Subject::Rocket => rocket::page(app, ui),
         Page::Wing | Page::Section | Page::Span | Page::Stability => wing::analysis::show(app, ui),
     }
@@ -389,6 +400,8 @@ pub fn page(app: &mut Studio, ui: &mut Ui) {
 pub fn tables(app: &Studio) -> Vec<(Table, &'static str, &'static str)> {
     match app.analysis_page {
         Page::Rotor => rotor::page::tables(app.lang).into(),
+        Page::Measures => wing::sweep::tables(app.lang).into(),
+        Page::Flight => wing::flight::tables(app.lang).into(),
         Page::Wing | Page::Section | Page::Span | Page::Stability => wing::export::tables(app.lang).into(),
     }
 }
@@ -397,6 +410,8 @@ pub fn tables(app: &Studio) -> Vec<(Table, &'static str, &'static str)> {
 pub fn has_tables(app: &Studio) -> bool {
     match app.analysis_page {
         Page::Rotor => rotor::page::has_tables(app),
+        Page::Measures => wing::sweep::has_tables(app),
+        Page::Flight => wing::flight::has_tables(app),
         Page::Wing | Page::Section | Page::Span | Page::Stability => app.analysis.report.is_some(),
     }
 }
@@ -405,6 +420,8 @@ pub fn has_tables(app: &Studio) -> bool {
 pub fn export(app: &mut Studio, table: Table) {
     match table {
         Table::RotorCurve | Table::BladeLoads => rotor::page::export(app, table),
+        Table::Measures => wing::sweep::export(app),
+        Table::Flight => wing::flight::export(app),
         Table::WingPolar | Table::Span | Table::SectionPolars | Table::SectionTexts => wing::export::export(app, table),
     }
 }
@@ -415,9 +432,9 @@ pub fn export_entry(app: &mut Studio, ui: &mut Ui) {
 }
 
 /// For test scripts: name and value.
-pub fn state(app: &Studio) -> [(&'static str, Value); 4] {
+pub fn state(app: &Studio) -> [(&'static str, Value); 6] {
     let [sections, wing] = wing::fields::state(app);
-    [("rotors", rotor::state(app)), ("rocket", rocket::state(app)), ("sections", sections), ("wing", wing)]
+    [("rotors", rotor::state(app)), ("rocket", rocket::state(app)), ("sections", sections), ("wing", wing), ("measures", wing::sweep::state(app)), ("flight", wing::flight::state(app))]
 }
 
 #[cfg(test)]

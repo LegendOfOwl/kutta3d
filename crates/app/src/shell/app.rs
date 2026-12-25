@@ -160,6 +160,8 @@ pub struct Studio {
     /// Source of the large drag number.
     pub readout: Readout,
     pub analysis_page: Page,
+    pub sweep_page: areas::SweepPage,
+    pub flight_page: areas::FlightPage,
     pub capture: Capture,
     pub camera_path: CameraPath,
     /// Files on their way in.
@@ -297,6 +299,8 @@ impl Studio {
             analysis,
             readout: Readout::default(),
             analysis_page: extras.analysis.unwrap_or_default(),
+            sweep_page: Default::default(),
+            flight_page: Default::default(),
             capture: Capture::default(),
             camera_path,
             imports: Default::default(),
@@ -598,7 +602,7 @@ impl Studio {
         if let Some(Some(time)) = sleep {
             ctx.request_repaint_after(time);
         }
-        if self.is_importing() || self.engine.has_plans() || self.capture.is_busy() || self.recording.is_some() || self.analysis.is_busy() || self.engine.rotors.is_busy() || self.compare.as_ref().is_some_and(|c| c.analysis.is_busy() || c.pair.engine.has_plans()) || self.readout.is_waiting() || self.remote.is_active() {
+        if self.is_importing() || self.engine.has_plans() || self.capture.is_busy() || self.recording.is_some() || self.analysis.is_busy() || self.sweep_page.is_busy() || self.flight_page.is_busy() || self.engine.rotors.is_busy() || self.compare.as_ref().is_some_and(|c| c.analysis.is_busy() || c.pair.engine.has_plans()) || self.readout.is_waiting() || self.remote.is_active() {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
         if let Some((_, since)) = &self.toast {
@@ -648,6 +652,8 @@ impl eframe::App for Studio {
         self.engine.split_drag = !self.panels.hidden && self.panels.right && !self.readout.fast;
         self.analysis.settings.friction = self.engine.view.lattice.friction;
         self.hand_over_real_size();
+        self.sweep_page.collect();
+        self.flight_page.collect();
         self.aiming &= self.engine.view.drops.on;
         if !self.panels.hidden || self.engine.view.lattice.any() {
             pair::follow_analysis(&mut self.engine, &mut self.analysis, &mut self.readout);

@@ -1,5 +1,6 @@
 //! Plain description of an airplane and of the flight condition.
 
+use crate::body::Body;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -115,6 +116,9 @@ pub struct Airplane {
     pub reference: Reference,
     #[serde(default)]
     pub mass: Option<Mass>,
+    /// Their drag counts with that of the sections; lift and moment of bodies are left out.
+    #[serde(default)]
+    pub bodies: Vec<Body>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -183,6 +187,9 @@ impl Airplane {
                     return Err(format!("surface '{}' has an invalid control", s.name));
                 }
             }
+        }
+        if let Some(b) = self.bodies.iter().find(|b| !b.is_sound()) {
+            return Err(format!("invalid body '{}'", b.name));
         }
         if let Some(m) = &self.mass {
             let ok = [m.mass, m.ixx, m.iyy, m.izz].iter().all(|x| x.is_finite() && *x > 0.0)

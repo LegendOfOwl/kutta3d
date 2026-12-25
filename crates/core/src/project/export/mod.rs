@@ -4,11 +4,16 @@
 pub mod rotor;
 
 use crate::{
-    analysis::wing::{Report, SectionReport},
+    analysis::wing::{
+        Report, SectionReport,
+        flight::Power,
+        sweep::{self, Measure},
+    },
     flow::metrics::Metrics,
     project::files,
     text::Lang,
 };
+use k3d_aero::performance::Level;
 use std::{
     fmt::Write,
     path::Path,
@@ -22,6 +27,10 @@ pub enum Table {
     SectionPolars,
     /// One text file per section and Reynolds number.
     SectionTexts,
+    /// The wing with one measure changed.
+    Measures,
+    /// Level flight over the speed.
+    Flight,
     /// Propeller over the advance ratio, helicopter over the speed.
     RotorCurve,
     BladeLoads,
@@ -32,6 +41,8 @@ impl Table {
         match self {
             Table::WingPolar => "wing-polar.csv",
             Table::Span => "span-loads.csv",
+            Table::Measures => "wing-measure.csv",
+            Table::Flight => "flight.csv",
             Table::RotorCurve => "rotor-curve.csv",
             Table::BladeLoads => "blade-loads.csv",
             Table::SectionPolars | Table::SectionTexts => "section-polars.csv",
@@ -56,7 +67,7 @@ fn conditions(r: &Report, title: &str) -> String {
         q.scene.name.replace(['\n', '\r'], " "), s.re(), s.ncrit, s.speed, a.area, a.chord, a.span,
     );
     if r.ignores_bodies {
-        out += "# Bodies other than wings are not counted\n";
+        out += "# Some body of the scene is not counted: only wings and streamlined bodies along the wind are\n";
     }
     if r.tilted {
         out += "# A tilted or shifted wing was treated as symmetric, so the numbers are approximate\n";
@@ -81,7 +92,7 @@ pub fn wing_polar(r: &Report, kept: &[Arc<Report>]) -> String {
         stall(&mut out, k);
     }
     out += if kept.is_empty() { "" } else { "curve," };
-    out += "alpha_deg,CL,CD,CDi,CDv,Cm,L/D\n";
+    out += "alpha_deg,CL,CD,CDi,CDv,CD_bodies,Cm,L/D\n";
     let named = kept.iter().enumerate().map(|(i, k)| (field(&format!("kept {}", i + 1)), &**k));
     for (name, r) in std::iter::once(("present".to_string(), r)).chain(named) {
         for p in r.attached() {
@@ -91,12 +102,86 @@ pub fn wing_polar(r: &Report, kept: &[Arc<Report>]) -> String {
             }
             let _ = writeln!(
                 out,
-                "{:.2},{:.5},{:.6},{:.6},{:.6},{:.5},{:.3}",
-                p.flight.alpha, c.cl, c.cd, c.cdi, c.cdv, c.cm, c.cl / c.cd.max(1e-9)
+                "{:.2},{:.5},{:.6},{:.6},{:.6},{:.6},{:.5},{:.3}",
+                p.flight.alpha, c.cl, c.cd, c.cdi, c.cdv, c.cdb, c.cm, c.cl / c.cd.max(1e-9)
             );
         }
     }
     out
+}
+
+/// One measure of the wing over a range.
+pub fn measures(q: &sweep::Request, o: &sweep::Outcome) -> String {
+    let (name, s) = (match q.measure {
+        Measure::Span => "span",
+        Measure::Taper => "taper",
+        Measure::Twist => "twist_deg",
+        Measure::Sweep => "sweep_deg",
+    }, &q.settings);
+    let trip = if s.trip >= 1.0 { "free transition".into() } else { format!("tripped at x/c {:.2}", s.trip) };
+    let mut out = format!(
+        "# Kutta 3D, one measure of the main wing changed, scene {}\n\
+         # Source: fast analysis (section panel method with boundary layers, vortex lattice), not the flow simulation\n\
+         # Present design: {name} {}, mean chord {:.5} m, Re {:.0}. Speed {:.3} m/s, Ncrit {:.1}, {trip}\n\
+         # All designs carry {:.4} N in the columns that end in _load; the weight of a larger wing is not added\n\
+         # Of the bodies only streamlined ones along the wind are counted. Lengths in units of the scene, root chord with them\n",
+        q.scene.name.replace(['\n', '\r'], " "), o.now.value, s.chord_m, s.re(), s.speed, s.ncrit, o.load,
+    );
+    if q.measure.changes_area() {
+        out += if q.same_area { "# The area of the wing stays, its chords change\n" } else { "# The root chord stays, the area of the wing changes\n" };
+    }
+    out += &format!("{name},root_chord,best_L/D,alpha_best_deg,CL_best,L/D_load,root_bending_Nm_load,slowest_speed_m_s_load\n");
+    let Some((_, wing)) = q.wing() else { return out };
+    for p in &o.points {
+        // What a design cannot do stays empty.
+        let field = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.4}"));
+        let _ = writeln!(
+            out,
+            "{},{:.4},{:.3},{:.2},{:.4},{},{},{}",
+            p.value, q.measure.put(wing, p.value, q.same_area).chord, p.best, p.alpha, p.cl,
+            field(p.loaded.map(|l| l.lift_to_drag)), field(p.loaded.map(|l| l.bending)), field(p.slowest),
+        );
+    }
+    out
+}
+
+/// Level flight over the speed, with a motor also what it needs and how far that goes.
+pub fn flight(scene: &str, level: &Level, power: Option<&Power>, speeds: &[f64]) -> String {
+    let mut out = format!(
+        "# Kutta 3D, level flight, scene {}\n\
+         # Source: fast analysis (section panel method with boundary layers, vortex lattice), not the flow simulation\n\
+         # Mass {:.4} kg, reference area {:.5} m2, still air at sea level. Trim drag and landing gear are not counted\n",
+        scene.replace(['\n', '\r'], " "), level.weight / k3d_aero::wing::GRAVITY, level.area,
+    );
+    let names = "speed_m_s,CL,drag_N,sink_m_s,L/D";
+    let Some(p) = power else {
+        let _ = writeln!(out, "{names}");
+        rows(&mut out, level, speeds, |_| String::new());
+        return out;
+    };
+    let _ = writeln!(
+        out,
+        "# Battery {:.2} Wh of which {:.0}% is flown, {:.1} W at full throttle, efficiency {:.0}% without the loss of the propeller disc, propeller {:.3} m, electronics {:.2} W\n\
+         {names},power_W,endurance_s,range_m,climb_m_s",
+        p.battery_wh, p.usable, p.watts, p.efficiency, p.propeller, p.electronics,
+    );
+    let d = p.drive();
+    rows(&mut out, level, speeds, |v| {
+        // What the motor cannot do stays empty, and so do climbs that are too steep for the method.
+        let needs = level.needs(v, &d).unwrap_or(f64::MAX);
+        let time = (needs <= d.power).then(|| d.energy / (needs + d.always));
+        let field = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.3}"));
+        format!(",{needs:.3},{},{},{}", field(time), field(time.map(|t| t * v)), field(level.climb(v, &d)))
+    });
+    out
+}
+
+fn rows(out: &mut String, level: &Level, speeds: &[f64], more: impl Fn(f64) -> String) {
+    for v in speeds {
+        if let (Some(drag), Some(sink)) = (level.drag(*v), level.sink(*v)) {
+            let _ = writeln!(out, "{v:.3},{:.4},{drag:.5},{sink:.4},{:.3}{}", level.lift_coefficient(*v), level.weight / drag, more(*v));
+        }
+    }
 }
 
 /// Along the span at the present angle of attack.
@@ -192,6 +277,43 @@ mod tests {
         report_for(Request { scene, playhead: 0.0, alpha, beta: 0.0, settings: Settings::at_re(1e6) }).unwrap()
     }
 
+    #[test]
+    fn the_flight_table_has_the_best_numbers() {
+        let level = Level::new(3.0, 0.13, 1.225, (1..=20).map(|i| f64::from(i) * 0.05).map(|cl| (cl, 0.02 + 0.05 * cl * cl)).collect()).unwrap();
+        let speeds: Vec<f64> = level.along(200).collect();
+        let glider = flight("a", &level, None, &speeds);
+        let (names, rows) = read(&glider);
+        assert_eq!((names.len(), rows.len()), (5, 201));
+        let best = rows.iter().map(|r| number(r[4])).fold(0.0, f64::max);
+        assert!((best / level.glide().value - 1.0).abs() < 1e-3);
+        let power = Power::default();
+        let motor = flight("a", &level, Some(&power), &speeds);
+        let (names, rows) = read(&motor);
+        assert!(names.len() == 9 && rows.iter().all(|r| r.len() == 9));
+        let most = |i: usize| rows.iter().filter(|r| !r[i].is_empty()).map(|r| number(r[i])).fold(0.0, f64::max);
+        let p = level.powered(&power.drive());
+        assert!((most(6) / p.endurance.value - 1.0).abs() < 1e-3 && (most(7) / p.range.value - 1.0).abs() < 1e-3 && (most(8) / p.climb.value - 1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn a_design_that_cannot_carry_the_load_leaves_its_fields_empty() {
+        let point = |value, able| sweep::Point {
+            value, best: 20.0, alpha: 5.0, cl: 0.5, slowest: able,
+            loaded: able.map(|_| sweep::Loaded { lift_to_drag: 18.0, bending: 0.4 }),
+        };
+        let q = sweep::Request {
+            scene: Arc::new(presets::get("wing").unwrap()), playhead: 0.0, settings: Settings::default(), measure: Measure::Span, same_area: true, load: None,
+        };
+        let now = point(4.8, Some(7.0));
+        let csv = measures(&q, &sweep::Outcome { load: 4.3, now, points: vec![point(2.4, None), now], done: true });
+        let (names, rows) = read(&csv);
+        assert!(rows.iter().all(|r| r.len() == names.len()));
+        assert_eq!(names[0], "span");
+        assert_eq!(rows[0], ["2.4", "2.0000", "20.000", "5.00", "0.5000", "", "", ""]);
+        assert_eq!(rows[1][5..], ["18.0000", "0.4000", "7.0000"]);
+        assert!(csv.contains("4.3000 N") && csv.contains("The area of the wing stays"));
+    }
+
     /// Column names and rows, as any reader of CSV sees them.
     pub(super) fn read(csv: &str) -> (Vec<&str>, Vec<Vec<&str>>) {
         assert!(csv.ends_with('\n') && !csv.contains("NaN") && !csv.contains("inf"));
@@ -212,13 +334,13 @@ mod tests {
         let csv = wing_polar(&r, &[]);
         assert!(csv.contains("Re 1000000 ") && csv.contains("not the flow simulation") && csv.contains("First stall at"));
         let (names, rows) = read(&csv);
-        assert_eq!(names, ["alpha_deg", "CL", "CD", "CDi", "CDv", "Cm", "L/D"]);
+        assert_eq!(names, ["alpha_deg", "CL", "CD", "CDi", "CDv", "CD_bodies", "Cm", "L/D"]);
         assert_eq!(rows.len(), r.attached().count());
         for (row, p) in rows.iter().zip(r.attached()) {
             let v: Vec<f64> = row.iter().map(|t| number(t)).collect();
             assert!((v[0] - p.flight.alpha).abs() < 1e-6 && (v[1] - p.coef.cl).abs() < 1e-5 && (v[2] - p.coef.cd).abs() < 1e-6);
-            assert!((v[2] - v[3] - v[4]).abs() < 3e-6 && (v[6] - v[1] / v[2]).abs() < 0.05, "{v:?}");
-            assert!((v[5] - p.coef.cm).abs() < 1e-5);
+            assert!((v[2] - v[3] - v[4]).abs() < 3e-6 && v[5] == 0.0 && (v[7] - v[1] / v[2]).abs() < 0.05, "{v:?}");
+            assert!((v[6] - p.coef.cm).abs() < 1e-5);
         }
         assert!(number(rows.last().unwrap()[0]) <= f64::from(r.first_stall.unwrap()));
     }
@@ -230,12 +352,14 @@ mod tests {
         let csv = wing_polar(&r, &kept);
         assert!(csv.contains(&a.title(Lang::English)) && !csv.contains(&a.title(Lang::Turkish)), "{}", a.title(Lang::English));
         let (names, rows) = read(&csv);
-        assert_eq!(names, ["curve", "alpha_deg", "CL", "CD", "CDi", "CDv", "Cm", "L/D"]);
+        assert_eq!(names, ["curve", "alpha_deg", "CL", "CD", "CDi", "CDv", "CD_bodies", "Cm", "L/D"]);
         for (name, r) in [("present", &r), ("kept 1", &*a), ("kept 2", &*b)] {
             let own: Vec<_> = rows.iter().filter(|row| row[0] == name).collect();
             assert_eq!(own.len(), r.attached().count());
             for (row, p) in own.iter().zip(r.attached()) {
                 assert!((number(row[2]) - p.coef.cl).abs() < 1e-5 && (number(row[3]) - p.coef.cd).abs() < 1e-6);
+                let v = [3, 4, 5, 6].map(|i| number(row[i]));
+                assert!((v[0] - v[1] - v[2] - v[3]).abs() < 4e-6 && (v[3] > 0.0) == (name == "kept 2"), "{v:?}");
             }
         }
     }
@@ -244,7 +368,11 @@ mod tests {
     fn the_span_loads_add_up_to_the_lift() {
         let r = report("airliner", 3.0);
         let csv = span_loads(&r).unwrap();
-        assert!(csv.contains("Angle of attack 3.00 deg") && csv.contains("not counted"));
+        assert!(csv.contains("Angle of attack 3.00 deg") && !csv.contains("not counted"));
+        let mut with_box = presets::get("wing").unwrap();
+        with_box.objects.push(k3d_geom::scene::Object::new("box", k3d_geom::scene::Shape::Box { size: glam::Vec3::splat(0.3) }));
+        let q = Request { scene: Arc::new(with_box), playhead: 0.0, alpha: 3.0, beta: 0.0, settings: Settings::at_re(1e6) };
+        assert!(span_loads(&report_for(q).unwrap()).unwrap().contains("not counted"));
         let (names, rows) = read(&csv);
         assert_eq!((names[1], names[6], rows.len()), ("z_m", "cl_c_over_mean_chord", r.now.as_ref().unwrap().strips.len()));
         // One surface after the other, each from port to starboard.

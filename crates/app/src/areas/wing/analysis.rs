@@ -38,7 +38,7 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
         Page::Section => section(report, ui, l),
         Page::Span => span(app, report, ui),
         Page::Stability => stability(report, ui, l),
-        Page::Wing | Page::Rotor => {
+        Page::Wing | Page::Rotor | Page::Measures | Page::Flight => {
             keep_bar(app, ui);
             wing(app, report, ui)
         }
@@ -145,6 +145,13 @@ fn results(app: &Studio, ui: &mut Ui) {
         row(ui, l.t("CD, toplam", "CD, total"), format!("{:.4}", c.cd));
         row(ui, l.t("  indüklenen", "  induced"), format!("{:.4}", c.cdi));
         row(ui, l.t("  profil", "  profile"), format!("{:.4}", c.cdv));
+        if c.cdb > 0.0 {
+            let help = l.t(
+                "Gövdelerin yüzey sürtünmesi ve kalınlıklarının eklediği. Akış baştan türbülanslı sayılır; küçük ve çok pürüzsüz bir gövdede daha az olabilir. Kapı aralığı, anten ve iniş takımı sayılmaz.",
+                "Friction on the skin of the bodies and what their thickness adds. The flow counts as turbulent from the nose; a small, very smooth body can have less. Gaps, antennas and landing gear are not counted.",
+            );
+            theme::row(ui, l.t("  gövde", "  bodies"), format!("{:.4}", c.cdb)).on_hover_text(help);
+        }
         row(ui, "L/D", format!("{:.1}", d.lift_to_drag));
         row(ui, "Cm", format!("{:+.3}", c.cm));
         row(ui, l.t("Açıklık verimi e", "Span efficiency e"), format!("{:.2}", d.efficiency));
@@ -161,7 +168,16 @@ fn results(app: &Studio, ui: &mut Ui) {
     }
     ui.separator();
     if r.ignores_bodies {
-        ui.label(RichText::new(l.t("Gövde ve diğer cisimler hesaba katılmaz.", "Bodies other than wings are left out.")).size(12.0).color(theme::WARNING));
+        theme::warning(ui, l.t(
+            "Bu sahnede sayılmayan bir cisim var. Yalnız kanatlar ve rüzgâr yönünde uzanan düzgün gövdeler sayılır.",
+            "Something in this scene is not counted. Only wings and streamlined bodies along the wind are.",
+        ));
+    }
+    if r.neutral.is_some() && (r.ignores_bodies || !r.plane.bodies.is_empty()) {
+        theme::note(ui, l.t(
+            "Nötr nokta gövdeyi saymaz. Gövde onu çoğu zaman öne çeker: gerçek marj daha küçüktür.",
+            "The neutral point leaves out the fuselage, which mostly moves it forward: the real margin is smaller.",
+        ));
     }
     theme::note(ui, l.t(
         "Panel yöntemi, sınır tabaka ve girdap ağı. Tutunmuş akışta güvenilirdir; perdövites sonrası yaklaşıktır.",
@@ -245,7 +261,9 @@ fn switches(on: &mut k3d_render::Lattice, ui: &mut Ui, l: Lang) {
 fn wing(app: &Studio, r: &Report, ui: &mut Ui) {
     let l = app.lang;
     let alpha = (l.t("Hücum açısı, °", "Angle of attack, °"), "α");
-    let (all, alone) = (l.t("girdap ağı", "vortex lattice"), l.t("kaldırma çizgisi", "lifting line"));
+    let more = r.plane.surfaces.len() > 1 || !r.plane.bodies.is_empty();
+    let all = l.t("girdap ağı", "vortex lattice");
+    let alone = if more { l.t("yalnız ana kanat", "main wing alone") } else { l.t("kaldırma çizgisi", "lifting line") };
     let attached = || r.attached();
     let line = || r.line.iter().filter(|p| p.converged);
     let measured = &app.engine.metrics.polar;
@@ -284,11 +302,14 @@ fn wing(app: &Studio, r: &Report, ui: &mut Ui) {
         s.push(series(all, SERIES[0], attached().map(|p| (p.flight.alpha, p.coef.cm))));
         s.push(simulated(&|p| p.cm));
         chart(&mut c[1], "Cm – α", alpha, s, false);
-        let s = vec![
+        let mut s = vec![
             series(l.t("toplam", "total"), SERIES[0], attached().map(|p| (p.coef.cl, p.coef.cd))),
             series(l.t("indüklenen", "induced"), SERIES[1], attached().map(|p| (p.coef.cl, p.coef.cdi))),
             series(l.t("profil", "profile"), SERIES[2], attached().map(|p| (p.coef.cl, p.coef.cdv))),
         ];
+        if !r.plane.bodies.is_empty() {
+            s.push(series(l.t("gövde", "bodies"), theme::BODY, attached().map(|p| (p.coef.cl, p.coef.cdb))));
+        }
         chart(&mut c[0], l.t("Sürükleme dökümü", "Drag build-up"), ("CL", "CL"), s, true);
         let sink = |p: &VlmResult| (p.flight.alpha, p.coef.cl.max(0.0).powf(1.5) / p.coef.cd);
         let mut s = kept(&sink);

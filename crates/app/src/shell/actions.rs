@@ -77,9 +77,14 @@ impl Studio {
             && before != now
         {
             self.analysis.settings.chord_m *= now / before;
-            let setup = self.setup();
-            self.history.adopt(setup);
+            self.join_setup();
         }
+    }
+
+    /// What changed in size and conditions since the last edit belongs to the same step of undo.
+    pub fn join_setup(&mut self) {
+        let setup = self.setup();
+        self.history.adopt(setup);
     }
 
     pub fn undo(&mut self) {
@@ -468,7 +473,7 @@ impl Studio {
             let left = setup::left_for(&scene, self.scene(), self.setup());
             self.engine.re = left.re;
             let s = &mut self.analysis.settings;
-            (s.chord_m, s.speed, s.mass) = (left.real_chord, left.real_speed, left.mass);
+            (s.chord_m, s.speed, s.mass, s.power) = (left.real_chord, left.real_speed, left.mass, left.power);
         }
         let scene = Arc::new(scene);
         self.panels.start = false;

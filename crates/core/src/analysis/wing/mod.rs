@@ -2,12 +2,16 @@
 //! boundary-layer method, the airplane from a vortex lattice, the wing alone from a nonlinear
 //! lifting line. Takes about a second, so it runs on its own thread and follows every edit.
 //!
-//! `airplane` turns the wings of the scene into surfaces, `polars` holds their section polars, `friction` the
-//! friction on their skin.
+//! `airplane` turns the wings of the scene into surfaces, `bodies` finds the fuselages beside them, `polars` holds their section polars, `friction` the
+//! friction on their skin. `sweep` flies the same airplane with one measure of its wing changed,
+//! `flight` at every speed that its mass allows.
 
 mod airplane;
+pub(crate) mod bodies;
+pub mod flight;
 pub(crate) mod friction;
 pub(crate) mod polars;
+pub mod sweep;
 
 use crate::text::Lang;
 use airplane::{Lifting, mass, surfaces};
@@ -18,10 +22,10 @@ use k3d_aero::{
     wing::{self, Airplane, Flight, Kind, LineResult, Options, Reference, Sections, Stability, Trim, VlmResult},
 };
 use k3d_geom::{
-    scene::{Scene, Shape},
+    scene::Scene,
     wing::stations,
 };
-use polars::{Cache, MOST_CACHED, Table, outline, prepare_polars, re_range, section_polars};
+use polars::{Cache, Table, outline, prepare_polars, re_range, section_polars};
 use std::sync::{Arc, mpsc};
 
 /// Angles of the wing polar.
@@ -45,12 +49,14 @@ pub struct Settings {
     pub cg: f32,
     /// Also solve the sections of the wing for the friction on both sides.
     pub friction: bool,
+    /// Only for what `flight` says; nothing else depends on it.
+    pub power: flight::Power,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         // A model airplane at the Reynolds number at which the tunnel starts.
-        Settings { ncrit: 9.0, trip: 1.0, chord_m: 0.15, speed: 10.0, stability: false, mass: 0.3, cg: 25.0, friction: false }
+        Settings { ncrit: 9.0, trip: 1.0, chord_m: 0.15, speed: 10.0, stability: false, mass: 0.3, cg: 25.0, friction: false, power: flight::Power::default() }
     }
 }
 
@@ -164,7 +170,7 @@ pub struct Report {
     middle: f64,
     /// A wing is not symmetric about that plane, but was treated as if it were.
     pub(crate) tilted: bool,
-    /// The scene has bodies that this method leaves out.
+    /// The scene has bodies whose drag this method leaves out: blunt ones, imported models.
     pub ignores_bodies: bool,
     pub milliseconds: f32,
 }
@@ -210,44 +216,55 @@ impl Report {
     }
 }
 
-fn run(q: Request, cache: &mut Cache) -> Result<Report, Problem> {
-    let clock = std::time::Instant::now();
-    let r = q.scene.reference();
+/// The wings of a scene at their real size, with the polars of their sections.
+struct Model<'a> {
+    parts: Vec<Lifting<'a>>,
+    plane: Airplane,
+    tables: Vec<Table>,
+    /// The different sections of the main wing, from the root outward.
+    sections: Vec<SectionReport>,
+    /// The plane of symmetry in metres; the lattice has it at zero.
+    middle: f64,
+    tilted: bool,
+}
+
+impl Model<'_> {
+    fn sources(&self) -> Vec<&dyn Sections> {
+        self.tables.iter().map(|t| t as &dyn Sections).collect()
+    }
+}
+
+/// `scale` is in metres per scene unit; the sections are calculated for the Reynolds numbers of `speeds`, slowest and fastest.
+fn model<'a>(scene: &'a Scene, playhead: f32, scale: f64, s: &Settings, speeds: [f64; 2], cache: &mut Cache) -> Result<Model<'a>, Problem> {
+    let r = scene.reference();
     if !r.is_wing {
         return Err(Problem::NoWing);
     }
-    let s = &q.settings;
-    let scale = f64::from(s.chord_m) / f64::from(r.chord.max(1e-6));
-    let mut parts = surfaces(&q.scene, q.playhead, scale);
+    let mut parts = surfaces(scene, playhead, scale);
     // The lattice mirrors in z = 0, so a wing that was moved sideways is brought there.
     let middle = parts.first().filter(|p| p.surface.symmetric).map_or(0.0, |p| p.surface.stations[0].le[2]);
     parts.iter_mut().flat_map(|p| &mut p.surface.stations).for_each(|s| s.le[2] -= middle);
     let tilted = parts.iter().filter(|p| p.surface.symmetric).any(|p| {
-        let rot = q.scene.objects[p.object].pose_at(q.playhead).0.rot;
+        let rot = scene.objects[p.object].pose_at(playhead).0.rot;
         p.surface.stations[0].le[2].abs() > 1e-6 * scale || rot.x.abs() > 1e-3 || rot.y.abs() > 1e-3
     });
-    let pivot = q.scene.pivot().to_array().map(|v| f64::from(v) * scale);
+    let pivot = scene.pivot().to_array().map(|v| f64::from(v) * scale);
     let reference = Reference {
         area: f64::from(r.area) * scale * scale,
-        chord: f64::from(s.chord_m),
+        chord: f64::from(r.chord) * scale,
         span: f64::from(r.span) * scale,
         point: [pivot[0], pivot[1], 0.0],
     };
-    let mut plane = Airplane { surfaces: parts.iter().map(|p| p.surface.clone()).collect(), reference, mass: None };
-    let nu = f64::from(AIR_VISCOSITY);
-    // The scene turns the nose toward +z for positive sideslip; there the wind comes from -z.
-    let base = Flight { alpha: f64::from(q.alpha), beta: f64::from(-q.beta), speed: f64::from(s.speed), nu, rho: f64::from(AIR_DENSITY), ..Default::default() };
+    let plane = Airplane { surfaces: parts.iter().map(|p| p.surface.clone()).collect(), reference, mass: None, bodies: bodies::bodies(scene, playhead, scale) };
 
     let mut tables = vec![];
     let mut sections = vec![];
     let range = |p: &Lifting| {
-        let chords = || p.surface.stations.iter().map(|t| t.chord * base.speed / nu);
-        re_range(chords().fold(f64::MAX, f64::min), chords().fold(0.0, f64::max))
+        let chords = |speed: f64| p.surface.stations.iter().map(move |t| t.chord * speed / f64::from(AIR_VISCOSITY));
+        re_range(chords(speeds[0]).fold(f64::MAX, f64::min), chords(speeds[1]).fold(0.0, f64::max))
     };
     prepare_polars(cache, parts.iter().flat_map(|p| p.sections.iter().map(move |(_, profile)| (profile, range(p)))), s);
-    // The oldest go. One that this airplane still needs is calculated again, which is rare.
-    let surplus = cache.len().saturating_sub(MOST_CACHED);
-    cache.drain(..surplus);
+    cache.trim();
     for (i, p) in parts.iter().enumerate() {
         let re = range(p);
         let places: Vec<_> = p.sections.iter().map(|(at, profile)| Ok((*at, section_polars(cache, profile, re, s)?))).collect::<Result<_, Problem>>()?;
@@ -260,7 +277,31 @@ fn run(q: Request, cache: &mut Cache) -> Result<Report, Problem> {
         }
         tables.push(Table { places });
     }
-    let sources: Vec<&dyn Sections> = tables.iter().map(|t| t as &dyn Sections).collect();
+    Ok(Model { parts, plane, tables, sections, middle, tilted })
+}
+
+/// Metres per scene unit.
+fn scale_of(scene: &Scene, s: &Settings) -> f64 {
+    f64::from(s.chord_m) / f64::from(scene.reference().chord.max(1e-6))
+}
+
+fn run(q: Request, cache: &mut Cache) -> Result<Report, Problem> {
+    let clock = std::time::Instant::now();
+    let s = &q.settings;
+    let scale = scale_of(&q.scene, s);
+    let model = model(&q.scene, q.playhead, scale, s, [f64::from(s.speed); 2], cache)?;
+    let sources = model.sources();
+    let mut plane = model.plane.clone();
+    let reference = plane.reference;
+    // The scene turns the nose toward +z for positive sideslip; there the wind comes from -z.
+    let base = Flight {
+        alpha: f64::from(q.alpha),
+        beta: f64::from(-q.beta),
+        speed: f64::from(s.speed),
+        nu: f64::from(AIR_VISCOSITY),
+        rho: f64::from(AIR_DENSITY),
+        ..Default::default()
+    };
     let options = Options { wake_follows_flow: false, ..Default::default() };
     let alphas: Vec<f64> = ALPHAS.map(f64::from).collect();
     let straight = Flight { beta: 0.0, ..base };
@@ -274,7 +315,7 @@ fn run(q: Request, cache: &mut Cache) -> Result<Report, Problem> {
         // Without its winglet, which a lifting line cannot carry.
         let mut alone = plane.clone();
         alone.surfaces.truncate(1);
-        alone.surfaces[0].stations.truncate(stations(parts[0].params).wing);
+        alone.surfaces[0].stations.truncate(stations(model.parts[0].params).wing);
         alphas.iter().filter_map(|&alpha| wing::lifting_line(&alone, sources[0], &Flight { alpha, ..straight }).ok()).collect()
     } else {
         vec![]
@@ -293,10 +334,12 @@ fn run(q: Request, cache: &mut Cache) -> Result<Report, Problem> {
         balance(&plane, &sources, &straight, &options, first_stall)
     });
     let conditions = Conditions { re: f64::from(s.re()), ncrit: f64::from(s.ncrit), trip: [f64::from(s.trip); 2], ..Default::default() };
-    let detail = sections.first().and_then(|r| foil::solve(&r.foil, f64::from(q.alpha), &conditions));
-    let friction = now.as_ref().filter(|_| s.friction).map(|now| friction(&parts, now, s));
-    let ignores_bodies = q.scene.objects.iter().any(|o| o.visible && !matches!(o.shape, Shape::Wing(_)));
-    let objects = parts.iter().map(|p| p.object).collect();
+    let detail = model.sections.first().and_then(|r| foil::solve(&r.foil, f64::from(q.alpha), &conditions));
+    let friction = now.as_ref().filter(|_| s.friction).map(|now| friction(&model.parts, now, s));
+    let ignores_bodies = q.scene.objects.iter().any(|o| o.visible && !bodies::is_counted(o, q.playhead));
+    let objects = model.parts.iter().map(|p| p.object).collect();
+    drop(sources);
+    let Model { sections, middle, tilted, .. } = model;
     let milliseconds = clock.elapsed().as_secs_f32() * 1e3;
     Ok(Report {
         request: q, sections, detail, plane, polar, line, now, friction, neutral, stability, first_stall, objects, rows, edges, scale, middle,
@@ -393,9 +436,10 @@ impl Analysis {
         }
         // One question at a time: during a drag the answers keep coming instead of piling up.
         if !self.busy {
-            let request = Request { scene: scene.clone(), playhead, alpha, beta, settings: self.settings };
+            let settings = Settings { power: Default::default(), ..self.settings };
+            let request = Request { scene: scene.clone(), playhead, alpha, beta, settings };
             let same = self.asked.as_ref().is_some_and(|a| {
-                (a.playhead, a.alpha, a.beta, a.settings) == (playhead, alpha, beta, self.settings)
+                (a.playhead, a.alpha, a.beta, a.settings) == (playhead, alpha, beta, settings)
                     && (Arc::ptr_eq(&a.scene, scene) || a.scene == *scene)
             });
             if !same {
@@ -415,7 +459,7 @@ impl Analysis {
 mod tests {
     use super::*;
     use super::friction::{FRICTION_POINTS, friction_x};
-    use k3d_geom::{presets, profile::Profile, wing::WingParams};
+    use k3d_geom::{presets, profile::Profile, scene::Shape, wing::WingParams};
 
     fn report(preset: &str, alpha: f32, settings: Settings) -> Result<Report, Problem> {
         let scene = Arc::new(presets::get(preset).unwrap());
@@ -534,7 +578,7 @@ mod tests {
         assert_eq!(kinds, [Kind::Main, Kind::Tail, Kind::Fin]);
         // The tail moves the neutral point well behind the quarter chord of the wing.
         assert!(r.neutral.unwrap().0 > 40.0, "{:?}", r.neutral);
-        assert!(r.ignores_bodies && r.sections.len() == 3);
+        assert!(!r.ignores_bodies && r.sections.len() == 3 && r.plane.bodies.len() == 3);
         let (trim, stability) = r.stability.unwrap().unwrap();
         println!("{:?} {:?}", trim.flight, stability.modes);
         assert!(stability.modes.len() >= 4);

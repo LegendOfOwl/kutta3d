@@ -18,6 +18,7 @@ fn main() -> Result<(), String> {
         ],
         reference: Reference { area: 6.8, chord: 0.86, span: 8.0, point: [0.3, 0.0, 0.0] },
         mass: Some(Mass { mass: 80.0, cg: [0.3, 0.0, 0.0], ixx: 120.0, iyy: 90.0, izz: 200.0, ixz: 5.0 }),
+        bodies: vec![],
     };
     let options = Options { chordwise: 9, spanwise: 25, ..Default::default() };
     println!("{} panels", Lattice::new(&plane, &options)?.panel_count());
