@@ -42,18 +42,19 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
     });
 }
 
-/// Two by two, as large as the window allows without stretching the pictures.
+/// In two rows, as large as the window allows without stretching the pictures.
 fn choices(app: &mut Studio, ui: &mut Ui, room: Rect) {
     let starts = areas::starts(app.lang);
     if app.start_pictures.is_empty() {
         app.start_pictures = starts.iter().map(|s| picture(ui.ctx(), s)).collect();
     }
-    let width = 0.5 * (room.width() - GAP);
+    const COLUMNS: usize = 3;
+    let width = (room.width() - (COLUMNS - 1) as f32 * GAP) / COLUMNS as f32;
     let tall = 0.5 * (room.height() - GAP) - WORDS;
     let picture = tall.min(width / 1.62).max(60.0);
     let size = vec2(width, picture + WORDS);
     for (i, start) in starts.iter().enumerate() {
-        let at = room.min + vec2((i % 2) as f32 * (size.x + GAP), (i / 2) as f32 * (size.y + GAP));
+        let at = room.min + vec2((i % COLUMNS) as f32 * (size.x + GAP), (i / COLUMNS) as f32 * (size.y + GAP));
         card(app, ui, start, i, Rect::from_min_size(at, size), picture);
     }
 }
@@ -102,7 +103,7 @@ fn card(app: &mut Studio, ui: &mut Ui, start: &Start, i: usize, rect: Rect, pict
         });
     });
     if let Some(name) = chosen {
-        app.open_preset(name);
+        areas::open(app, name);
     }
 }
 

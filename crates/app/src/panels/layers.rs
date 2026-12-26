@@ -17,6 +17,9 @@ const FIELDS: [Field; 7] =
 
 pub fn show(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
+    if !app.engine.is_live() {
+        theme::note(ui, l.t("Kayıtta duman çizgileri ve yüzey basıncı vardır; öteki katmanlar canlı akışta görünür.", "A recording holds smoke lines and surface pressure; the other layers show in the live flow."));
+    }
     let tunnel = app.engine.sim.as_ref().map(|s| k3d_render::world_box(s.domain()));
     let view = &mut app.engine.view;
     palette(view, ui, l);

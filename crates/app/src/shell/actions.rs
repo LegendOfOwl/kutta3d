@@ -403,7 +403,7 @@ impl Studio {
         }
         // Two flows wait for the loads of their rotors at every new angle; the demo waits with them.
         let waiting = self.engine.driven && !self.engine.rotors_ready() && self.compare.is_some();
-        match self.remote.demo_pose().filter(|_| self.sweep.is_none()) {
+        match self.remote.demo_pose().filter(|_| self.sweep.is_none() && self.engine.is_live()) {
             Some(_) if waiting => {}
             Some(goal) => {
                 // Glide from wherever the user left the controls.
@@ -437,8 +437,8 @@ impl Studio {
 
     /// From the start screen or the list of scenes. One that is there already and untouched is only shown.
     pub fn open_preset(&mut self, name: &str) {
-        if self.panels.start && self.file.is_none() && !self.history.is_dirty() && self.scene().name == name {
-            self.panels.start = false;
+        if (self.panels.start || self.panels.shock) && self.file.is_none() && !self.history.is_dirty() && self.scene().name == name {
+            (self.panels.start, self.panels.shock) = (false, false);
         } else {
             self.replace_scene(Replace::Preset(name.into()));
         }
@@ -475,8 +475,8 @@ impl Studio {
             let s = &mut self.analysis.settings;
             (s.chord_m, s.speed, s.mass, s.power) = (left.real_chord, left.real_speed, left.mass, left.power);
         }
-        let scene = Arc::new(scene);
-        self.panels.start = false;
+        let scene = extras.tape.as_ref().map_or_else(|| Arc::new(scene), |t| t.about.scene.clone());
+        (self.panels.start, self.panels.shock) = (false, false);
         self.file = file;
         self.section_editor = None;
         self.station = None;
@@ -507,7 +507,10 @@ impl Studio {
         self.engine.rotors.kept.retain(|_| scene.main_rotor().is_some());
         self.panels.timeline |= scene.objects.iter().any(|o| !o.keys.is_empty());
         self.select(areas::first_object(&scene));
-        self.engine.request(scene, Change::Scene);
+        match &extras.tape {
+            Some(tape) => self.take_tape(tape.clone()),
+            None => self.engine.request(scene, Change::Scene),
+        }
     }
 
     pub fn open_dialog(&mut self, how: How) {
@@ -524,6 +527,7 @@ impl Studio {
             camera: Some(CameraKey::of(&self.engine.camera, 0.0)),
             analysis: self.panels.analysis.then_some(self.analysis_page),
             note: None,
+            tape: None,
         }
     }
 
@@ -572,12 +576,20 @@ impl Studio {
     /// Render the camera path with the present scene and layers to a video. A second copy of the
     /// program does it, frame by frame, while this one stays usable.
     pub fn record_video(&mut self) {
+        if !self.engine.is_live() {
+            return self.video_of_tape();
+        }
+        self.start_video(|app, path| film::record(path, app.scene(), &app.extras(), app.compare.as_ref().map(|c| &**c.pair.design()), &app.engine, &app.gpu_choice, app.lang));
+    }
+
+    /// `start` a copy of the program that writes the video.
+    pub fn start_video(&mut self, start: impl FnOnce(&Studio, &std::path::Path) -> Result<std::process::Child, String>) {
         if self.recording.is_some() {
             return self.show_message(Message::new("Bir video zaten hazırlanıyor.", "A video is already being made."));
         }
         let dialog = rfd::FileDialog::new().add_filter("MP4", &["mp4"]).set_file_name("kutta3d.mp4");
         let Some(path) = dialog.save_file() else { return };
-        match film::record(&path, self.scene(), &self.extras(), self.compare.as_ref().map(|c| &**c.pair.design()), &self.engine, &self.gpu_choice, self.lang) {
+        match start(self, &path) {
             Ok(child) => {
                 self.recording = Some(child);
                 self.show_message(Message::new("Video hazırlanıyor…", "Making the video…"));
@@ -594,6 +606,7 @@ impl Studio {
             Err(_) => false,
         };
         self.recording = None;
+        film::clean_up();
         self.show_message(if done {
             Message::new("Video hazır.", "The video is ready.")
         } else {

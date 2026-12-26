@@ -709,7 +709,12 @@ impl Scene {
         for o in &mut s.objects {
             match &o.shape {
                 Shape::Wing(p) => p.check()?,
-                Shape::Rocket(p) => p.check().map_err(|e| format!("rocket: {}", crate::rocket::explain(e)))?,
+                Shape::Rocket(p) => {
+                    p.check().map_err(|e| format!("rocket: {}", crate::rocket::explain(e)))?;
+                    if !p.launch.is_sound() {
+                        return Err("rocket: the motor or the launch has an impossible number".into());
+                    }
+                }
                 _ => {}
             }
             o.keys.sort_by(|a, b| a.t.total_cmp(&b.t));

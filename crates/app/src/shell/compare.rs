@@ -95,6 +95,7 @@ impl Studio {
         {
             return self.show_message(why.message());
         }
+        self.engine.go_live();
         self.note_setup();
         self.history.set_beside(design);
     }

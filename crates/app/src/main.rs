@@ -42,7 +42,8 @@ fn run() -> Result<(), String> {
         Err(e) if options.shot.is_none() => ((presets::get("wing").ok_or("default preset missing")?, Default::default()), Some(e)),
         Err(e) => return Err(e.text(Lang::English).into()),
     };
-    let scene = Arc::new(scene);
+    // The scene of a recording is known by its address.
+    let scene = extras.tape.as_ref().map_or_else(|| Arc::new(scene), |t| t.about.scene.clone());
     let mut cards = gpu::Cards::new(&options.gpu, options.plain);
     let hidden = options.film.is_some() || options.shot.is_some();
     if hidden {

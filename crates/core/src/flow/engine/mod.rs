@@ -8,8 +8,10 @@ mod frame;
 mod loads;
 mod rotors;
 mod second;
+mod tape;
 mod trust;
 
+pub use tape::{Cost, Deck, Playing, Progress, Taking};
 pub use trust::{LiftTrust, RELIABLE_CELLS_PER_DIAMETER};
 
 use crate::{
@@ -57,6 +59,7 @@ pub(crate) const DRAG_COLOR: [f32; 3] = [0.86, 0.56, 0.24];
 pub(crate) const THRUST_COLOR: [f32; 3] = [0.52, 0.82, 0.52];
 
 /// The air of a scene and the size and speed of the real thing.
+#[derive(PartialEq)]
 pub struct Conditions {
     pub(crate) alpha: f32,
     pub(crate) beta: f32,
@@ -195,6 +198,12 @@ pub struct Engine {
     seen_playhead: f32,
     /// Set by the device at once, for both flows.
     gone: Arc<AtomicBool>,
+    /// Whether the picture shows the flow, one being recorded or a recording.
+    pub deck: Deck,
+    /// A moment of the recording is to be taken with the next picture.
+    shot_due: bool,
+    /// The box for the next tunnel, that of a recording.
+    given_box: Option<Domain>,
     /// Pictures drawn so far.
     pub draws: u64,
 
@@ -353,6 +362,9 @@ impl Engine {
             friction_end: None,
             seen_playhead: 0.0,
             gone,
+            deck: Deck::Live,
+            shot_due: false,
+            given_box: None,
             draws: 0,
             builder: Builder::spawn(dev.clone(), queue.clone()),
             in_flight: None,
@@ -395,6 +407,7 @@ impl Engine {
                 self.waiting = None;
             }
             GpuEvent::OutOfMemory => {
+                self.drop_deck();
                 // Buffers are missing now, so the solver cannot go on. Fewer cells build a new one.
                 self.sim = None;
                 self.out_of_memory = true;
@@ -429,6 +442,7 @@ impl Engine {
 
     /// Restart from uniform flow.
     pub fn reset(&mut self) {
+        self.restart_tape();
         if let Some(sim) = &mut self.sim {
             sim.reset();
         }

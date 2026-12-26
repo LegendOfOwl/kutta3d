@@ -2,7 +2,7 @@
 //! and nothing can be late.
 
 use k3d_aero::{
-    rocket::{FAST, MAX_ANGLE, MAX_MACH, Nose, Problem, Rocket, State, Verdict},
+    rocket::{FAST, Flight, Grounded, Launch, MAX_ANGLE, MAX_MACH, Moment, Motor, Nose, ONE_CALIBRE, Problem, Rocket, SUBSONIC, SUPERSONIC, State, Verdict, allowance},
     rotor::Air,
 };
 use k3d_geom::{
@@ -29,6 +29,8 @@ pub struct RocketReport {
     /// Between the axis and the wind, degrees.
     pub angle: f64,
     pub state: Result<State, Problem>,
+    pub start: Launch,
+    pub motor: Motor,
 }
 
 impl RocketReport {
@@ -47,6 +49,8 @@ impl RocketReport {
             metres,
             angle: f64::from(axis.x.clamp(-1.0, 1.0)).acos().to_degrees(),
             state: rocket.at(speed, &Air::default()),
+            start: p.launch(metres),
+            motor: p.launch.motor(),
         })
     }
 
@@ -95,12 +99,35 @@ impl RocketReport {
     pub fn drag_over_speed(&self) -> Vec<[f64; 4]> {
         const N: usize = 40;
         let air = Air::default();
-        let fastest = MAX_MACH * air.sound * 0.9999;
+        // As far as slow flight goes, or well beyond the present speed.
+        let now = self.state.as_ref().map_or(0.0, |s| s.mach);
+        let fastest = SUBSONIC.max(1.25 * now).min(MAX_MACH) * air.sound * 0.9999;
         let speeds = (0..=N).map(|i| SLOWEST + (fastest - SLOWEST) * i as f64 / N as f64);
         speeds
             .filter_map(|v| self.rocket.at(v, &air).ok().map(|s| (v, s.drag)))
             .map(|(v, d)| [v, d.friction(), d.total() - d.base, d.total()])
             .collect()
+    }
+
+    /// Mach number, friction, that and the pressure on nose and tail cone, that and the fins, all of the drag. At sea level.
+    pub fn drag_over_mach(&self, fastest: f64) -> Vec<[f64; 5]> {
+        const N: usize = 100;
+        let air = Air::default();
+        (1..=N)
+            // Slower than this the friction grows without a meaning for a flight.
+            .filter_map(|i| self.rocket.at((0.05 + (fastest - 0.05) * i as f64 / N as f64) * air.sound, &air).ok())
+            .map(|s| {
+                let d = s.drag;
+                let along = [d.friction(), d.nose + d.tail, d.fins, d.base];
+                let sums = [1, 2, 3, 4].map(|n| along[..n].iter().sum());
+                [s.mach, sums[0], sums[1], sums[2], sums[3]]
+            })
+            .collect()
+    }
+
+    /// Up to the highest point, with its motor. Takes about a hundredth of a second.
+    pub fn launch(&self) -> Result<Flight, Grounded> {
+        self.rocket.launch(&self.start, &self.motor)
     }
 
     /// Angle and margin in calibres.
@@ -118,7 +145,99 @@ impl RocketReport {
     }
 }
 
+/// The margin that is needed at a Mach number, calibres.
+fn needed(mach: f64) -> f64 {
+    ONE_CALIBRE + allowance(mach)
+}
+
+/// The moment after the rail at which the margin has the least in reserve.
+fn weakest(f: &Flight) -> Moment {
+    let flying = f.path.iter().filter(|m| m.time >= f.departure.time && m.mach > 0.1);
+    let reserve = |m: &Moment| m.margin - needed(m.mach);
+    *flying.min_by(|a, b| reserve(a).total_cmp(&reserve(b))).unwrap_or(&f.departure)
+}
+
+/// Of a whole flight: the worst that it meets after the rail. Turning into the wind is no matter here, there is none.
+pub fn steadiness(f: &Flight) -> Verdict {
+    let m = weakest(f);
+    match Verdict::of(f.least_margin.margin, f.least_margin.mach) {
+        Verdict::Unstable => Verdict::Unstable,
+        _ if m.margin < needed(m.mach) => Verdict::Marginal,
+        _ => Verdict::Stable,
+    }
+}
+
+/// Speed at the end of the rail from which fins hold a rocket against a light wind, m/s: the usual rule of 50 feet per second.
+pub const HOLDS: f64 = 15.0;
+
 // ---- in words ----
+
+pub fn grounded_text(g: Grounded, r: &RocketReport, l: Lang) -> String {
+    match g {
+        Grounded::Rocket(p) => problem_text(p, l),
+        Grounded::TooHeavy => l.t("Motor roketi kaldıramıyor: itki ağırlıktan küçük.", "The motor cannot lift the rocket: its thrust is less than the weight.").into(),
+        Grounded::Motor => {
+            let [d, long, body, all] = [r.motor.diameter, r.motor.length, r.rocket.diameter, r.rocket.length].map(|v| 1000.0 * v);
+            match l {
+                Lang::Turkish => format!("Motor ({d:.0} × {long:.0} mm) gövdeye ({body:.0} × {all:.0} mm) sığmıyor. Daha küçük bir motor seçin ya da roketi büyütün."),
+                Lang::English => format!("The motor ({d:.0} × {long:.0} mm) does not fit into the body ({body:.0} × {all:.0} mm). Choose a smaller one or enlarge the rocket."),
+            }
+        }
+    }
+}
+
+/// What to know about a flight, the gravest first; true: a danger, false: a remark.
+pub fn flight_notes(r: &RocketReport, f: &Flight, l: Lang) -> Vec<(bool, String)> {
+    let mut out = vec![];
+    let mut say = |danger: bool, tr: String, en: String| out.push((danger, l.digits(if l == Lang::Turkish { tr } else { en })));
+    let least = f.least_margin;
+    if r.is_balanced() {
+        match steadiness(f) {
+            Verdict::Unstable => say(
+                true,
+                format!("Uçarken kararsız: marj Mach {:.2} hızda {:.1} kalibre. Roket takla atar, bu yükseklik gerçekleşmez.", least.mach, least.margin),
+                format!("Unstable in flight: the margin is {1:.1} calibres at Mach {0:.2}. The rocket tumbles and never gets this high.", least.mach, least.margin),
+            ),
+            Verdict::Marginal => {
+                let m = weakest(f);
+                say(
+                    true,
+                    format!("Pay az: Mach {:.2} hızda marj {:.1} kalibre, orada en az {:.1} gerekir. Kanatçıkları büyütün ya da burna ağırlık ekleyin.", m.mach, m.margin, needed(m.mach)),
+                    format!("Little in reserve: at Mach {:.2} the margin is {:.1} calibres, and there it takes at least {:.1}. Enlarge the fins or add weight to the nose.", m.mach, m.margin, needed(m.mach)),
+                );
+            }
+            _ => {}
+        }
+    }
+    if f.departure.speed < HOLDS {
+        say(
+            true,
+            format!("Rampadan {:.0} m/s ile çıkıyor. {HOLDS:.0} m/s altında kanatçıklar tutmaz, rüzgâr roketi yatırır. Rampayı uzatın ya da itkiyi artırın.", f.departure.speed),
+            format!("It leaves the rail at {:.0} m/s. Below {HOLDS:.0} m/s the fins do not hold and wind tips it over. Use a longer rail or more thrust.", f.departure.speed),
+        );
+    }
+    let exhaust = r.motor.impulse() / r.motor.propellant.max(1e-9);
+    if !(500.0..=2800.0).contains(&exhaust) {
+        say(
+            true,
+            format!("Yakıtın her kilosu {exhaust:.0} Ns veriyor; katı yakıtlı motorlarda 800-2500 arasıdır. Toplam itkiyi ya da yakıtı denetleyin."),
+            format!("Every kilogram of propellant gives {exhaust:.0} Ns; solid motors give 800 to 2500. Check the impulse or the propellant."),
+        );
+    }
+    if f.beyond {
+        say(true, format!("Mach {MAX_MACH:.0} aşılıyor: oradan sonra sürükleme katsayısı sabit sayılır."), format!("It passes Mach {MAX_MACH:.0}; from there on the drag coefficient is taken as constant."));
+    } else if f.fastest.mach > 2.5 {
+        say(false, "Bu hızda burun ve kanatçık kenarları çok ısınır; dayanıklılık hesaba katılmaz.".into(), "At this speed the nose and the edges of the fins get very hot; strength is not looked at.".into());
+    }
+    if (SUBSONIC..SUPERSONIC + 0.1).contains(&f.fastest.mach) {
+        say(
+            false,
+            "En yüksek hız ses hızı çevresinde kalıyor: sürüklemenin en belirsiz olduğu yer.".into(),
+            "The top speed stays around the speed of sound, where the drag is the least certain.".into(),
+        );
+    }
+    out
+}
 
 /// A few words that tell one rocket from another.
 pub(crate) fn describe(p: &RocketParams, l: Lang) -> String {
@@ -167,7 +286,12 @@ pub fn warnings(r: &RocketReport, scene: &Scene, l: Lang) -> Vec<String> {
     if !r.is_balanced() {
         out.push(l.t("Ağırlık merkezi roketin dışında, bu yüzden marj yazılmıyor. Soldan düzeltin.", "The centre of gravity lies outside the rocket, so no margin is given. Correct it on the left.").into());
     }
-    if r.state.as_ref().is_ok_and(|s| s.mach > FAST) {
+    if r.state.as_ref().is_ok_and(|s| s.mach > SUBSONIC) {
+        out.push(l.t(
+            "Ses hızına yakın: şoklar başlar, sürükleme hızla artar ve en belirsiz yerindedir. Gerçek marj 1 kalibre kadar daha küçük olabilir. Tünelin akışında şok yoktur.",
+            "Near the speed of sound: shocks appear, the drag grows fast and is the least certain here. The real margin can be a calibre smaller. The flow of the tunnel has no shocks.",
+        ).into());
+    } else if r.state.as_ref().is_ok_and(|s| s.mach > FAST) {
         out.push(l.digits(match l {
             Lang::Turkish => format!("Mach {FAST} üstünde gerçek marj daha küçük olabilir: NASA'nın Arcas ölçümünde Mach 0.8'de 1.2 kalibreye kadar. Hüküm bu yüzden daha çok pay ister."),
             Lang::English => format!("Above Mach {FAST} the real margin can be smaller: by up to 1.2 calibres at Mach 0.8 in NASA's Arcas test. The verdict therefore asks for more."),
@@ -239,7 +363,10 @@ mod tests {
     fn too_fast_or_impossible_gives_no_number() {
         let (mut scene, [length, _]) = preset();
         let r = RocketReport::of(&scene, length, 290.0, 0.0, 0.0).unwrap();
-        assert!(matches!(r.state, Err(Problem::TooFast(m)) if (0.84..0.87).contains(&m)));
+        assert!(r.state.as_ref().is_ok_and(|s| (0.84..0.87).contains(&s.mach)) && warnings(&r, &scene, Lang::English).len() == 1);
+        assert!(r.drag_over_speed().last().unwrap()[0] > 350.0);
+        let r = RocketReport::of(&scene, length, 1800.0, 0.0, 0.0).unwrap();
+        assert!(matches!(r.state, Err(Problem::TooFast(m)) if (5.2..5.4).contains(&m)));
         assert!(r.margin().is_none() && r.centre().is_none() && r.drag_newtons().is_none() && r.lift_at(1.0).is_none());
         // Its drag at lower speeds is known all the same.
         assert_eq!(r.drag_over_speed().len(), 41);
@@ -264,6 +391,36 @@ mod tests {
         assert!(cn == 1.0 && (x.unwrap() - 0.75).abs() < 1e-6);
         let mean = glam::vec4(0.05, 0.4, -0.01, 0.0);
         assert!(flow_values(mean, 0.0).1.is_none());
+    }
+
+    #[test]
+    fn the_preset_goes_up_and_stays_steady() {
+        let (mut scene, [length, speed]) = preset();
+        let of = |scene: &Scene| RocketReport::of(scene, length, speed, 4.0, 0.0).unwrap();
+        let r = of(&scene);
+        let begin = std::time::Instant::now();
+        let f = r.launch().unwrap();
+        println!("{} m, {} m/s, rail {} m/s, margins {} {}, {:?}", f.top.height, f.fastest.speed, f.departure.speed, f.departure.margin, f.least_margin.margin, begin.elapsed());
+        assert!((300.0..700.0).contains(&f.top.height) && steadiness(&f) == Verdict::Stable && f.departure.speed > HOLDS);
+        assert!(flight_notes(&r, &f, Lang::Turkish).is_empty());
+        // With the full motor the centre of gravity lies further back.
+        assert!(f.path[0].margin < f.top.margin && f.path[0].mass > f.top.mass);
+        let all = r.drag_over_mach(2.0);
+        assert!(all.len() == 100 && all.iter().all(|p| p.windows(2).skip(1).all(|w| w[0] <= w[1])));
+        let Shape::Rocket(p) = &mut scene.objects[0].shape else { panic!() };
+        (p.launch.rail, p.cg) = (0.3, 0.72);
+        let r = of(&scene);
+        let notes = flight_notes(&r, &r.launch().unwrap(), Lang::English);
+        assert!(notes.len() == 2 && notes.iter().all(|n| n.0), "{notes:?}");
+        let Shape::Rocket(p) = &mut scene.objects[0].shape else { panic!() };
+        p.launch.motor_diameter = 0.1;
+        assert_eq!(of(&scene).launch().err(), Some(Grounded::Motor));
+        let Shape::Rocket(p) = &mut scene.objects[0].shape else { panic!() };
+        (p.launch.motor_diameter, p.mass) = (0.03, 50.0);
+        assert_eq!(of(&scene).launch().err(), Some(Grounded::TooHeavy));
+        for g in [Grounded::Motor, Grounded::TooHeavy, Grounded::Rocket(Problem::Size)] {
+            assert!(grounded_text(g, &r, Lang::Turkish) != grounded_text(g, &r, Lang::English));
+        }
     }
 
     #[test]

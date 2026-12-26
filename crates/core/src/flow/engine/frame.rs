@@ -1,7 +1,7 @@
 //! One frame: move the model, advance the flow, draw the picture.
 
 use super::{
-    DRAG_COLOR, Engine, LIFT_COLOR, MAX_WALL_SPEED, NEW_BOX_DELAY, THRUST_COLOR,
+    DRAG_COLOR, Deck, Engine, LIFT_COLOR, MAX_WALL_SPEED, NEW_BOX_DELAY, THRUST_COLOR,
     loads::Batch,
     trust::{catch_fits, laminar_fits, shear_fits, solved_re},
 };
@@ -29,6 +29,8 @@ pub(super) struct Picture {
     /// None while they are hidden: the averages behind them go on changing for a moment.
     arrows: Option<Vec<Arrow>>,
     lattice: u64,
+    /// Second of a recording.
+    at: Option<f32>,
     params: SimParams,
     drops: DropMotion,
     size: (u32, u32),
@@ -42,17 +44,30 @@ impl Engine {
             self.ran_last_frame = false;
             return;
         }
+        if let Deck::Playing(_) = &self.deck {
+            self.ran_last_frame = false;
+            return self.play(frame_ms, selected);
+        }
         // Without its rotor the flow would begin as another one.
         let steps = if self.waits_for_rotors() { 0 } else { steps };
         self.set_pace();
         self.update_solver_params();
         self.read_loads(frame_ms);
-        self.ran_last_frame = steps > 0;
         // Reading results is where a lost device shows first; encoding on it would panic.
         self.take_gpu_events();
         if self.gone.load(Ordering::Relaxed) {
             return;
         }
+        let mut shot = false;
+        let steps = match &self.deck {
+            Deck::Taking(_) => {
+                let Some((steps, due)) = self.taking_steps() else { return };
+                shot = due;
+                steps
+            }
+            _ => steps,
+        };
+        self.ran_last_frame = steps > 0;
         self.advance_animation(steps);
         self.turn_blades(steps);
         self.place_model();
@@ -63,11 +78,12 @@ impl Engine {
         let picture = self.describe_picture(selected);
         if steps > 0 || self.lead != self.shown_lead || self.picture != picture {
             self.picture = picture;
-            self.submit(steps, selected);
+            self.shot_due = shot;
+            self.submit(steps, selected, true);
         }
     }
 
-    fn describe_picture(&self, selected: Option<usize>) -> Option<Picture> {
+    pub(super) fn describe_picture(&self, selected: Option<usize>) -> Option<Picture> {
         Some(Picture {
             camera: self.camera,
             view: self.view.clone(),
@@ -76,6 +92,7 @@ impl Engine {
             selected,
             arrows: self.view.arrows.show.then(|| self.force_arrows()),
             lattice: self.lattice.version,
+            at: if let Deck::Playing(p) = &self.deck { Some(p.at) } else { None },
             params: self.sim.as_ref()?.params(),
             drops: self.drop_motion(),
             size: self.render.size(),
@@ -187,7 +204,8 @@ impl Engine {
         self.last_world.clone_from(&self.world);
     }
 
-    fn submit(&mut self, steps: u32, selected: Option<usize>) {
+    /// `solve`: with the solver, whose cells follow the walls even without a step.
+    pub(super) fn submit(&mut self, steps: u32, selected: Option<usize>, solve: bool) {
         let arrows = self.force_arrows();
         let spinners = self.spinners();
         let drops = self.drop_motion();
@@ -199,9 +217,9 @@ impl Engine {
         let moved = (steps as f32 + self.lead - self.shown_lead).max(0.0);
         self.shown_lead = self.lead;
         // Two pictures of half the width: half of the points in each for the same density and cost.
-        let mut thinned = None;
+        let mut thinned = self.recorded_view();
         if self.is_paired() {
-            let view = thinned.insert(self.view.clone());
+            let view = thinned.get_or_insert_with(|| self.view.clone());
             view.dye.grains /= 2;
             view.smoke.particles /= 2;
         }
@@ -209,10 +227,14 @@ impl Engine {
             thinned.get_or_insert_with(|| self.view.clone()).drops.on = false;
         }
         let Some(sim) = self.sim.as_mut() else { return };
-        sim.set_transforms(&still, &walls, self.teleport || steps == 0);
-        self.teleport = false;
+        if solve {
+            sim.set_transforms(&still, &walls, self.teleport || steps == 0);
+            self.teleport = false;
+        }
         let mut encoder = self.dev.create_command_encoder(&Default::default());
-        sim.encode(&mut encoder, steps);
+        if solve {
+            sim.encode(&mut encoder, steps);
+        }
         self.render.render(
             &mut encoder,
             &Frame {
@@ -230,13 +252,16 @@ impl Engine {
                 spinners: &spinners,
             },
         );
+        let done = sim.steps_done();
+        if std::mem::take(&mut self.shot_due) {
+            self.take_shot(&mut encoder, done);
+        }
         self.queue.submit([encoder.finish()]);
-        sim.after_submit();
         self.draws += 1;
         if steps > 0 {
             self.flowed_at = Some(Instant::now());
             self.flow_time += f64::from(passages);
-            self.batches.push_back(Batch { last_step: sim.steps_done(), time: self.flow_time, steps });
+            self.batches.push_back(Batch { last_step: done, time: self.flow_time, steps });
             // Results can get lost when the reader falls behind.
             if self.batches.len() > 128 {
                 self.batches.pop_front();
@@ -244,7 +269,7 @@ impl Engine {
         }
     }
 
-    fn place_lattice(&mut self) {
+    pub(super) fn place_lattice(&mut self) {
         let chord = self.chord();
         let seen = Seen {
             scene: &self.scene,
@@ -329,7 +354,7 @@ impl Engine {
     }
 
     /// Whether the flow sees this part.
-    fn is_wall(&self, part: usize) -> bool {
+    pub(super) fn is_wall(&self, part: usize) -> bool {
         self.parts.get(part).and_then(|p| self.scene.objects.get(p.object)).is_some_and(|o| o.shape.is_solid())
     }
 

@@ -9,10 +9,12 @@ workspace = true
 
 [dependencies]
 k3d-aero.workspace = true
+k3d-gas.workspace = true
 k3d-geom.workspace = true
 k3d-sim.workspace = true
 k3d-render.workspace = true
 glam.workspace = true
+bytemuck.workspace = true
 image.workspace = true
 pollster.workspace = true
 serde.workspace = true

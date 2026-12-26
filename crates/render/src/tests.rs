@@ -6,6 +6,9 @@ pub(crate) fn domain() -> Domain {
     Domain { n: [320, 120, 100], dx: 0.02, origin: vec3(-1.5, -1.2, 0.01), symmetric: true, ground: false, ref_len: 1.0 }
 }
 
+/// The first of five cells that count as near a wall.
+pub(crate) const WALL: u64 = 1000;
+
 pub(crate) struct Gpu {
     pub dev: Device,
     pub q: Queue,
@@ -25,7 +28,7 @@ impl Gpu {
     /// Bind a uniform wind without any body.
     pub fn blow(&self, r: &mut Renderer, d: Domain) {
         let size = Extent3d { width: d.n[0], height: d.n[1], depth_or_array_layers: d.n[2] };
-        let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+        let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING | TextureUsages::COPY_DST;
         let wind = self.dev.create_texture(&TextureDescriptor {
             label: None,
             size,
@@ -46,6 +49,8 @@ impl Gpu {
         let geo = self.dev.create_buffer(&BufferDescriptor { label: None, size: 4 * cells as u64, usage, mapped_at_creation: false });
         // 8.0 as a half float: far from any wall.
         self.q.write_buffer(&geo, 0, bytemuck::cast_slice(&vec![0x4800u32; cells]));
+        // Two cells off a wall, somewhere.
+        self.q.write_buffer(&geo, 4 * WALL, bytemuck::cast_slice(&[0x4000u32; 5]));
         r.bind_fields(&Fields { domain: d, macro_view: &wind.create_view(&Default::default()), derived_view: &still, geo: &geo, shear: None });
 
     }

@@ -43,6 +43,25 @@ pub fn top(app: &mut Studio, ui: &mut Ui) {
     });
 }
 
+/// Without what belongs to the tunnel.
+pub fn small(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    ui.horizontal_centered(|ui| {
+        let place = ui.scope(name).response.interact(Sense::click()).on_hover_text(l.t("Başlangıç ekranı", "Start screen")).on_hover_cursor(CursorIcon::PointingHand);
+        theme::mark(ui, "logo", place.rect);
+        if place.clicked() {
+            app.panels.start = true;
+        }
+        ui.add_space(4.0);
+        theme::menu(ui, areas::subject_name(app), "subject menu", |ui| subject_menu(app, ui));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if theme::button(ui, l.t("English", "Türkçe")).clicked() {
+                app.set_language(l.other());
+            }
+        });
+    });
+}
+
 /// The logo and the name beside it.
 pub fn name(ui: &mut Ui) {
     logo(ui);
@@ -53,14 +72,14 @@ pub fn name(ui: &mut Ui) {
 fn subject_menu(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
     ui.set_min_width(220.0);
-    let current = app.scene().name.clone();
+    let current = if app.panels.shock { String::new() } else { app.scene().name.clone() };
     for start in areas::starts(l) {
         theme::caption(ui, start.name);
         ui.horizontal_wrapped(|ui| {
             ui.set_max_width(260.0);
             for name in start.scenes {
-                if theme::toggle(ui, *name == current, l.name(name)).clicked() {
-                    app.open_preset(name);
+                if theme::toggle(ui, *name == current || areas::shock_is_current(app, name), l.name(name)).clicked() {
+                    areas::open(app, name);
                     ui.close();
                 }
             }

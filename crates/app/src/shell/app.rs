@@ -22,7 +22,7 @@ use crate::{
 use k3d_core::{
     analysis::{readout::Readout, wing::Analysis},
     flow::{
-        engine::{Engine, SWEEP_WANDER},
+        engine::{Deck, Engine, SWEEP_WANDER},
         metrics, pair,
         tuning::{Tuner, Verdict},
     },
@@ -69,6 +69,8 @@ pub enum Plot {
 pub struct Panels {
     /// The screen on which one chooses what to look at, in place of everything else.
     pub start: bool,
+    /// The page about shocks, in place of the tunnel.
+    pub shock: bool,
     pub left: bool,
     pub right: bool,
     pub timeline: bool,
@@ -161,6 +163,7 @@ pub struct Studio {
     pub readout: Readout,
     pub analysis_page: Page,
     pub sweep_page: areas::SweepPage,
+    pub shock_page: areas::ShockPage,
     pub flight_page: areas::FlightPage,
     pub capture: Capture,
     pub camera_path: CameraPath,
@@ -174,6 +177,7 @@ pub struct Studio {
     pub welcome: bool,
     /// A video being rendered by a second copy of the program.
     pub recording: Option<std::process::Child>,
+    pub tape: panels::tape::TapePage,
     /// Keys pressed this frame that no text field wants.
     pub pressed_keys: Vec<(Key, Modifiers)>,
     script: Option<Script>,
@@ -258,6 +262,7 @@ impl Studio {
             gizmo_drag: None,
             playback: Playback { running: true, auto_steps: true, fixed_steps: 6, single_step: false },
             panels: Panels {
+                shock: options.open == "shock",
                 start,
                 left: true,
                 right: true,
@@ -300,6 +305,7 @@ impl Studio {
             readout: Readout::default(),
             analysis_page: extras.analysis.unwrap_or_default(),
             sweep_page: Default::default(),
+            shock_page: Default::default(),
             flight_page: Default::default(),
             capture: Capture::default(),
             camera_path,
@@ -308,6 +314,7 @@ impl Studio {
             driven_setup: false,
             welcome,
             recording: None,
+            tape: Default::default(),
             pressed_keys: vec![],
             script,
             render_state,
@@ -320,6 +327,9 @@ impl Studio {
             maximized: settings.maximized,
         };
         studio.select(areas::first_object(studio.scene()));
+        if let Some(tape) = extras.tape {
+            studio.take_tape(tape);
+        }
         if options.open == "section" {
             studio.open_section_editor(Section::Root);
         }
@@ -515,6 +525,10 @@ impl Studio {
             // Both flows have fewer cells for now.
             self.tuner = None;
         }
+        if !self.engine.is_live() {
+            // The grid of a recording says nothing about the live one.
+            self.tuner = None;
+        }
         let Some(tuner) = &mut self.tuner else { return };
         let engine = &mut self.engine;
         if self.chosen_cells.is_some() || engine.tunnel.million_cells != tuner.choice.million_cells {
@@ -577,7 +591,7 @@ impl Studio {
     }
 
     fn steps_this_frame(&mut self) -> u32 {
-        if self.panels.start {
+        if self.panels.start || self.panels.shock {
             // Nobody sees it.
             0
         } else if std::mem::take(&mut self.playback.single_step) {
@@ -595,14 +609,19 @@ impl Studio {
     fn schedule_repaint(&self, ctx: &Context, steps: u32) {
         let sleep = self.script.as_ref().map(|s| s.sleep_time());
         let building = self.engine.is_building() || self.compare.as_ref().is_some_and(|c| !c.running);
-        if steps > 0 || building || sleep == Some(None) {
+        let taped = match &self.engine.deck {
+            Deck::Live => false,
+            Deck::Taking(_) => true,
+            Deck::Playing(p) => p.running,
+        };
+        if steps > 0 && self.engine.is_live() || building || taped || sleep == Some(None) {
             ctx.request_repaint();
             return;
         }
         if let Some(Some(time)) = sleep {
             ctx.request_repaint_after(time);
         }
-        if self.is_importing() || self.engine.has_plans() || self.capture.is_busy() || self.recording.is_some() || self.analysis.is_busy() || self.sweep_page.is_busy() || self.flight_page.is_busy() || self.engine.rotors.is_busy() || self.compare.as_ref().is_some_and(|c| c.analysis.is_busy() || c.pair.engine.has_plans()) || self.readout.is_waiting() || self.remote.is_active() {
+        if self.is_importing() || self.engine.has_plans() || self.capture.is_busy() || self.recording.is_some() || self.tape.is_busy() || self.analysis.is_busy() || self.sweep_page.is_busy() || self.flight_page.is_busy() || self.engine.rotors.is_busy() || self.compare.as_ref().is_some_and(|c| c.analysis.is_busy() || c.pair.engine.has_plans()) || self.readout.is_waiting() || self.remote.is_active() {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
         if let Some((_, since)) = &self.toast {
@@ -661,6 +680,7 @@ impl eframe::App for Studio {
         }
         let filming = panels::camera::follow_path(self);
         self.check_recording();
+        self.check_tape();
         // Until B is there for the first time A goes on; then both start anew together.
         let ready = self.compare.as_ref().is_none_or(|c| c.running || c.pair.engine.sim.is_none());
         let steps = if ready { self.steps_this_frame() } else { 0 };
@@ -688,6 +708,10 @@ impl eframe::App for Studio {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         if self.panels.start {
             panels::start::show(self, ui);
+            return panels::dialogs::show(self, ui.ctx());
+        }
+        if self.panels.shock {
+            areas::show_shock(self, ui);
             return panels::dialogs::show(self, ui.ctx());
         }
         if !self.panels.hidden {

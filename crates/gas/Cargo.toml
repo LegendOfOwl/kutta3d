@@ -1,0 +1,17 @@
+[package]
+name = "k3d-gas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+rayon.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+k3d-aero.workspace = true
+k3d-sim.workspace = true

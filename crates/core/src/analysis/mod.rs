@@ -12,4 +12,5 @@ pub(crate) mod origin;
 pub mod readout;
 pub mod rocket;
 pub mod rotor;
+pub mod supersonic;
 pub mod wing;

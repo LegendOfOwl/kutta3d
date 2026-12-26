@@ -9,12 +9,17 @@
 
 mod rocket;
 mod rotor;
+mod shock;
 mod wing;
 
 /// A handle on a wing that the mouse holds. The window keeps it from one frame to the next.
 pub use wing::stations::StationDrag;
 /// What the page that changes one measure of the wing is asked for, and its answers.
 pub use wing::sweep::SweepPage;
+/// Faster than sound, in place of the tunnel.
+pub use shock::{ShockPage, is_busy as shock_is_busy, is_current as shock_is_current, show as show_shock};
+/// Put the motor of a file into the rocket of the scene.
+pub use rocket::flight::take_motor;
 /// Likewise the page about flying.
 pub use wing::flight::FlightPage;
 
@@ -89,7 +94,7 @@ fn start_of(subject: Subject, l: Lang) -> Start {
         },
         Subject::Rocket => Start {
             name: l.t("Roket", "Rockets"),
-            about: l.t("Kararlı mı, basınç merkezi nerede", "Is it stable, where is the centre of pressure"),
+            about: l.t("Kararlı mı, ne kadar yükselir", "Is it stable, how high does it go"),
             picture: include_bytes!("../../assets/start/rocket.jpg"),
             scenes: &["rocket"],
         },
@@ -102,13 +107,33 @@ fn start_of(subject: Subject, l: Lang) -> Start {
     }
 }
 
+fn shocks(l: Lang) -> Start {
+    Start {
+        name: l.t("Süpersonik", "Supersonic"),
+        about: l.t("Şok dalgaları: koni, küre, roket burnu", "Shock waves: cone, sphere, rocket nose"),
+        picture: include_bytes!("../../assets/start/shock.jpg"),
+        scenes: &shock::SCENES,
+    }
+}
+
 /// What one can begin with.
-pub fn starts(l: Lang) -> [Start; 4] {
-    Subject::ALL.map(|s| start_of(s, l))
+pub fn starts(l: Lang) -> [Start; 5] {
+    let [a, b, c, d] = Subject::ALL.map(|s| start_of(s, l));
+    [a, b, c, shocks(l), d]
+}
+
+/// One of the scenes of a `Start`.
+pub fn open(app: &mut Studio, name: &str) {
+    if !shock::open(app, name) {
+        app.open_preset(name);
+    }
 }
 
 /// What the scene is about, in the bar at the top.
 pub fn subject_name(app: &Studio) -> &'static str {
+    if app.panels.shock {
+        return shocks(app.lang).name;
+    }
     let subject = match Subject::of(app.scene()) {
         // Its blades are walls like those of any body, but nobody would look for it there.
         Subject::Body if has_windmill(app) => Subject::Rotor,
@@ -363,10 +388,14 @@ pub fn hint(app: &Studio) -> Option<&str> {
 /// The pages of the window that have something to say about this scene; at least one.
 pub fn pages(app: &Studio) -> Vec<(Page, &'static str)> {
     let mut pages = vec![];
-    if Subject::of(app.scene()) != Subject::Rotor {
-        pages.extend(wing::analysis::pages(app.lang));
-        if Subject::of(app.scene()) == Subject::Wing {
-            pages.extend([wing::flight::page(app.lang), wing::sweep::page(app.lang)]);
+    match Subject::of(app.scene()) {
+        Subject::Rotor => {}
+        Subject::Rocket => pages.push(rocket::flight::page(app.lang)),
+        subject => {
+            pages.extend(wing::analysis::pages(app.lang));
+            if subject == Subject::Wing {
+                pages.extend([wing::flight::page(app.lang), wing::sweep::page(app.lang)]);
+            }
         }
     }
     if app.scene().main_rotor().is_some() {
@@ -380,6 +409,7 @@ pub fn page_settings(app: &mut Studio, ui: &mut Ui) {
     match app.analysis_page {
         Page::Rotor => rotor::page::settings(app, ui),
         Page::Measures => wing::sweep::compare(app, ui),
+        Page::Flight if Subject::of(app.scene()) == Subject::Rocket => rocket::flight::settings(app, ui),
         Page::Flight => wing::flight::settings(app, ui),
         Page::Wing | Page::Section | Page::Span | Page::Stability => wing::analysis::settings(app, ui),
     }
@@ -390,8 +420,8 @@ pub fn page(app: &mut Studio, ui: &mut Ui) {
     match app.analysis_page {
         Page::Rotor => rotor::page::show(app, ui),
         Page::Measures => wing::sweep::show(app, ui),
+        Page::Flight if Subject::of(app.scene()) == Subject::Rocket => rocket::flight::show(app, ui),
         Page::Flight => wing::flight::show(app, ui),
-        _ if app.analysis.report.is_none() && Subject::of(app.scene()) == Subject::Rocket => rocket::page(app, ui),
         Page::Wing | Page::Section | Page::Span | Page::Stability => wing::analysis::show(app, ui),
     }
 }
@@ -401,6 +431,7 @@ pub fn tables(app: &Studio) -> Vec<(Table, &'static str, &'static str)> {
     match app.analysis_page {
         Page::Rotor => rotor::page::tables(app.lang).into(),
         Page::Measures => wing::sweep::tables(app.lang).into(),
+        Page::Flight if Subject::of(app.scene()) == Subject::Rocket => rocket::flight::tables(app.lang).into(),
         Page::Flight => wing::flight::tables(app.lang).into(),
         Page::Wing | Page::Section | Page::Span | Page::Stability => wing::export::tables(app.lang).into(),
     }
@@ -411,6 +442,7 @@ pub fn has_tables(app: &Studio) -> bool {
     match app.analysis_page {
         Page::Rotor => rotor::page::has_tables(app),
         Page::Measures => wing::sweep::has_tables(app),
+        Page::Flight if Subject::of(app.scene()) == Subject::Rocket => rocket::flight::has_tables(app),
         Page::Flight => wing::flight::has_tables(app),
         Page::Wing | Page::Section | Page::Span | Page::Stability => app.analysis.report.is_some(),
     }
@@ -422,6 +454,7 @@ pub fn export(app: &mut Studio, table: Table) {
         Table::RotorCurve | Table::BladeLoads => rotor::page::export(app, table),
         Table::Measures => wing::sweep::export(app),
         Table::Flight => wing::flight::export(app),
+        Table::Launch => rocket::flight::export(app),
         Table::WingPolar | Table::Span | Table::SectionPolars | Table::SectionTexts => wing::export::export(app, table),
     }
 }
@@ -432,9 +465,9 @@ pub fn export_entry(app: &mut Studio, ui: &mut Ui) {
 }
 
 /// For test scripts: name and value.
-pub fn state(app: &Studio) -> [(&'static str, Value); 6] {
+pub fn state(app: &Studio) -> [(&'static str, Value); 8] {
     let [sections, wing] = wing::fields::state(app);
-    [("rotors", rotor::state(app)), ("rocket", rocket::state(app)), ("sections", sections), ("wing", wing), ("measures", wing::sweep::state(app)), ("flight", wing::flight::state(app))]
+    [("rotors", rotor::state(app)), ("rocket", rocket::state(app)), ("launch", rocket::flight::state(app)), ("sections", sections), ("wing", wing), ("measures", wing::sweep::state(app)), ("flight", wing::flight::state(app)), ("supersonic", shock::state(app))]
 }
 
 #[cfg(test)]
@@ -444,13 +477,14 @@ mod tests {
 
     #[test]
     fn every_scene_can_be_chosen_once() {
-        let mut shown: Vec<&str> = starts(Lang::English).iter().flat_map(|s| s.scenes.to_vec()).collect();
+        let mut shown: Vec<&str> = starts(Lang::English).iter().flat_map(|s| s.scenes.to_vec()).filter(|s| !shock::SCENES.contains(s)).collect();
         let mut all = presets::NAMES.to_vec();
         shown.sort_unstable();
         all.sort_unstable();
         assert_eq!(shown, all);
         // The first is of the subject that its card names.
-        for (subject, start) in Subject::ALL.into_iter().zip(starts(Lang::English)) {
+        assert!(image::load_from_memory(shocks(Lang::English).picture).is_ok_and(|i| i.width() == 760));
+        for (subject, start) in Subject::ALL.map(|s| (s, start_of(s, Lang::English))) {
             let scene = presets::get(start.scenes[0]).unwrap();
             assert!(Subject::of(&scene) == subject, "{}", start.name);
             assert!(image::load_from_memory(start.picture).is_ok_and(|i| i.width() == 760));

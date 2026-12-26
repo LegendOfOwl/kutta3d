@@ -255,7 +255,7 @@ fn model<'a>(scene: &'a Scene, playhead: f32, scale: f64, s: &Settings, speeds: 
         span: f64::from(r.span) * scale,
         point: [pivot[0], pivot[1], 0.0],
     };
-    let plane = Airplane { surfaces: parts.iter().map(|p| p.surface.clone()).collect(), reference, mass: None, bodies: bodies::bodies(scene, playhead, scale) };
+    let plane = Airplane { surfaces: parts.iter().map(|p| p.surface.clone()).collect(), reference, mass: None, bodies: bodies::bodies(scene, playhead, scale, middle) };
 
     let mut tables = vec![];
     let mut sections = vec![];
@@ -582,6 +582,28 @@ mod tests {
         let (trim, stability) = r.stability.unwrap().unwrap();
         println!("{:?} {:?}", trim.flight, stability.modes);
         assert!(stability.modes.len() >= 4);
+    }
+
+    /// A body ahead of the wing lifts the nose more the further it is raised: less stability in pitch, and against a wind from the
+    /// side less than the fin alone gives.
+    #[test]
+    fn fuselages_take_stability() {
+        for (name, least, most) in [("sailplane", 2.0, 15.0), ("airliner", 5.0, 40.0)] {
+            let settings = Settings { stability: true, mass: if name == "airliner" { 60.0 } else { 350.0 }, speed: 25.0, chord_m: if name == "airliner" { 1.0 } else { 0.704 }, ..Default::default() };
+            let r = report(name, 3.0, settings).unwrap();
+            let mut bare = r.plane.clone();
+            bare.bodies.clear();
+            let f = Flight { alpha: 3.0, speed: 25.0, ..Default::default() };
+            let chord = r.plane.reference.chord;
+            let [with, without] = [&r.plane, &bare].map(|p| 100.0 * wing::neutral_point(p, &f, &Options::default()).unwrap().0 / chord);
+            let yaw = |p: &Airplane| {
+                let of = |beta: f64| wing::vortex_lattice(p, &[], &Flight { beta, ..f }, &Options::default()).unwrap().coef.cn;
+                (of(1.0) - of(-1.0)) / 2f64.to_radians()
+            };
+            println!("{name}: neutral {:?}; moved forward by {:.1} per cent of the chord; Cn beta {:.4} with, {:.4} without", r.neutral, without - with, yaw(&r.plane), yaw(&bare));
+            assert!((least..most).contains(&(without - with)));
+            assert!(yaw(&r.plane) < yaw(&bare) && yaw(&r.plane) > 0.0);
+        }
     }
 
     /// The ready-made glider at its real size: close to the efficiency of an ellipse, and it glides far.

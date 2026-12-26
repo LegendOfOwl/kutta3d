@@ -106,6 +106,11 @@ impl Lang {
             "wheel RR" => self.t("Arka sağ tekerlek", "Rear right wheel"),
             "wheel RL" => self.t("Arka sol tekerlek", "Rear left wheel"),
             "fin" => self.t("Dikey kuyruk", "Fin"),
+            "shock wedge" => self.t("Kama", "Wedge"),
+            "shock cone" => self.t("Koni", "Cone"),
+            "shock sphere" => self.t("Küre", "Sphere"),
+            "shock rocket" => self.t("Roket burnu", "Rocket nose"),
+            "shock section" => self.t("Kanat kesiti", "Wing section"),
             _ => name,
         }
     }

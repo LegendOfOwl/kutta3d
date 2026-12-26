@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/geom", "crates/aero", "crates/sim", "crates/render", "crates/core", "crates/app"]
+members = ["crates/geom", "crates/aero", "crates/sim", "crates/gas", "crates/render", "crates/core", "crates/app"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 
@@ -11,6 +11,7 @@ license = "MIT"
 k3d-geom = { path = "crates/geom" }
 k3d-aero = { path = "crates/aero" }
 k3d-sim = { path = "crates/sim" }
+k3d-gas = { path = "crates/gas" }
 k3d-render = { path = "crates/render" }
 k3d-core = { path = "crates/core" }
 bytemuck = { version = "1.25.2", features = ["derive"] }

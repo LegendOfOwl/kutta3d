@@ -7,10 +7,11 @@ use crate::{
     },
     flow::{
         builder::Change,
-        engine::{Engine, GpuEvent},
+        engine::{Conditions, Deck, Engine, GpuEvent},
         gpu,
         headless::{advance, pixels, wait_for_build},
         pair::Pair,
+        tape::Tape,
     },
     project::{
         film,
@@ -864,4 +865,155 @@ fn a_lost_card_stops_both_flows() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     assert!(a.lost);
+}
+
+fn play_at(e: &mut Engine, at: f32) -> Vec<u8> {
+    let Deck::Playing(p) = &mut e.deck else { panic!("no recording") };
+    (p.running, p.at) = (false, at);
+    advance(e, 7).unwrap();
+    pixels(e).unwrap()
+}
+
+/// Mean and largest difference of two pictures, of 255.
+fn apart(a: &[u8], b: &[u8]) -> (f32, u8) {
+    let each = || a.iter().zip(b).map(|(a, b)| a.abs_diff(*b));
+    (each().map(f32::from).sum::<f32>() / a.len() as f32, each().max().unwrap_or(0))
+}
+
+/// A recording looks like the flow it was taken of, also between its moments, after a file, and with a moving body.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_recording_shows_the_flow() {
+    for preset in ["wing", "sphere", "flap_demo"] {
+        let mut e = engine(preset, 1);
+        let live = e.view.clone();
+        let cells = e.sim.as_ref().unwrap().domain().cells();
+        e.record(2.0, 3);
+        wait_for_build(&mut e).unwrap();
+        // The pictures of the flow itself while it is recorded, with the second they belong to.
+        let mut seen: Vec<(f32, Vec<u8>)> = vec![];
+        for _ in 0..100_000 {
+            let before = e.tape_progress().map_or(0.0, |p| p.done);
+            advance(&mut e, 1).unwrap();
+            let Some(p) = e.tape_progress() else { break };
+            if p.done > before && seen.len() < 3 && p.done > 0.5 * (seen.len() + 1) as f32 {
+                let Deck::Taking(_) = &e.deck else { break };
+                let exact = e.taking_second().unwrap();
+                seen.push((exact, pixels(&e).unwrap()));
+            }
+        }
+        let Deck::Playing(p) = &e.deck else { panic!("{preset}: nothing recorded") };
+        let tape = p.tape.clone();
+        assert!((tape.seconds() - 2.0).abs() < 0.03 && tape.poses.len() == 61 && tape.loads.len() > 50, "{preset}: {} s, {} loads", tape.seconds(), tape.loads.len());
+        assert!(tape.shots[0].cells.len() > 1000 && e.sim.as_ref().unwrap().domain().cells() > 2 * cells);
+        for (at, picture) in &seen {
+            let again = play_at(&mut e, *at);
+            let elsewhere = play_at(&mut e, at + 0.3);
+            let (near, far) = (apart(picture, &again), apart(picture, &elsewhere));
+            println!("{preset} at {at:.3} s: {near:?}, 0.3 s later {far:?}");
+            assert!(near.0 < 0.25 * far.0 && near.0 < 0.6, "{preset} at {at}: {near:?} against {far:?}");
+        }
+        // Into a file and back, on an engine that knows nothing of it.
+        let path = std::env::temp_dir().join(format!("kutta3d-check-{}.k3rec", std::process::id()));
+        tape.save(&path, &Default::default()).unwrap();
+        let (other, _) = Tape::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // JSON may lose the last digit of the clocks.
+        assert!(other.about == tape.about && other.poses == tape.poses && other.loads == tape.loads, "{preset}");
+        assert!(other.shots.iter().zip(&tape.shots).all(|(a, b)| a.words == b.words && a.cells == b.cells && (a.clock - b.clock).abs() < 1e-12), "{preset}");
+        let camera = e.camera;
+        let here = play_at(&mut e, 1.013);
+        e.go_live();
+        wait_for_build(&mut e).unwrap();
+        advance(&mut e, 1).unwrap();
+        assert!(e.is_live() && e.view == live && e.sim.as_ref().unwrap().domain().cells() == cells, "{preset}");
+        let setup = Conditions { alpha: e.alpha, beta: e.beta, re: e.re, speed: e.speed, turbulence: e.turbulence, margin: None, clearance: e.tunnel.clearance, real: e.real, surface: e.surface };
+        let mut fresh = engine("cylinder", 1);
+        fresh.set_conditions(&setup);
+        fresh.load_tape(Arc::new(other));
+        wait_for_build(&mut fresh).unwrap();
+        fresh.camera = camera;
+        let there = play_at(&mut fresh, 1.013);
+        let d = apart(&here, &there);
+        println!("{preset} from a file: {d:?}");
+        assert!(d.0 < 0.05, "{preset}: {d:?}");
+        // Another angle is another flow.
+        fresh.alpha += 1.0;
+        fresh.attitude_changed();
+        advance(&mut fresh, 1).unwrap();
+        assert!(fresh.is_live());
+    }
+}
+
+/// Whatever ends a recording gives back the flow, its layers and its cells.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_recording_ends_in_the_live_flow() {
+    let mut e = engine("wing", 1);
+    let (view, box_) = (e.view.clone(), *e.sim.as_ref().unwrap().domain());
+    let run = |e: &mut Engine, until: &dyn Fn(&Engine) -> bool| {
+        for _ in 0..20_000 {
+            if until(e) {
+                return;
+            }
+            wait_for_build(e).unwrap();
+            advance(e, 1).unwrap();
+        }
+        panic!("it takes too long");
+    };
+    let is_back = |e: &mut Engine, why: &str| {
+        wait_for_build(e).unwrap();
+        advance(e, 8).unwrap();
+        assert!(e.is_live() && e.view == view && *e.sim.as_ref().unwrap().domain() == box_ && e.tunnel.million_cells == 1, "{why}");
+        assert!(e.render.next_shot().is_none(), "{why}");
+    };
+    // Given up while the tunnel is being built, while the flow settles, and while moments are taken.
+    e.record(3.0, 3);
+    e.go_live();
+    is_back(&mut e, "at once");
+    e.record(3.0, 3);
+    run(&mut e, &|e| e.tape_progress().is_some_and(|p| p.share > 0.1));
+    assert!(e.tape_progress().unwrap().warming);
+    e.finish_tape();
+    assert!(!e.is_live(), "there is nothing to show yet");
+    e.go_live();
+    is_back(&mut e, "settling");
+    // On the grid that is there already, and ended early.
+    e.record(3.0, 1);
+    assert!(!e.is_building());
+    run(&mut e, &|e| e.tape_progress().is_some_and(|p| p.done > 0.5));
+    e.finish_tape();
+    run(&mut e, &|e| matches!(e.deck, Deck::Playing(_)));
+    let Deck::Playing(p) = &e.deck else { unreachable!() };
+    assert!((0.5..1.0).contains(&p.tape.seconds()));
+    // It runs by the clock, over the end and on from the beginning.
+    let length = p.tape.seconds();
+    for _ in 0..(length / 0.1) as usize + 2 {
+        e.tick(0, 100.0, None);
+    }
+    let Deck::Playing(p) = &e.deck else { panic!("it ended") };
+    assert!(p.at < 0.35 && p.running);
+    // Another design in the flow.
+    let mut scene = (*e.scene).clone();
+    scene.objects[0].base.pos.y += 0.01;
+    e.show_edited(Arc::new(scene));
+    e.pose_jumped();
+    advance(&mut e, 1).unwrap();
+    is_back(&mut e, "an edit");
+    // A setting changed behind its back: with a word to the user.
+    e.record(3.0, 1);
+    run(&mut e, &|e| e.tape_progress().is_some_and(|p| p.share > 0.05));
+    e.turbulence = 3.0;
+    e.tick(1, 16.0, None);
+    assert!(e.is_live() && e.error.take().is_some());
+    // Another scene, and full memory.
+    e.record(3.0, 3);
+    wait_for_build(&mut e).unwrap();
+    e.request(Arc::new(presets::get("sphere").unwrap()), Change::Scene);
+    wait_for_build(&mut e).unwrap();
+    assert!(e.is_live() && e.tunnel.million_cells == 1 && e.scene.name == "sphere");
+    e.record(3.0, 3);
+    wait_for_build(&mut e).unwrap();
+    e.handle_gpu_event(GpuEvent::OutOfMemory);
+    assert!(e.is_live() && e.tunnel.million_cells == 1 && e.sim.is_none());
 }

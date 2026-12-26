@@ -60,7 +60,11 @@ struct V { @builtin(position) pos: vec4f, @location(0) color: vec3f, @location(1
   let haze = clamp(0.92 - 0.45 * (depth - mid) / (0.5 * length(g.hi.xyz - g.lo.xyz)), 0.45, 1.25);
   let white = vec3f(0.80, 0.86, 0.93);
   var c = white;
-  if g.smoke2.z > 1.5 {
+  if g.smoke2.z > 2.5 {
+    // From a recording, see tape_play.wgsl.
+    let speed = nodes[K * u32(g.rake_size.w) * u32(g.rake_size.z) + select(i, base + (k + 1u) % K, end)].x;
+    c = mix(speed_map(speed * 0.5), white, 0.10) * 1.15;
+  } else if g.smoke2.z > 1.5 {
     let s = swirl(p);
     let m = clamp(s.x / (0.45 * g.slice_field.w), -1.0, 1.0);
     c = mix(white, tint(m) * 1.25, smoothstep(0.08, 0.6, abs(m)));

@@ -467,6 +467,18 @@ impl<'a> Lattice<'a> {
         v
     }
 
+    /// Whether a wing passes through a body here, or lies on it: there the flow follows the wing.
+    fn leads(&self, p: V3, radius: f64) -> bool {
+        self.cols.iter().any(|c| {
+            let (a, b) = (c.a.le, c.b.le);
+            let across = [0.0, b[1] - a[1], b[2] - a[2]];
+            let t = (dot(sub(p, a), across) / dot(across, across).max(1e-18)).clamp(0.0, 1.0);
+            let front = lerp(a, b, t);
+            let chord = c.a.chord + t * (c.b.chord - c.a.chord);
+            (p[1] - front[1]).hypot(p[2] - front[2]) < 1.2 * radius && (front[0]..front[0] + chord).contains(&p[0])
+        })
+    }
+
     fn basis(&self, f: &Flight) -> (V3, V3, V3) {
         let (sa, ca) = f.alpha.to_radians().sin_cos();
         let (sb, cb) = f.beta.to_radians().sin_cos();
@@ -697,6 +709,30 @@ impl<'a> Lattice<'a> {
         let counted = if sections.is_empty() { &[][..] } else { &self.plane.bodies[..] };
         let bodies = counted.iter().fold(0.0, |sum, b| sum + b.drag_area(stream, f.speed, f.nu));
         force = add(force, mul(stream, q * bodies));
+        for b in &self.plane.bodies {
+            let wind: Vec<Option<V3>> = b
+                .slices
+                .par_iter()
+                .map(|s| {
+                    let radius = (s.area / PI).sqrt();
+                    if self.leads(s.at, radius) {
+                        return None;
+                    }
+                    // Beside the axis, on which the inner ends of both halves of a wing lie.
+                    let aside = unit(cross(b.axis, [0.0, 0.0, 1.0]));
+                    let other = cross(b.axis, aside);
+                    let at = |d: V3, by: f64| add(s.at, mul(d, by * 0.7 * radius.max(1e-6)));
+                    let points = [at(other, 1.0), at(other, -1.0)];
+                    let sum = points.iter().fold([0.0; 3], |sum, p| add(sum, add(local(*p), self.induced(*p, usize::MAX, &g, wake, ground))));
+                    Some(mul(sum, 0.5))
+                })
+                .collect();
+            let [f1, m1] = b.push(f.speed, |i| wind[i]).map(|v| mul(v, f.rho));
+            // What it takes from the wind along the stream is part of the drag above.
+            let f1 = sub(f1, mul(stream, dot(f1, stream)));
+            force = add(force, f1);
+            moment = add(moment, sub(m1, cross(reference.point, f1)));
+        }
 
         // Bending moment from the strips further out on the same half.
         for k in 0..ncols {

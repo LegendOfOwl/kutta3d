@@ -1,6 +1,8 @@
 //! The rocket: its fields in the inspector, its numbers in the measurement panel and its plots. The numbers
 //! come from the fast analysis unless they say otherwise.
 
+pub mod flight;
+
 use crate::{
     shell::{
         actions::Edit,
@@ -24,7 +26,7 @@ use k3d_core::{
     text::{self, Lang},
 };
 use eframe::egui::*;
-use k3d_aero::rocket::{Nose, Verdict};
+use k3d_aero::rocket::{Edges, Nose, Verdict};
 use k3d_geom::{rocket::RocketParams, scene::Shape as Body};
 use serde_json::{Value, json};
 use std::ops::RangeInclusive;
@@ -105,7 +107,7 @@ pub fn fields(app: &mut Studio, ui: &mut Ui, index: usize, old: &RocketParams) {
     ui.scope(|ui| theme::slider(ui, l.t("Ok açısı", "Sweep"), &mut p.sweep_deg, -10.0..=70.0, DEGREES)).response.on_hover_text(help);
 
     theme::caption(ui, l.t("Ağırlık (varsayım, kendinizinkini girin)", "Weight (assumed, enter your own)"));
-    let help = l.t("Süzülürken, yani yanmış motorla. Yalnız sürükleme / ağırlık satırında kullanılır.", "While coasting, so with the burnt motor. Only the line drag over weight uses it.");
+    let help = l.t("Süzülürken, yani yanmış motorla. Marjı değiştirmez, çıkacağı yüksekliği değiştirir.", "While coasting, so with the burnt motor. It does not change the margin, but the height the rocket climbs to.");
     ui.scope(|ui| theme::slider(ui, l.t("Kütle", "Mass"), &mut p.mass, 0.01..=200.0, MASS)).response.on_hover_text(help);
     let help = l.t("Burnun ucundan ölçülür. Fırlatma için dolu motorla ölçün: merkez daha geride, marj daha küçüktür. Roketi parmağınızda dengeleyerek bulabilirsiniz.", "From the tip of the nose. For the launch measure it with the full motor: it lies further back and the margin is smaller. You find it by balancing the rocket on a finger.");
     size(ui, l.t("Ağırlık merkezi", "C. of gravity"), &mut p.cg, 0.05 * p.length..=p.length, CENTIMETRES).on_hover_text(help);
@@ -121,6 +123,15 @@ pub fn fields(app: &mut Studio, ui: &mut Ui, index: usize, old: &RocketParams) {
             size(ui, l.t("Arka çap", "End diameter"), &mut p.tail_diameter, 0.3 * p.diameter..=p.diameter, CENTIMETRES);
         }
         size(ui, l.t("Kalınlık", "Thickness"), &mut p.thickness, 0.005 * p.diameter..=0.2 * p.diameter, MILLIMETRES).on_hover_text(l.t("Kanatçıkların", "Of the fins"));
+        ui.horizontal(|ui| {
+            let about = l.t("Lamadan kesilmiş: önü yuvarlak, arkası küt", "Cut from a sheet: round in front, square behind");
+            let sharp = l.t("İki ucu sivri, ortası kalın. Ses hızının üstünde çok daha az sürükler.", "Sharp at both ends, thickest in the middle. Far less drag faster than sound.");
+            for (edges, name, help) in [(Edges::Sheet, l.t("Düz levha", "Flat sheet"), about), (Edges::Sharp, l.t("Keskin kenar", "Sharp edges"), sharp)] {
+                if theme::toggle(ui, p.edges == edges, name).on_hover_text(help).clicked() {
+                    p.edges = edges;
+                }
+            }
+        });
         let help = l.t("Kanatçığın arkasından gövdenin sonuna", "From the back of the fins to the end of the body");
         size(ui, l.t("Arkaya uzaklık", "To the rear end"), &mut p.gap, 0.0..=(straight - p.root).max(0.0), CENTIMETRES).on_hover_text(help);
         let help = l.t("Kanatçıkları gövde çevresinde çevirir; hızlı hesabı değiştirmez.", "Turns the fins about the body; the fast analysis does not depend on it.");
@@ -129,13 +140,13 @@ pub fn fields(app: &mut Studio, ui: &mut Ui, index: usize, old: &RocketParams) {
     change(app, index, old, p);
 }
 
-fn report(app: &Studio) -> Option<RocketReport> {
+pub(super) fn report(app: &Studio) -> Option<RocketReport> {
     let s = &app.analysis.settings;
     RocketReport::of(app.scene(), s.chord_m, s.speed, app.engine.alpha, app.engine.beta)
 }
 
 /// The rocket of the kept design, in the same air.
-fn beside(app: &Studio) -> Option<RocketReport> {
+pub(super) fn beside(app: &Studio) -> Option<RocketReport> {
     app.engine_b().and_then(report_of)
 }
 
@@ -187,8 +198,8 @@ pub fn summary(app: &Studio, ui: &mut Ui) {
                 let margin = (r.margin().map_or("–".into(), |m| signed(m, 2)), color);
                 theme::main_number(&mut c[0], l.t("Statik marj, kalibre", "Margin, calibres"), margin, source(), &[], help);
                 let help = l.t(
-                    "0° açıda, motor sönükken, gövdenin ön kesit alanıyla. Yüzey baştan sona türbülanslı ve boyalı sayılır. Arcas ölçümünden (tabansız) Mach 0,6'da en çok %3, Mach 0,8'de %16 fazla.",
-                    "At 0°, motor off, over the frontal area of the body. The surface counts as painted and turbulent all along. Against the measured Arcas (without its base) at most 3% too high at Mach 0.6 and 16% at Mach 0.8.",
+                    "0° açıda, motor sönükken, gövdenin ön kesit alanıyla. Yüzey baştan sona türbülanslı ve boyalı sayılır.",
+                    "At 0°, motor off, over the frontal area of the body. The surface counts as painted and turbulent all along. Against two measured rockets see the page Flight.",
                 );
                 theme::main_number(&mut c[1], l.t("Sürükleme, CD", "Drag, CD"), (format!("{:.2}", s.drag.total()), theme::TEXT), source(), &[], help);
             });
@@ -196,7 +207,7 @@ pub fn summary(app: &Studio, ui: &mut Ui) {
                 ui.label(RichText::new(word).strong().color(color));
                 theme::note(ui, meaning);
                 if v != Verdict::Unstable {
-                    theme::note(ui, l.t("Fırlatmada motor doludur: ağırlık merkezi daha geride, marj daha küçüktür. O anı da deneyin.", "At launch the motor is full: the centre of gravity lies further back and the margin is smaller. Try that too."));
+                    theme::note(ui, l.t("Yanmış motorla. Fırlatmada marj daha küçüktür; bütün uçuş Analiz penceresinde.", "With the burnt motor. At launch the margin is smaller; the whole flight is under Analysis."));
                 }
             }
         }
@@ -215,6 +226,7 @@ pub fn summary(app: &Studio, ui: &mut Ui) {
             .map(|p| {
                 let name = match p.part {
                     k3d_aero::rocket::Part::Nose => l.t("Burun", "Nose"),
+                    k3d_aero::rocket::Part::Tube => l.t("Gövde, ses hızının üstünde", "Body, faster than sound"),
                     k3d_aero::rocket::Part::Tail => l.t("Kuyruk konisi", "Boat tail"),
                     k3d_aero::rocket::Part::Fins => l.t("Kanatçıklar, gövde etkisiyle", "Fins, with the effect of the body"),
                 };
@@ -224,10 +236,18 @@ pub fn summary(app: &Studio, ui: &mut Ui) {
         let help = format!("{}\n{}", l.t("Normal kuvvet katsayısının açıyla artışı, 0° açıda. Parçaları ve etki yerleri:", "Growth of the normal force coefficient with the angle, at 0°. Its parts and where they act:"), parts.join("\n"));
         row(ui, l.t("CN eğimi, radyan başına", "Slope of CN, per radian"), format!("{:.1}", s.lift.slope), &l.digits(help));
         if let Some(n) = r.drag_newtons() {
-            row(ui, l.t("Sürükleme kuvveti", "Drag force"), text::newtons(n as f32), l.t("Bu hızda, deniz seviyesinde", "At this speed, at sea level"));
-            row(ui, l.t("Sürükleme / ağırlık", "Drag over weight"), format!("{:.1}", n / (9.81 * r.mass.max(1e-6))), l.t("Girilen kütleyle. 1: hava, roketi yerçekimi kadar yavaşlatır.", "With the mass entered. 1: the air slows the rocket as much as gravity does."));
+            let weights = n / (9.81 * r.mass.max(1e-6));
+            let help = l.digits(match l {
+                Lang::Turkish => format!("Bu hızda, deniz seviyesinde. Roketin ağırlığının {weights:.1} katı: 1 iken hava onu yerçekimi kadar yavaşlatır."),
+                Lang::English => format!("At this speed, at sea level. {weights:.1} times the weight of the rocket; at 1 the air slows it as much as gravity does."),
+            });
+            row(ui, l.t("Sürükleme kuvveti", "Drag force"), text::newtons(n as f32), &help);
         }
-        row(ui, "Mach", format!("{:.2}", s.mach), l.t("Hızlı hesap 0,8'e kadar geçerli", "The fast analysis holds up to 0.8"));
+        if let Ok(f) = &*flight::flown(&r) {
+            let help = l.t("Dikey fırlatmada, girilen motorla. Motor ve uçuşun ayrıntısı Analiz penceresinde.", "With the motor entered. The motor and the details of the flight are in the window Analysis.");
+            row(ui, l.t("Çıkacağı yükseklik", "Climbs to"), flight::height(f.top.height, l), help);
+        }
+        row(ui, "Mach", format!("{:.2}", s.mach), l.t("0,8 ile 1,2 arasında sürükleme en belirsizdir", "Between 0.8 and 1.2 the drag is the least certain"));
     }
     simulated(app, ui, &r);
     differences(app, ui, &r);
@@ -241,7 +261,7 @@ fn signed(v: f64, decimals: usize) -> String {
 fn shares(ui: &mut Ui, l: Lang, d: k3d_aero::rocket::Drag) {
     let parts = [
         (l.t("Sürtünme", "Friction"), d.friction(), theme::LATTICE_PROFILE),
-        (l.t("Burun", "Nose"), d.nose, theme::LATTICE_LIFT),
+        (l.t("Burun", "Nose"), d.nose + d.tail, theme::LATTICE_LIFT),
         (l.t("Kanatçık", "Fins"), d.fins, theme::LATTICE_INDUCED),
         (l.t("Taban", "Base"), d.base, theme::MUTED),
     ];
@@ -261,6 +281,7 @@ fn shares(ui: &mut Ui, l: Lang, d: k3d_aero::rocket::Drag) {
         (l.t("Gövde sürtünmesi", "Friction on the body"), d.body_friction),
         (l.t("Kanatçık sürtünmesi", "Friction on the fins"), d.fin_friction),
         (l.t("Burun basıncı", "Pressure on the nose"), d.nose),
+        (l.t("Kuyruk konisi basıncı", "Pressure on the boat tail"), d.tail),
         (l.t("Kanatçık basıncı", "Pressure on the fins"), d.fins),
         (l.t("Taban emişi, motor sönük", "Suction at the base, motor off"), d.base),
     ] {
@@ -330,6 +351,7 @@ fn differences(app: &Studio, ui: &mut Ui, a: &RocketReport) {
         (l.t("Bas. m., cm", "CP, cm"), of(&|r| r.centre().map(|x| 100.0 * x), 0.05), |v| format!("{v:.1}")),
         ("CD", of(&|r| r.state.as_ref().ok().map(|s| s.drag.total()), 5e-4), |v| format!("{v:.3}")),
         (l.t("Sürükl., N", "Drag, N"), of(&|r| r.drag_newtons(), 5e-3), |v| format!("{v:.2}")),
+        (l.t("Tepe, m", "Top, m"), of(&|r| flight::flown(r).as_ref().as_ref().ok().map(|f| f.top.height), 0.5), |v| format!("{v:.0}")),
     ]);
 }
 
@@ -442,11 +464,6 @@ fn lift_curve(app: &Studio) -> Vec<[f32; 2]> {
     (-6..=10).filter_map(|a| r.lift_at(f64::from(a)).map(|c| [a as f32, c as f32])).collect()
 }
 
-/// The analysis window has nothing about rockets.
-pub fn page(app: &Studio, ui: &mut Ui) {
-    theme::note(ui, app.lang.t("Roketin hesabı sağdaki ölçüm panelindedir; bu pencere kanatlar içindir.", "The analysis of the rocket is in the measurement panel on the right; this window is for wings."));
-}
-
 /// Under the plots, what limits them. A sweep of the angles would take a quarter of an hour: a rocket is many cells
 /// long, and the fast curve is there already.
 pub fn plot_note(app: &Studio, ui: &mut Ui) {
@@ -456,7 +473,7 @@ pub fn plot_note(app: &Studio, ui: &mut Ui) {
             "Eğik uçan gövde de taşır ve basınç merkezini öne çeker. Arcas ölçümünde merkez 8°'de hesaptan yaklaşık 1 kalibre ya da daha çok gerideydi (temkinli taraf). 2°'nin altında ve Mach 0,8'e yakın hesaplanan marj fazla büyüktür.",
             "The body carries lift too when it flies at an angle, which pulls the centre of pressure forward. In the Arcas test the centre lay about 1 calibre or more behind the calculated one at 8° (the careful side). Below 2° and near Mach 0.8 the calculated margin is too large.",
         )),
-        Plot::DragOverSpeed => theme::note(ui, l.digits(l.t("Mach 0.8'de biter.", "Ends at Mach 0.8.").to_string()).as_str()),
+        Plot::DragOverSpeed => theme::note(ui, l.t("Ses hızının üstü ve ne kadar yükseldiği: Analiz penceresi.", "Faster than sound, and how high it goes: the window Analysis.")),
         _ => return,
     };
 }

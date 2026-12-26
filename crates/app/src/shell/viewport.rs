@@ -1,7 +1,7 @@
 //! The picture: camera control, picking, and what is drawn over it.
 
 use crate::{
-    areas,
+    areas, panels,
     shell::{
         app::{Plot, Studio},
         gizmo::{self, Projection},
@@ -51,7 +51,7 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
     ui.set_clip_rect(left);
     mark_model(app, ui, view);
     areas::marks(&app.engine, app.lang, ui, view, labelled);
-    let gizmo_has_pointer = gizmo::show(app, ui, &response, view) || areas::handles(app, ui, &response, view);
+    let gizmo_has_pointer = app.engine.is_live() && (gizmo::show(app, ui, &response, view) || areas::handles(app, ui, &response, view));
     ui.set_clip_rect(rect);
     move_camera(app, ui, &response, rect);
     if response.clicked()
@@ -78,15 +78,25 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
         }
     }
     if !app.panels.hidden {
-        state_line(app, ui, rect);
-        bar(app, ui, rect);
+        if !panels::tape::state_line(app, ui, rect) {
+            state_line(app, ui, rect);
+        }
+        if app.engine.is_live() {
+            bar(app, ui, rect);
+            panels::tape::ask(app, ui, rect);
+        } else {
+            panels::tape::bar(app, ui, rect);
+        }
     }
     if compared {
         name_designs(app, ui, [left, right]);
     }
     if app.panels.overlay && !app.panels.hidden {
-        axis_triad(app, ui, rect);
-        areas::flow_notes(app, ui, rect.with_max_y(rect.bottom() - BAR), view);
+        if app.engine.is_live() {
+            // The bar of a recording reaches that far.
+            axis_triad(app, ui, rect);
+        }
+        areas::flow_notes(app, ui, rect.with_max_y(rect.bottom() - if app.engine.is_live() { BAR } else { panels::tape::BAR }), view);
         legends(app, ui, rect, left);
         hint(app, ui, rect);
     }
@@ -196,12 +206,17 @@ fn move_camera(app: &mut Studio, ui: &Ui, response: &Response, rect: Rect) {
 /// Height that the bar at the bottom takes with the gap below it.
 const BAR: f32 = 58.0;
 
+/// Where it stands.
+pub fn bar_area(rect: Rect) -> Area {
+    let place = rect.center_bottom() - vec2(0.0, 14.0);
+    Area::new(Id::unique("bar")).order(Order::Background).pivot(Align2::CENTER_BOTTOM).fixed_pos(place).constrain(false)
+}
+
 /// Pause and the common layers, with all others in a menu.
 fn bar(app: &mut Studio, ui: &mut Ui, rect: Rect) {
     let l = app.lang;
-    let area = Area::new(Id::unique("bar")).order(Order::Background).pivot(Align2::CENTER_BOTTOM).fixed_pos(rect.center_bottom() - vec2(0.0, 14.0));
     let frame = Frame::new().fill(OVERLAY_FILL).stroke(Stroke::new(1.0, theme::RULE)).corner_radius(8.0).inner_margin(Margin::same(6));
-    area.constrain(false).show(ui.ctx(), |ui| {
+    bar_area(rect).show(ui.ctx(), |ui| {
         frame.show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -215,6 +230,7 @@ fn bar(app: &mut Studio, ui: &mut Ui, rect: Rect) {
                 if theme::toggle(ui, false, l.t("Baştan", "Restart")).on_hover_text(l.t("Akışı baştan başlatır (.)", "Begins the flow anew (.)")).clicked() {
                     app.engine.reset();
                 }
+                panels::tape::button(app, ui);
                 ui.separator();
                 let view = &mut app.engine.view;
                 let all = [

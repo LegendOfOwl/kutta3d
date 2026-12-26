@@ -21,7 +21,9 @@ impl Engine {
         if self.lost {
             return;
         }
+        let other_cells = self.drop_deck();
         self.generation += 1;
+        let change = if other_cells { change.max(Change::Tunnel) } else { change };
         let change = if self.scene_failed { Change::Scene } else { change };
         let change = self.waiting.take().map_or(change, |(_, earlier)| earlier.max(change));
         self.newest = scene.clone();
@@ -65,6 +67,7 @@ impl Engine {
                 beta: self.beta,
                 beside: self.beside.clone(),
                 follow: self.follows,
+                given: self.given_box.take(),
             });
             self.in_flight = Some(change);
             self.sent_at = Instant::now();
@@ -102,6 +105,8 @@ impl Engine {
                 Err(Failed { change, message }) => {
                     self.scene_failed |= change == Change::Scene;
                     self.tunnel_refused |= change > Change::Geometry;
+                    // The tunnel that is still there goes on.
+                    self.drop_deck();
                     self.error = Some(message);
                 }
             }

@@ -3,12 +3,83 @@
 
 use crate::mesh::{self, TriMesh};
 use glam::{Mat4, Vec2, Vec3, vec3};
-use k3d_aero::rocket::{Fins, Nose, Problem, Rocket, Tail};
+use k3d_aero::rocket::{Edges, Fins, Launch, Motor, Nose, Problem, Rocket, Tail};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
 /// Grains of a painted surface, metres ("paint in aircraft-mass production" in the table of Barrowman's thesis).
 pub const ROUGHNESS: f64 = 2e-5;
+
+/// What the rocket is launched with. Everything in the units of the real thing: a motor does not grow with the scene.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaunchParams {
+    /// Of a motor from a file.
+    pub motor: String,
+    /// Thrust over time of a motor from a file, seconds and newtons. Empty: `thrust` from first to last.
+    pub curve: Vec<[f32; 2]>,
+    /// Newton seconds, and newtons on the average.
+    pub impulse: f32,
+    pub thrust: f32,
+    /// Kilograms.
+    pub propellant: f32,
+    /// Metres.
+    pub motor_length: f32,
+    pub motor_diameter: f32,
+    pub rail: f32,
+    /// Degrees from the vertical.
+    pub tilt: f32,
+    /// Metres over the sea.
+    pub site: f32,
+}
+
+impl Default for LaunchParams {
+    /// A motor of class G, as it suits the default rocket.
+    fn default() -> Self {
+        LaunchParams {
+            motor: String::new(),
+            curve: vec![],
+            impulse: 120.0,
+            thrust: 80.0,
+            propellant: 0.062,
+            motor_length: 0.125,
+            motor_diameter: 0.029,
+            rail: 2.0,
+            tilt: 0.0,
+            site: 0.0,
+        }
+    }
+}
+
+impl LaunchParams {
+    pub fn motor(&self) -> Motor {
+        let [propellant, length, diameter] = [self.propellant, self.motor_length, self.motor_diameter].map(f64::from);
+        if self.curve.is_empty() {
+            return Motor::steady(self.impulse.into(), self.thrust.into(), propellant, length, diameter);
+        }
+        Motor { curve: self.curve.iter().map(|p| p.map(f64::from)).collect(), propellant, length, diameter }
+    }
+
+    /// With a motor from a file in place of the present one.
+    pub fn with(&self, name: String, m: &Motor) -> LaunchParams {
+        LaunchParams {
+            motor: name,
+            curve: m.curve.iter().map(|p| p.map(|v| v as f32)).collect(),
+            impulse: m.impulse() as f32,
+            thrust: m.mean_thrust() as f32,
+            propellant: m.propellant as f32,
+            motor_length: m.length as f32,
+            motor_diameter: m.diameter as f32,
+            ..self.clone()
+        }
+    }
+
+    /// Whatever a file says.
+    pub(crate) fn is_sound(&self) -> bool {
+        let sizes = [self.rail, self.site, self.propellant, self.motor_length, self.motor_diameter];
+        self.motor().is_sound() && self.thrust > 0.0 && sizes.iter().all(|v| v.is_finite() && *v >= 0.0) && self.tilt.is_finite()
+    }
+}
 
 /// Lengths are in scene units like those of a wing; the size of the real thing follows from the scale of
 /// the scene. The body lies along x with its nose towards -x, into the wind; the origin is the middle of its axis.
@@ -32,6 +103,8 @@ pub struct RocketParams {
     /// Of the front edge.
     pub sweep_deg: f32,
     pub thickness: f32,
+    /// How the fins are shaped in front and behind.
+    pub edges: Edges,
     /// From the back of the fins at the body to the base.
     pub gap: f32,
     /// Turns the fins about the axis. 0: one stands upright.
@@ -40,6 +113,7 @@ pub struct RocketParams {
     pub mass: f32,
     /// Centre of gravity, from the tip of the nose.
     pub cg: f32,
+    pub launch: LaunchParams,
 }
 
 /// For the message about a file.
@@ -70,10 +144,12 @@ impl Default for RocketParams {
             span: 0.07,
             sweep_deg: 35.0,
             thickness: 0.003,
+            edges: Edges::Sheet,
             gap: 0.005,
             roll_deg: 0.0,
             mass: 0.9,
             cg: 0.58,
+            launch: LaunchParams::default(),
         }
     }
 }
@@ -95,11 +171,17 @@ impl RocketParams {
                 span: m(self.span),
                 sweep: m(self.span * self.sweep_deg.to_radians().tan()),
                 thickness: m(self.thickness),
-                blunt: true,
+                edges: self.edges,
                 front: m(self.length - self.gap - self.root),
             }),
             roughness: ROUGHNESS,
         }
+    }
+
+    /// How the real one starts, with the metres of a scene unit.
+    pub fn launch(&self, metres: f64) -> Launch {
+        let l = &self.launch;
+        Launch { mass: self.mass.into(), gravity: f64::from(self.cg) * metres, rail: l.rail.into(), tilt: l.tilt.clamp(-45.0, 45.0).into(), site: l.site.into() }
     }
 
     /// What is impossible about it, if anything. It is drawn all the same, with the nearest possible dimensions.
@@ -130,16 +212,18 @@ impl RocketParams {
             span: fit(self.span, 0.05 * diameter, 5.0 * length, diameter),
             sweep_deg: fit(self.sweep_deg, -80.0, 80.0, 0.0),
             thickness,
+            edges: self.edges,
             gap: fit(self.gap, 0.0, length - nose_length - root, 0.0),
             roll_deg: fit(self.roll_deg, -3600.0, 3600.0, 0.0),
             mass: self.mass,
             cg: self.cg,
+            launch: LaunchParams::default(),
         }
     }
 
     /// Only what changes the shape.
     pub(crate) fn drawn(&self) -> RocketParams {
-        RocketParams { mass: 0.0, cg: 0.0, ..self.clone() }
+        RocketParams { mass: 0.0, cg: 0.0, launch: LaunchParams::default(), ..self.clone() }
     }
 
     pub fn has_same_shape(&self, other: &RocketParams) -> bool {
@@ -174,7 +258,8 @@ impl RocketParams {
         self.mesh_with(0.0)
     }
 
-    /// For the walls of the flow: fins at least so thick, or they would slip through between the cells.
+    /// For the walls of the flow: fins at least so thick, or they would slip through between the cells. Sharp edges would do
+    /// that all the same, so there they are round.
     pub(crate) fn mesh_with(&self, least_thickness: f32) -> TriMesh {
         let p = self.sane();
         let shape = p.rocket(1.0);
@@ -200,7 +285,7 @@ impl RocketParams {
             (x - 0.5 * p.length, r)
         });
         if p.fins > 0 {
-            let fin = p.fin(p.thickness.max(least_thickness.min(0.5 * p.diameter)));
+            let fin = p.fin(p.thickness.max(least_thickness.min(0.5 * p.diameter)), least_thickness == 0.0 && p.edges == Edges::Sharp);
             for i in 0..p.fins {
                 m.append(&fin.clone().transformed(Mat4::from_rotation_x(p.roll_deg.to_radians() + TAU * i as f32 / p.fins as f32)));
             }
@@ -208,8 +293,9 @@ impl RocketParams {
         m
     }
 
-    /// One upright fin: a plate with a round front and a square back, closed, with its root inside the body.
-    fn fin(&self, thickness: f32) -> TriMesh {
+    /// One upright fin, closed, with its root inside the body: a plate with a round front and a square back, or sharp on both ends
+    /// and thickest in the middle.
+    fn fin(&self, thickness: f32, sharp: bool) -> TriMesh {
         let r = 0.5 * self.diameter;
         let narrow = if self.tail_length > 0.0 { 0.5 * self.tail_diameter } else { r };
         let front = 0.5 * self.length - self.gap - self.root;
@@ -219,6 +305,10 @@ impl RocketParams {
         const ROUND: usize = 10;
         let half = 0.5 * thickness;
         let outline = |front: f32, chord: f32| -> Vec<Vec2> {
+            if sharp {
+                let middle = front + 0.5 * chord;
+                return vec![Vec2::new(middle, half), Vec2::new(front, 0.0), Vec2::new(middle, -half), Vec2::new(front + chord, 0.0)];
+            }
             let nose = half.min(0.4 * chord);
             // From the lower side round the front to the upper one is clockwise, so go the other way.
             let mut o: Vec<Vec2> = (0..=ROUND)
@@ -280,6 +370,7 @@ mod tests {
             thickness: d.roll(0.01, 0.12) * diameter,
             gap: d.roll(0.0, 0.1) * (length - nose_length - root).max(0.0),
             roll_deg: d.roll(-90.0, 90.0),
+            edges: if d.roll(0.0, 1.0) > 0.5 { Edges::Sharp } else { Edges::Sheet },
             ..Default::default()
         }
     }
@@ -389,6 +480,27 @@ mod tests {
         assert_eq!(*p, RocketParams { fins: 3, nose: Nose::Cone, ..Default::default() });
         let bad = r#"{"objects": [{"shape": {"Rocket": {"nose_length": 5.0}}}]}"#;
         assert!(Scene::from_json(bad).unwrap_err().contains("longer than the rocket"));
+    }
+
+    #[test]
+    fn the_motor_is_kept_and_changes_no_shape() {
+        let text = "X100 29 124 6-10 0.06 0.12 Nobody\n 0.02 120\n 0.5 110\n 1.1 0\n";
+        let (name, motor) = Motor::read(text).unwrap();
+        let mut scene = presets::get("rocket").unwrap();
+        let key = scene.objects[0].geometry_key();
+        let Shape::Rocket(p) = &mut scene.objects[0].shape else { panic!() };
+        p.launch = p.launch.with(name, &motor);
+        assert!((p.launch.motor().impulse() - motor.impulse()).abs() < 1e-4 && p.launch.motor == "X100" && p.launch.rail == 2.0);
+        assert_eq!(scene.objects[0].geometry_key(), key);
+        assert_eq!(Scene::from_json(&scene.to_json()).unwrap(), scene);
+        // Files from before the launch open with the usual one, and nonsense is refused.
+        let old = r#"{"objects": [{"shape": {"Rocket": {"fins": 3}}}]}"#;
+        let Shape::Rocket(p) = &Scene::from_json(old).unwrap().objects[0].shape else { panic!() };
+        assert_eq!(p.launch, LaunchParams::default());
+        for bad in [r#"{"thrust": 0}"#, r#"{"impulse": -3}"#, r#"{"curve": [[1, 5], [0, 5]]}"#, r#"{"rail": -1}"#] {
+            let file = format!(r#"{{"objects": [{{"shape": {{"Rocket": {{"launch": {bad}}}}}}}]}}"#);
+            assert!(Scene::from_json(&file).unwrap_err().contains("motor"), "{bad}");
+        }
     }
 
     #[test]

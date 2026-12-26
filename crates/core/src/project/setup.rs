@@ -4,7 +4,10 @@
 
 use crate::{
     analysis::{rotor, wing},
-    flow::engine::{Conditions, DEFAULT_TURBULENCE, Engine},
+    flow::{
+        engine::{Conditions, DEFAULT_TURBULENCE, Engine},
+        tape::Tape,
+    },
     project::camera_path::CameraKey,
     text::Message,
 };
@@ -14,6 +17,7 @@ use k3d_geom::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 pub const ALPHA_LIMIT: f32 = 40.0;
 pub(crate) const BETA_LIMIT: f32 = 20.0;
@@ -238,6 +242,9 @@ pub struct Extras {
     /// What the user should know about a file that could not be taken over as it is.
     #[serde(skip)]
     pub note: Option<Message>,
+    /// The file was a recording of this scene.
+    #[serde(skip)]
+    pub tape: Option<Arc<Tape>>,
 }
 
 impl Extras {
@@ -258,6 +265,7 @@ impl Extras {
             camera: serde_json::from_value(raw.camera).ok().filter(CameraKey::is_sane),
             analysis: serde_json::from_value(raw.analysis).ok(),
             note: None,
+            tape: None,
         }
     }
 

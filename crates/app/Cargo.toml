@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 k3d-core.workspace = true
 k3d-aero.workspace = true
+k3d-gas.workspace = true
 k3d-geom.workspace = true
 k3d-sim.workspace = true
 k3d-render.workspace = true

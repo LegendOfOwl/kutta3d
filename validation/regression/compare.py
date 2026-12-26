@@ -43,12 +43,12 @@ NEAR = 12  # pixels around a place where the old program differs from itself
 
 # ---- the two programs ----
 
-def build(source, name):
+def build(source, name, target=TARGET):
     print(f"building {name} ...", flush=True)
-    env = {**os.environ, "CARGO_TARGET_DIR": str(TARGET)}
+    env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
     subprocess.run(["cargo", "build", "--release", "--locked", "-q", "-p", "kutta3d"], cwd=source, env=env, check=True)
     exe = WORK / (name + EXE)
-    shutil.copyfile(TARGET / "release" / ("kutta3d" + EXE), exe)
+    shutil.copyfile(target / "release" / ("kutta3d" + EXE), exe)
     exe.chmod(0o755)
     return exe
 
@@ -64,7 +64,11 @@ def old_program(what):
         shutil.rmtree(source, ignore_errors=True)
         with tarfile.open(fileobj=io.BytesIO(git("archive", commit))) as t:
             t.extractall(source, filter="data")
-        build(source, commit)
+        # Cargo goes by the age of the files. Those of a commit are older than what was built last, and in the folder of the
+        # present state it would link the present crates into the old program.
+        for file in source.rglob("*"):
+            os.utime(file)
+        build(source, commit, WORK / "target")
         shutil.rmtree(source)
     return exe
 

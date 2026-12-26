@@ -99,6 +99,10 @@ impl TriMesh {
         self.tri.iter().map(|t| self.corners(t)).map(|[a, b, c]| a.dot(b.cross(c)) / 6.0).sum()
     }
 
+    pub fn area(&self) -> f32 {
+        self.tri.iter().map(|t| self.corners(t)).map(|[a, b, c]| 0.5 * (b - a).cross(c - a).length()).sum()
+    }
+
     /// Area of the mesh's shadow along each axis (x = frontal, y = planform).
     pub fn projected_area(&self) -> Vec3 {
         // Half the summed |projected| area: exact for convex bodies and for

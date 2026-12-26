@@ -173,10 +173,10 @@ fn results(app: &Studio, ui: &mut Ui) {
             "Something in this scene is not counted. Only wings and streamlined bodies along the wind are.",
         ));
     }
-    if r.neutral.is_some() && (r.ignores_bodies || !r.plane.bodies.is_empty()) {
+    if r.neutral.is_some() && r.ignores_bodies {
         theme::note(ui, l.t(
-            "Nötr nokta gövdeyi saymaz. Gövde onu çoğu zaman öne çeker: gerçek marj daha küçüktür.",
-            "The neutral point leaves out the fuselage, which mostly moves it forward: the real margin is smaller.",
+            "Nötr nokta o cismi saymaz. Öndeki bir gövde onu öne çeker: gerçek marj daha küçük olabilir.",
+            "The neutral point leaves that body out. A body ahead of the wing moves it forward: the real margin may be smaller.",
         ));
     }
     theme::note(ui, l.t(

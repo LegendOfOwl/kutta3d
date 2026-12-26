@@ -7,7 +7,7 @@
 //! is being built or calculated any more), `click T`, `double T`, `move T`,
 //! `drag DX DY T`, `rdrag DX DY T`, `press T`, `release T`, `leave` (the pointer leaves the window),
 //! `wheel AMOUNT T`, `key [ctrl+][shift+]NAME`, `text ...`, `import FILE`, `save FILE`, `load PRESET` (without asking),
-//! `cells MILLIONS`, `view JSON` (merged into the view settings), `camera YAW PITCH DIST`, `alpha DEG`,
+//! `cells MILLIONS`, `record SECONDS MILLIONS` (cells), `save` with a name in `.k3rec` keeps that, `view JSON` (merged into the view settings), `camera YAW PITCH DIST`, `alpha DEG`,
 //! `speed METRES_PER_SECOND` (of the real thing), `probe X Y Z` (velocity of the air there, m/s),
 //! `beside NAME` (compare with a preset, a file or, for `present`, a copy), `swap`, `sweep`, `aim` (the next click
 //! releases a particle), `state`, `perf S`, `idle S` (stop asking for frames, then print how many came anyway), `log S EVERY` (memory, speed and lift for S seconds), `lose` (destroy the GPU device), `full` (act as if the graphics memory were full),
@@ -25,8 +25,11 @@ use crate::{
     },
 };
 use k3d_core::{
-    flow::engine::GpuEvent,
-    project::film,
+    flow::{
+        engine::{Deck, GpuEvent},
+        tape::EXTENSION,
+    },
+    project::{files, film},
 };
 use eframe::egui::*;
 use serde_json::{Value, json};
@@ -60,6 +63,7 @@ enum Command {
     Save(PathBuf),
     Load(String),
     Cells(u32),
+    Record(f32, u32),
     View(String),
     Camera([f32; 3]),
     Alpha(f32),
@@ -181,6 +185,10 @@ fn parse_line(line: &str) -> Option<Command> {
         "save" => Command::Save(rest.into()),
         "load" => Command::Load(rest.into()),
         "cells" => Command::Cells(rest.parse().ok()?),
+        "record" => {
+            let (seconds, cells) = rest.split_once(' ')?;
+            Command::Record(seconds.parse().ok()?, cells.parse().ok()?)
+        }
         "view" => Command::View(rest.into()),
         "camera" => {
             let v: Vec<f32> = rest.split(' ').filter_map(|v| v.parse().ok()).collect();
@@ -274,7 +282,10 @@ fn is_waiting(script: &mut Script, app: &Studio, command: &Command, elapsed: f32
                 || analyses.into_iter().flatten().any(|a| a.is_busy())
                 || app.sweep_page.is_busy()
                 || app.flight_page.is_busy()
+                || areas::shock_is_busy(app)
                 || app.readout.is_waiting()
+                || matches!(app.engine.deck, Deck::Taking(_))
+                || app.tape.is_busy()
         }
         Command::Perf(seconds) | Command::Idle(seconds) => {
             script.perf.get_or_insert((0.0, 0));
@@ -349,6 +360,11 @@ fn start(script: &mut Script, app: &mut Studio, ctx: &Context, command: Command)
         }
         Command::Text(text) => script.frames.push_back(vec![Event::Text(text)]),
         Command::Import(path) => app.import(path),
+        Command::Record(seconds, cells) => app.record_flow(seconds, cells),
+        Command::Save(path) if files::extension(&path) == EXTENSION => match &app.engine.deck {
+            Deck::Playing(p) => app.write_tape(p.tape.clone(), path),
+            _ => script.fail("nothing is recorded".into()),
+        },
         Command::Save(path) => {
             app.file = Some(path);
             app.save(false);

@@ -19,6 +19,7 @@ impl Engine {
         #[cfg(test)]
         self.last_discs.clone_from(&loads.discs);
         if loads.unstable {
+            self.go_live();
             self.reset();
             self.error = Some(Message::new(
                 "Akış kararsızlaştı ve yeniden başlatıldı. Giriş hızını düşürmeyi deneyin.",
@@ -26,6 +27,8 @@ impl Engine {
             ));
             return;
         }
+        let now = self.coefficients(&loads);
+        self.note_loads(loads.step, now.x, now.y);
         while self.batches.front().is_some_and(|b| b.last_step < loads.step) {
             self.batches.pop_front();
         }
@@ -39,7 +42,7 @@ impl Engine {
         if loads.step > self.stale_until {
             let dt = batch.time - self.last_sample_time;
             self.last_sample_time = batch.time;
-            let weight = self.metrics.sample(self.coefficients(&loads), dt, self.alpha);
+            let weight = self.metrics.sample(now, dt, self.alpha);
             self.average_span_load(&loads, weight);
             self.average_drag_parts(&loads, weight);
         }

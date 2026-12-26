@@ -1,7 +1,7 @@
 //! The streamlined bodies of a scene beside its wings, as the fast analysis counts them: fuselages, booms, pods.
 
 use glam::{Mat4, Vec3};
-use k3d_aero::body::Body;
+use k3d_aero::body::{Body, Slice};
 use k3d_geom::scene::{Object, Scene, Shape, fuselage_line};
 
 /// Bodies turned further away from the direction of flight are blunt, degrees.
@@ -42,8 +42,25 @@ fn holds(shape: &Shape, into: Mat4, p: Vec3) -> bool {
     }
 }
 
-/// `scale` is in metres per scene unit. Skin that lies inside another body touches no air.
-pub(super) fn bodies(scene: &Scene, playhead: f32, scale: f64) -> Vec<Body> {
+/// Cuts along a body.
+const SLICES: usize = 32;
+
+/// The middle of a cut across a shape at its length `x`, and its area.
+fn cut(shape: &Shape, x: f32) -> Option<(Vec3, f32)> {
+    match shape {
+        Shape::Fuselage { length, diameter, nose, tail } => {
+            fuselage_line(*length, *diameter, *nose, *tail, x).map(|(middle, radius)| (Vec3::new(x, middle, 0.0), std::f32::consts::PI * radius * radius))
+        }
+        Shape::Ellipsoid { size } => {
+            let left = (1.0 - (2.0 * x / size.x).powi(2)).max(0.0);
+            Some((Vec3::X * x, 0.25 * std::f32::consts::PI * size.y * size.z * left))
+        }
+        _ => None,
+    }
+}
+
+/// `scale` is in metres per scene unit. The wings are mirrored in z = 0; `middle` is brought there. Skin that lies inside another body touches no air.
+pub(super) fn bodies(scene: &Scene, playhead: f32, scale: f64, middle: f64) -> Vec<Body> {
     let counted = scene.objects.iter().filter(|o| o.visible && !matches!(o.shape, Shape::Wing(_)) && is_counted(o, playhead));
     let all: Vec<(&Object, Mat4)> = counted.map(|o| (o, o.pose_at(playhead).0.matrix())).collect();
     let mut out = vec![];
@@ -69,6 +86,17 @@ pub(super) fn bodies(scene: &Scene, playhead: f32, scale: f64) -> Vec<Body> {
             }
         }
         let size = f64::from(grown) * scale;
+        let slices = (0..=SLICES)
+            .map(|i| length * (i as f32 / SLICES as f32 - 0.5))
+            .filter_map(|x| cut(&o.shape, x))
+            .map(|(p, area)| {
+                let p = m.transform_point3(p);
+                // What lies inside another body has no air around it.
+                let hidden = others.iter().any(|(shape, into)| holds(shape, *into, p));
+                let [x, y, z] = p.to_array().map(|v| f64::from(v) * scale);
+                Slice { at: [x, y, z - middle], area: if hidden { 0.0 } else { f64::from(area) * size * size } }
+            })
+            .collect();
         out.push(Body {
             name: o.name.clone(),
             axis: axis.to_array().map(f64::from),
@@ -76,6 +104,7 @@ pub(super) fn bodies(scene: &Scene, playhead: f32, scale: f64) -> Vec<Body> {
             diameter: f64::from((height * width).sqrt()) * size,
             wetted: wetted * scale * scale,
             side: side * scale * scale,
+            slices,
         });
     }
     out
@@ -95,7 +124,7 @@ mod tests {
     #[test]
     fn a_long_ellipsoid_has_the_skin_that_the_textbook_gives() {
         let (a, b) = (3.0f64, 0.5f64);
-        let found = bodies(&alone(Shape::Ellipsoid { size: Vec3::new(6.0, 1.0, 1.0) }), 0.0, 0.1);
+        let found = bodies(&alone(Shape::Ellipsoid { size: Vec3::new(6.0, 1.0, 1.0) }), 0.0, 0.1, 0.0);
         let e = (1.0 - (b / a).powi(2)).sqrt();
         let skin = 2.0 * std::f64::consts::PI * b * b * (1.0 + a / (b * e) * e.asin());
         let body = &found[0];
@@ -116,28 +145,28 @@ mod tests {
             (Shape::Box { size: Vec3::new(4.0, 0.5, 0.5) }, false),
             (Shape::Cylinder { d: 0.5, len: 4.0 }, false),
         ] {
-            assert_eq!(bodies(&alone(shape.clone()), 0.0, 1.0).len(), usize::from(counted), "{shape:?}");
+            assert_eq!(bodies(&alone(shape.clone()), 0.0, 1.0, 0.0).len(), usize::from(counted), "{shape:?}");
         }
         let mut across = alone(fuselage(0.2, 0.3));
         across.objects[0].base.rot.y = 90.0;
-        assert!(bodies(&across, 0.0, 1.0).is_empty());
+        assert!(bodies(&across, 0.0, 1.0, 0.0).is_empty());
     }
 
     /// Two halves of one body in one another are one body: what is inside touches no air.
     #[test]
     fn hidden_skin_does_not_count() {
         let mut scene = alone(Shape::Fuselage { length: 4.0, diameter: 0.5, nose: 0.2, tail: 0.3 });
-        let whole = bodies(&scene, 0.0, 1.0)[0].wetted;
+        let whole = bodies(&scene, 0.0, 1.0, 0.0)[0].wetted;
         scene.objects.push(Object::new("inside", Shape::Fuselage { length: 2.0, diameter: 0.3, nose: 0.2, tail: 0.3 }));
-        let both = bodies(&scene, 0.0, 1.0);
+        let both = bodies(&scene, 0.0, 1.0, 0.0);
         assert_eq!((both.len(), both[1].wetted), (2, 0.0));
         assert_eq!(both[0].wetted, whole);
         // The boom of the glider begins inside its fuselage.
-        let glider = bodies(&presets::get("sailplane").unwrap(), 0.0, 1.0);
+        let glider = bodies(&presets::get("sailplane").unwrap(), 0.0, 1.0, 0.0);
         let boom = glider.iter().find(|b| b.name == "tail boom").unwrap();
         let mut bare = presets::get("sailplane").unwrap();
         bare.objects.retain(|o| o.name != "fuselage");
-        let free = bodies(&bare, 0.0, 1.0).remove(0);
+        let free = bodies(&bare, 0.0, 1.0, 0.0).remove(0);
         assert!((0.6..0.9).contains(&(boom.wetted / free.wetted)), "{} {}", boom.wetted, free.wetted);
     }
 }

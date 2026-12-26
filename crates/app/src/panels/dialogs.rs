@@ -15,6 +15,7 @@ pub fn show(app: &mut Studio, ctx: &Context) {
     if app.guarded.is_some() {
         unsaved_changes(app, ctx);
     }
+    super::tape::dialog(app, ctx);
     message(app, ctx);
 }
 

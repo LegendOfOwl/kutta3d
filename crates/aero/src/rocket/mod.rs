@@ -1,7 +1,9 @@
-//! A finned rocket that coasts: normal force, centre of pressure and drag below Mach 0.8.
+//! A finned rocket: normal force, centre of pressure and drag up to Mach 5.
 //!
 //! * `normal`: the method of J. S. and J. A. Barrowman, with the lift of the body at larger angles.
 //! * `drag`: drag at zero angle, split into its causes.
+//! * `flight`: thrust, weight and drag together, up to the highest point.
+//! * `wave`: drag of noses and boat tails faster than sound, tables from the live flow of `k3d_gas`.
 //!
 //! Sources, all opened for this module:
 //! * [1] Barrowman and Barrowman, The Theoretical Prediction of the Center of Pressure, 1966,
@@ -14,22 +16,35 @@
 //!   1967, <https://ntrs.nasa.gov/citations/19670020050>: measurements, see `tests/rocket.rs`.
 //! * [5] Nakka, Experimental Rocketry, appendix B: six fins, and the 10 degrees up to which the method
 //!   holds, <https://www.nakka-rocketry.net/RD_Appendix_B.html>
+//! * [6] Babb and Fuller, Static Stability Investigation of a Sounding-Rocket Vehicle at Mach Numbers From 1.50
+//!   to 4.63, NASA TN D-4014, 1967, <https://ntrs.nasa.gov/citations/19670020031>: measurements.
+//! * [7] Dupuis and Hathaway, Aeroballistic Range Tests of the Basic Finner Reference Projectile at Supersonic
+//!   Velocities, DREV TM-9703, 1997, <https://archive.org/details/DTIC_ADA636861>: measurements in free flight.
+//! * [8] Syvertson and Dennis, A Second-Order Shock-Expansion Method Applicable to Bodies of Revolution Near Zero
+//!   Lift, NACA Report 1328, 1957, <https://ntrs.nasa.gov/citations/19930091011>: measurements in its tables.
 //!
 //! SI units; angles in degrees in the interface. Lengths along the axis count from the tip of the
 //! nose. Coefficients are over the frontal area of the body.
 
 mod drag;
+mod flight;
 mod normal;
+mod wave;
 
 pub use drag::*;
+pub use flight::*;
 pub use normal::*;
 
 use crate::rotor::Air;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
-/// Up to here the methods hold; none of them knows shocks.
-pub const MAX_MACH: f64 = 0.8;
+/// Up to here no shocks are expected, and the methods of subsonic flight hold.
+pub const SUBSONIC: f64 = 0.8;
+/// From here on all of the flow counts as faster than sound. Between the two the drag is a bridge between both methods.
+pub const SUPERSONIC: f64 = 1.2;
+/// Up to here the measurements reach.
+pub const MAX_MACH: f64 = 5.0;
 /// Largest angle for which numbers are given, degrees ([5]).
 pub const MAX_ANGLE: f64 = 10.0;
 
@@ -66,6 +81,24 @@ impl Nose {
     }
 }
 
+/// The section of a fin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Edges {
+    /// Cut from a sheet: a round front and a back as thick as the fin.
+    #[default]
+    Sheet,
+    /// Sharp in front and behind, thickest in the middle.
+    Sharp,
+    /// Sharp in front, thickest at its back.
+    Wedge,
+}
+
+impl Edges {
+    fn has_back(self) -> bool {
+        self != Edges::Sharp
+    }
+}
+
 /// Identical fins, evenly spaced around the body.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fins {
@@ -77,8 +110,7 @@ pub struct Fins {
     /// How far the front of the tip lies behind the front of the root.
     pub sweep: f64,
     pub thickness: f64,
-    /// A back as thick as the fin, as cut from a sheet; false: it ends in an edge.
-    pub blunt: bool,
+    pub edges: Edges,
     /// Front of the root, from the tip of the nose.
     pub front: f64,
 }
@@ -259,7 +291,7 @@ impl State {
 pub enum Verdict {
     /// Turns over.
     Unstable,
-    /// Less than one calibre: no reserve. Near `MAX_MACH` more is asked for, see `allowance`.
+    /// Less than one calibre: no reserve. Near the speed of sound more is asked for, see `allowance`.
     Marginal,
     Stable,
     /// More than `MANY_CALIBRES`: turns strongly into a side wind.
@@ -274,10 +306,12 @@ pub const MANY_CALIBRES: f64 = 2.0;
 pub const FAST: f64 = 0.6;
 
 /// What a verdict asks for beyond the usual calibre. The centre of the Arcas ([4]) was calculated up to 0.4
-/// calibres too far back at Mach 0.6 and up to 1.2 at Mach 0.8. The rule of one calibre lives with the first; the
-/// difference is added here, so that the same reserve is left. A precaution after one rocket, not a correction.
+/// calibres too far back at Mach 0.6 and up to 1.2 at Mach 0.8; from Mach 1.2 on it lay behind the calculated one ([4],
+/// [6]). The rule of one calibre lives with the first; the difference is added here, so that the same reserve is left. A
+/// precaution after one rocket, not a correction. At Mach 1 the long Arcas was off by 1.8 calibres for a moment, which is
+/// not asked for: a rocket passes it in a fraction of a second.
 pub fn allowance(mach: f64) -> f64 {
-    0.8 * ((mach - FAST) / (MAX_MACH - FAST)).clamp(0.0, 1.0)
+    along(&[(FAST, 0.0), (SUBSONIC, 0.8), (1.05, 0.8), (SUPERSONIC, 0.0)], mach)
 }
 
 impl Verdict {

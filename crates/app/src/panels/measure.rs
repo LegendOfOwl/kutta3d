@@ -1,7 +1,7 @@
 //! The measurement panel: the frame, the coefficients of any body and the conversion to a real size. What only one
 //! subject has comes from its area.
 
-use super::{collapse_button, plot};
+use super::{collapse_button, plot, tape};
 use crate::{
     areas,
     shell::{
@@ -34,6 +34,9 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
                 app.panels.right = false;
             }
         });
+        if tape::measurements(app, ui) {
+            return;
+        }
         areas::summary(app, ui);
         let coefficients = areas::has_forces(app) && areas::has_coefficients(app);
         let leads = coefficients && areas::leads_with_coefficients(app);

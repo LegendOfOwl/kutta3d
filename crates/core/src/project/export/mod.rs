@@ -4,6 +4,7 @@
 pub mod rotor;
 
 use crate::{
+    analysis::rocket::RocketReport,
     analysis::wing::{
         Report, SectionReport,
         flight::Power,
@@ -13,7 +14,7 @@ use crate::{
     project::files,
     text::Lang,
 };
-use k3d_aero::performance::Level;
+use k3d_aero::{performance::Level, rocket};
 use std::{
     fmt::Write,
     path::Path,
@@ -31,6 +32,8 @@ pub enum Table {
     Measures,
     /// Level flight over the speed.
     Flight,
+    /// A rocket from the start to its highest point.
+    Launch,
     /// Propeller over the advance ratio, helicopter over the speed.
     RotorCurve,
     BladeLoads,
@@ -42,7 +45,7 @@ impl Table {
             Table::WingPolar => "wing-polar.csv",
             Table::Span => "span-loads.csv",
             Table::Measures => "wing-measure.csv",
-            Table::Flight => "flight.csv",
+            Table::Flight | Table::Launch => "flight.csv",
             Table::RotorCurve => "rotor-curve.csv",
             Table::BladeLoads => "blade-loads.csv",
             Table::SectionPolars | Table::SectionTexts => "section-polars.csv",
@@ -176,6 +179,26 @@ pub fn flight(scene: &str, level: &Level, power: Option<&Power>, speeds: &[f64])
     out
 }
 
+/// A rocket with its motor, moment by moment.
+pub fn launch(scene: &str, r: &RocketReport, f: &rocket::Flight) -> String {
+    let (m, s) = (&r.motor, &r.start);
+    let mut out = format!(
+        "# Kutta 3D, flight of a rocket, scene {}\n\
+         # Source: fast analysis (Barrowman, tables for the wave drag), not the flow simulation. Still air, no parachute\n\
+         # Motor {:.2} N s, {:.2} s, propellant {:.4} kg; rocket without it {:.4} kg; rail {:.2} m, {:.1} deg from the vertical, {:.0} m over the sea\n\
+         time_s,height_m,range_m,speed_m_s,Mach,acceleration_m_s2,thrust_N,drag_N,CD,mass_kg,margin_calibres\n",
+        scene.replace(['\n', '\r'], " "), m.impulse(), m.burn(), m.propellant, s.mass, s.rail, s.tilt, s.site,
+    );
+    for m in &f.path {
+        let _ = writeln!(
+            out,
+            "{:.4},{:.3},{:.3},{:.4},{:.5},{:.4},{:.4},{:.5},{:.5},{:.5},{:.4}",
+            m.time, m.height, m.range, m.speed, m.mach, m.acceleration, m.thrust, m.drag, m.cd, m.mass, m.margin,
+        );
+    }
+    out
+}
+
 fn rows(out: &mut String, level: &Level, speeds: &[f64], more: impl Fn(f64) -> String) {
     for v in speeds {
         if let (Some(drag), Some(sink)) = (level.drag(*v), level.sink(*v)) {
@@ -275,6 +298,20 @@ mod tests {
     fn report(preset: &str, alpha: f32) -> Report {
         let scene = Arc::new(presets::get(preset).unwrap());
         report_for(Request { scene, playhead: 0.0, alpha, beta: 0.0, settings: Settings::at_re(1e6) }).unwrap()
+    }
+
+    #[test]
+    fn a_launch_as_a_table() {
+        let scene = k3d_geom::presets::get("rocket").unwrap();
+        let r = RocketReport::of(&scene, 0.9, 100.0, 0.0, 0.0).unwrap();
+        let f = r.launch().unwrap();
+        let text = launch("a\nb", &r, &f);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert!(text.contains("scene a b") && lines.len() == f.path.len() + 1);
+        let columns = lines[0].split(',').count();
+        assert!(columns == 11 && lines[1..].iter().all(|l| l.split(',').count() == columns && l.split(',').all(|v| v.parse::<f64>().is_ok_and(f64::is_finite))));
+        let last: Vec<f64> = lines[lines.len() - 1].split(',').map(|v| v.parse().unwrap()).collect();
+        assert!((last[1] - f.top.height).abs() < 0.01 && last[3] < 0.1);
     }
 
     #[test]

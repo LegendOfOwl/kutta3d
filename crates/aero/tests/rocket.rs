@@ -1,4 +1,4 @@
-//! Theory, limits, and measurements of a finned rocket below the speed of sound.
+//! Theory, limits, and measurements of a finned rocket below and above the speed of sound.
 
 use k3d_aero::{rocket::*, rotor::Air};
 use std::f64::consts::PI;
@@ -8,7 +8,7 @@ fn plain(nose: Nose) -> Rocket {
 }
 
 fn fins(count: u32) -> Fins {
-    Fins { count, root: 0.10, tip: 0.05, span: 0.06, sweep: 0.05, thickness: 0.003, blunt: true, front: 0.9 }
+    Fins { count, root: 0.10, tip: 0.05, span: 0.06, sweep: 0.05, thickness: 0.003, edges: Edges::Sheet, front: 0.9 }
 }
 
 fn finned(count: u32) -> Rocket {
@@ -72,9 +72,63 @@ fn fins_reach_the_limits_of_theory() {
     // Without a body there is nothing to add; the gain never exceeds two.
     assert!(close(f.interference(1e-9), 1.0, 1e-6) && f.interference(1e3) < 2.0);
     // A rectangle carries at its quarter chord, a triangle with a straight back at 2/3 of its sweep... of the mean chord.
-    assert!(close(Fins { sweep: 0.0, root: 0.1, tip: 0.1, ..f }.centre(), 0.025, 1e-12));
+    assert!(close(Fins { sweep: 0.0, root: 0.1, tip: 0.1, ..f }.centre(0.3), 0.025, 1e-12));
     let delta = Fins { root: 0.1, tip: 0.0, sweep: 0.1, ..f };
-    assert!(close(delta.centre(), 0.1 / 3.0 + 0.25 * (2.0 / 3.0 * 0.1), 1e-12));
+    assert!(close(delta.centre(0.3), 0.1 / 3.0 + 0.25 * (2.0 / 3.0 * 0.1), 1e-12));
+}
+
+/// Linear theory has exact answers for both, over the area and per radian: a rectangle whose tips do not reach each other,
+/// 4 / beta (1 - 1 / (2 beta A)), carrying at (x - 2/3) / (2x - 1) of its chord; and a triangle with slower-than-sound edges,
+/// 2 pi m / E(sqrt(1 - m2)) / beta, m = beta A / 4, carrying at two thirds of its root.
+#[test]
+fn fins_faster_than_sound() {
+    let area = 0.25 * PI * 0.05 * 0.05;
+    let per_area = |f: &Fins, mach: f64| f.slope(area, mach) * area / (2.0 * f.area());
+    // Complete elliptic integral of the second kind.
+    let elliptic = |k: f64| (0..2000).map(|i| (1.0 - (k * ((i as f64 + 0.5) * PI / 4000.0).sin()).powi(2)).sqrt()).sum::<f64>() * PI / 4000.0;
+    for mach in [1.2, 1.5, 2.0, 3.0, 5.0] {
+        let beta = (mach * mach - 1.0_f64).sqrt();
+        for span in [0.05, 0.1, 0.2] {
+            let f = Fins { root: 0.1, tip: 0.1, sweep: 0.0, span, ..fins(4) };
+            let x = beta * 2.0 * span / 0.1;
+            if x > 1.0 {
+                let exact = 4.0 / beta * (1.0 - 0.5 / x);
+                assert!(close(per_area(&f, mach) / exact, 1.0, 1e-9), "rectangle {mach} {span}: {} {exact}", per_area(&f, mach));
+                assert!(close(f.centre(mach) / 0.1, (x - 2.0 / 3.0) / (2.0 * x - 1.0), 1e-9));
+            }
+            let f = Fins { root: 0.1, tip: 0.0, sweep: 0.1, span, ..fins(4) };
+            let m = beta * span / 0.1;
+            if m < 1.0 {
+                let exact = 2.0 * PI * m / elliptic((1.0 - m * m).sqrt()) / beta;
+                assert!(close(per_area(&f, mach) / exact, 1.0, 1e-3), "triangle {mach} {span}: {} {exact}", per_area(&f, mach));
+                assert!(mach < (1.0 + 0.25 * (0.1 / span).powi(2)).sqrt() || close(f.centre(mach), 0.2 / 3.0, 1e-9));
+            }
+        }
+    }
+    // Lift and its place pass the speed of sound without a step.
+    let f = fins(4);
+    for (a, b) in [(0.799999, 0.800001), (0.999999, 1.000001)] {
+        assert!(close(f.slope(area, a) / f.slope(area, b), 1.0, 3e-3) && close(f.centre(a), f.centre(b), 1e-6));
+    }
+}
+
+/// Every part of the drag is continuous over the Mach number and finite, for all noses and edges.
+#[test]
+fn the_drag_has_no_steps() {
+    let air = Air::default();
+    for nose in [Nose::Cone, Nose::Ogive, Nose::Ellipse] {
+        for edges in [Edges::Sheet, Edges::Sharp, Edges::Wedge] {
+            for sweep in [0.0, 0.05, 0.2] {
+                let r = Rocket { nose, tail: Some(Tail { length: 0.05, diameter: 0.035 }), fins: Some(Fins { edges, sweep, front: 0.85, ..fins(4) }), ..plain(nose) };
+                let all: Vec<Drag> = (1..5000).map(|i| r.at(f64::from(i) * 1e-3 * air.sound, &air).unwrap().drag).collect();
+                for (i, w) in all.windows(2).enumerate() {
+                    let parts = |d: &Drag| [d.body_friction, d.fin_friction, d.nose, d.tail, d.fins, d.base];
+                    let ok = i < 20 || parts(&w[0]).iter().zip(parts(&w[1])).all(|(a, b)| (a - b).abs() < 0.012 && b >= -1e-9 && b.is_finite());
+                    assert!(ok, "{nose:?} {edges:?} {sweep} near Mach {}: {:?} {:?}", 1e-3 * i as f64, w[0], w[1]);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -137,7 +191,7 @@ fn drag_adds_up_and_answers() {
     let drag = |r: &Rocket| slow(r).drag;
     assert!(drag(&Rocket { roughness: 2e-4, ..r }).friction() > s.friction());
     assert!(drag(&Rocket { tail: Some(Tail { length: 0.08, diameter: 0.035 }), ..r }).base < 0.5 * s.base);
-    let sharp = Rocket { fins: Some(Fins { blunt: false, ..fins(4) }), ..r };
+    let sharp = Rocket { fins: Some(Fins { edges: Edges::Sharp, ..fins(4) }), ..r };
     assert!(drag(&sharp).fins < 0.3 * s.fins);
     assert!(drag(&plain(Nose::Ogive)).fins == 0.0 && drag(&plain(Nose::Ogive)).fin_friction == 0.0);
     // Smooth in the speed, finite up to the end, and nothing beyond.
@@ -150,7 +204,7 @@ fn drag_adds_up_and_answers() {
 #[test]
 fn it_says_where_it_ends() {
     let (air, r) = (Air::default(), finned(4));
-    assert!(matches!(r.at(0.81 * air.sound, &air), Err(Problem::TooFast(m)) if close(m, 0.81, 1e-9)));
+    assert!(matches!(r.at(5.1 * air.sound, &air), Err(Problem::TooFast(m)) if close(m, 5.1, 1e-9)));
     assert!([0.0, -3.0, f64::NAN].iter().all(|v| matches!(r.at(*v, &air), Err(Problem::NoSpeed))));
     let f = fins(4);
     let with = |f: Fins| Rocket { fins: Some(f), ..r }.check();
@@ -180,7 +234,7 @@ fn verdicts() {
 fn arcas(length: f64, with_fins: bool) -> Rocket {
     let d = 0.0572;
     let cone = 0.5 * (1.0 - 0.65) / 15f64.to_radians().tan();
-    let f = Fins { count: 4, root: 1.46 * d, tip: 0.93 * d, span: 0.955 * d, sweep: 0.53 * d, thickness: 0.07 * d, blunt: false, front: (length - 0.16 - 1.46) * d };
+    let f = Fins { count: 4, root: 1.46 * d, tip: 0.93 * d, span: 0.955 * d, sweep: 0.53 * d, thickness: 0.07 * d, edges: Edges::Sharp, front: (length - 0.16 - 1.46) * d };
     Rocket {
         nose: Nose::Ogive,
         nose_length: 4.71 * d,
@@ -245,5 +299,82 @@ fn the_arcas_in_the_tunnel() {
         let c = drag.total() - drag.base;
         println!("  length {length} d, Mach {mach}, fins {with_fins}: measured {measured}, here {c:.3}; base here {:.3}", drag.base);
         assert!((c / measured - 1.0).abs() < 0.35);
+    }
+}
+
+/// Faster than sound, with figure 4 (chamber pressure), 5, 6 and 7 of NASA TN D-4014. The base of the model carried a sting, so its
+/// drag there is taken from the pressure in the chamber (3.175 of 3.734 cm wide) and left out on both sides.
+#[test]
+fn the_arcas_faster_than_sound() {
+    let chamber = (3.734f64 / 3.175).powi(2);
+    println!("axial force at zero angle without the base");
+    let all = [
+        (SHORT, false, [0.347, 0.333, 0.289, 0.240, 0.180, 0.152], [0.006, 0.013, 0.030, 0.028, 0.019, 0.012]),
+        (SHORT, true, [0.535, 0.470, 0.382, 0.305, 0.230, 0.200], [0.032, 0.032, 0.036, 0.031, 0.021, 0.014]),
+        (LONG, false, [f64::NAN, 0.365, 0.322, 0.262, 0.203, 0.175], [f64::NAN, 0.030, 0.022, 0.021, 0.015, 0.009]),
+        (LONG, true, [f64::NAN, 0.505, 0.410, 0.335, 0.258, 0.225], [f64::NAN, 0.039, 0.029, 0.025, 0.019, 0.011]),
+    ];
+    for (length, with_fins, whole, behind) in all {
+        for (i, mach) in [1.5, 1.8, 2.3, 2.96, 3.96, 4.63].into_iter().enumerate().filter(|(i, _)| whole[*i].is_finite()) {
+            let measured = whole[i] - behind[i] * chamber;
+            let d = tunnel(&arcas(length, with_fins), mach).drag;
+            let c = d.total() - d.base;
+            println!("  length {length} d, Mach {mach}, fins {with_fins}: measured {measured:.3}, here {c:.3} ({:+.0}%): friction {:.3} {:.3}, nose {:.3}, tail {:.3}, fins {:.3}; base {:.3} / {:.3}", 100.0 * (c / measured - 1.0), d.body_friction, d.fin_friction, d.nose, d.tail, d.fins, d.base, behind[i] * chamber);
+            assert!((c / measured - 1.0).abs() < 0.15);
+        }
+    }
+    println!("around the speed of sound, NASA TN D-4013, figures 11 and 12");
+    for (length, with_fins, points) in [
+        (SHORT, false, [(0.9, 0.262), (0.95, 0.297), (1.0, 0.42), (1.05, 0.435), (1.1, 0.435), (1.2, 0.435)]),
+        (SHORT, true, [(0.9, 0.42), (0.95, 0.57), (1.0, 0.688), (1.05, 0.687), (1.1, 0.665), (1.2, 0.595)]),
+        (LONG, false, [(0.9, 0.267), (0.95, 0.30), (1.0, 0.37), (1.05, 0.395), (1.1, 0.407), (1.2, 0.42)]),
+        (LONG, true, [(0.9, 0.45), (0.95, 0.60), (1.0, 0.725), (1.05, 0.727), (1.1, 0.697), (1.2, 0.622)]),
+    ] {
+        for (mach, measured) in points {
+            let d = tunnel(&arcas(length, with_fins), mach).drag;
+            let c = d.total() - d.base;
+            println!("  length {length} d, Mach {mach}, fins {with_fins}: measured {measured:.3}, here {c:.3} ({:+.0}%): nose {:.3}, tail {:.3}, fins {:.3}", 100.0 * (c / measured - 1.0), d.nose, d.tail, d.fins);
+            assert!((c / measured - 1.0).abs() < if with_fins { 0.2 } else { 0.36 });
+        }
+    }
+    println!("centre of pressure, per cent of the length");
+    for (length, points) in [
+        (SHORT, vec![(0.9, 71.5), (1.0, 83.5), (1.1, 87.0), (1.2, 85.0), (1.5, 78.3), (2.0, 74.5), (3.0, 66.5), (4.0, 60.5), (4.63, 56.5)]),
+        (LONG, vec![(0.9, 76.0), (1.0, 71.5), (1.1, 74.0), (1.2, 82.0), (1.8, 77.3), (2.0, 75.0), (3.0, 66.0), (4.0, 59.5), (4.63, 55.5)]),
+    ] {
+        for (mach, measured) in points {
+            let lift = tunnel(&arcas(length, true), mach).lift;
+            let x = 100.0 * lift.centre / (length * 0.0572);
+            println!("  length {length} d, Mach {mach}: measured {measured}, here {x:.1}, off by {:+.2} calibres; slope {:.2}", 0.01 * (x - measured) * length, lift.slope);
+            // From Mach 1.2 on it lies ahead of the measured one, which is the careful side.
+            assert!((-2.0..if mach < 1.2 { 1.9 } else { 0.0 }).contains(&(0.01 * (x - measured) * length)));
+        }
+    }
+}
+
+/// The Basic Finner of table IX and figure 2 of DREV TM-9703: 30 mm across, a cone of 10 degrees, four square fins that are
+/// wedges of 8 per cent. In free flight, with its base. The surface is taken as machined steel.
+#[test]
+#[expect(clippy::approx_constant, reason = "one of the shots flew at Mach 2.718")]
+fn the_basic_finner_in_free_flight() {
+    let d = 0.03;
+    let f = Fins { count: 4, root: d, tip: d, span: d, sweep: 0.0, thickness: 0.08 * d, edges: Edges::Wedge, front: 9.0 * d };
+    let r = Rocket { nose: Nose::Cone, nose_length: 2.84 * d, diameter: d, length: 10.0 * d, tail: None, fins: Some(f), roughness: 1.6e-6 };
+    let air = Air::default();
+    // Mach number, drag, slope of the normal force and of the moment about 5.5 calibres.
+    for (mach, cx, cn, cm) in [
+        (1.077, 0.863, 18.47, -52.648),
+        (1.293, 0.731, 18.27, -50.968),
+        (1.832, 0.585, 11.78, -27.976),
+        (2.375, 0.484, 10.52, -18.904),
+        (2.718, 0.435, 9.01, -15.199),
+        (3.147, 0.373, 8.69, -12.456),
+        (3.734, 0.309, 8.32, -9.533),
+        (4.300, 0.271, 7.74, -7.853),
+    ] {
+        let s = r.at(mach * air.sound, &air).unwrap();
+        let (c, x, centre) = (s.drag.total(), s.lift.centre / d, 5.5 - cm / cn);
+        println!("Mach {mach}: CD measured {cx}, here {c:.3} ({:+.0}%); slope {cn}, here {:.2}; centre {centre:.2} d, here {x:.2} d", 100.0 * (c / cx - 1.0), s.lift.slope);
+        assert!((-0.16..0.03).contains(&(c / cx - 1.0)) && (-0.25..0.0).contains(&(x - centre)) && (0.75..1.0).contains(&(s.lift.slope / cn)));
     }
 }

@@ -4,7 +4,8 @@
 use crate::{
     Moment, ViewSettings,
     gpu::{Card, Draw, Maker, Targets, group},
-    view::{Rake, Smoke},
+    tape,
+    view::{Rake, Smoke, SmokeTint},
 };
 use glam::{Vec3, Vec4};
 use k3d_geom::types::Domain;
@@ -40,9 +41,14 @@ impl Plan {
     }
 }
 
+/// How many there will be with these settings.
+pub fn particles(s: &Smoke, r: &Rake, d: &Domain) -> u32 {
+    Plan::new(s, r, d).particles()
+}
+
 /// Life of a smoke particle in cells of flow: the tunnel length plus a
 /// reserve for the slow air of the wake.
-fn life(d: &Domain) -> f32 {
+pub fn life(d: &Domain) -> f32 {
     d.n[0] as f32 * 1.3
 }
 
@@ -65,18 +71,20 @@ impl Pipes {
 }
 
 pub(crate) struct Layer {
-    nodes: Buffer,
+    pub nodes: Buffer,
     rw: BindGroup,
     ro: BindGroup,
     /// `None` asks for a refill.
     plan: Option<Plan>,
     /// Fraction of a smoke life, 0..1. f64: it accumulates for hours.
-    clock: f64,
+    pub clock: f64,
 }
 
 /// What one picture has to do.
 pub(crate) struct Work {
     pub on: bool,
+    /// The nodes come from a recording, see tape.rs.
+    pub tape: bool,
     plan: Plan,
     /// Cells of flow.
     life: f32,
@@ -85,7 +93,11 @@ pub(crate) struct Work {
 
 impl Work {
     pub fn moves(&self) -> bool {
-        self.on && self.advance > 0.0
+        self.on && !self.tape && self.advance > 0.0
+    }
+
+    pub fn particles(&self) -> u32 {
+        self.plan.particles()
     }
 }
 
@@ -113,7 +125,7 @@ impl Layer {
 
     pub fn prepare(&mut self, card: &Card, t: &Targets, m: &Moment, v: &ViewSettings) -> Work {
         let on = m.flow && v.smoke.on && v.smoke.strength > 0.0;
-        let mut work = Work { on, plan: Plan::new(&v.smoke, &v.rake, &m.d), life: life(&m.d), advance: m.advance };
+        let mut work = Work { on, tape: false, plan: Plan::new(&v.smoke, &v.rake, &m.d), life: life(&m.d), advance: m.advance };
         if !on {
             // Stale once the flow moves on without it.
             self.plan = None;
@@ -124,13 +136,27 @@ impl Layer {
             self.plan = Some(work.plan);
             // A whole life at once fills the tunnel.
             work.advance = work.life;
-            let size = work.plan.particles() as u64 * 16;
-            if size > self.nodes.size() || size < self.nodes.size() / 4 {
-                let usage = BufferUsages::STORAGE;
-                self.nodes = card.dev.create_buffer(&BufferDescriptor { label: Some("smoke nodes"), size, usage, mapped_at_creation: false });
-                self.rebind(card, t);
-            }
+            self.make_room(card, t, work.plan.particles() as u64 * 16);
         }
+        work
+    }
+
+    fn make_room(&mut self, card: &Card, t: &Targets, size: u64) {
+        if size > self.nodes.size() || size < self.nodes.size() / 4 {
+            let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
+            self.nodes = card.dev.create_buffer(&BufferDescriptor { label: Some("smoke nodes"), size, usage, mapped_at_creation: false });
+            self.rebind(card, t);
+        }
+    }
+
+    /// The same for a picture from a recording. The live smoke begins anew afterwards.
+    pub fn prepare_tape(&mut self, card: &Card, t: &Targets, m: &Moment, v: &ViewSettings, player: &tape::Player) -> Work {
+        let on = m.flow && v.smoke.on && v.smoke.strength > 0.0;
+        let work = Work { on, tape: true, plan: Plan::new(&v.smoke, &v.rake, &m.d), life: life(&m.d), advance: player.span() };
+        self.plan = None;
+        self.clock = player.clock(work.life).rem_euclid(1.0);
+        // Behind the nodes stand their speeds.
+        self.make_room(card, t, work.plan.particles() as u64 * 32);
         work
     }
 
@@ -140,7 +166,7 @@ impl Layer {
             Vec4::new(
                 v.radius.clamp(1e-4, 1.0) * l,
                 v.strength.clamp(0.0, 4.0),
-                v.tint as u32 as f32,
+                if w.tape && v.tint != SmokeTint::White { 3.0 } else { v.tint as u32 as f32 },
                 (w.on && v.inlet) as u32 as f32,
             ),
         ]

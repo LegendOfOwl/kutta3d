@@ -9,4 +9,5 @@ pub mod foil;
 pub mod performance;
 pub mod rocket;
 pub mod rotor;
+pub mod supersonic;
 pub mod wing;

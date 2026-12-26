@@ -2,7 +2,7 @@
 //! of them side by side; `headless` runs one without a window.
 //!
 //! Around it: `gpu` finds a graphics card, `builder` turns scenes into tunnels on a thread, `metrics` averages the
-//! forces, `tuning` finds the resolution that suits the card, `span`, `rocket` and `picking` read things off the
+//! forces, `tape` holds a recording, `tuning` finds the resolution that suits the card, `span`, `rocket` and `picking` read things off the
 //! engine. The solver itself is in `crates/sim`, the drawing in `crates/render`.
 
 pub mod builder;
@@ -14,4 +14,5 @@ pub mod pair;
 pub mod picking;
 pub mod rocket;
 pub mod span;
+pub mod tape;
 pub mod tuning;

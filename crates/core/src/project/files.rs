@@ -1,7 +1,10 @@
 //! Reading and writing files, with messages a user can act on.
 
 use crate::{
-    flow::engine,
+    flow::{
+        engine,
+        tape::{self, Tape},
+    },
     project::setup::{self, Extras, Setup},
     text::Message,
 };
@@ -16,9 +19,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-pub const OPEN_EXTENSIONS: [&str; 14] = ["k3d", "step", "stp", "stl", "obj", "glb", "gltf", "3mf", "ply", "off", "svg", "dat", "afoil", "xml"];
+pub const OPEN_EXTENSIONS: [&str; 15] = ["k3d", "step", "stp", "stl", "obj", "glb", "gltf", "3mf", "ply", "off", "svg", "dat", "afoil", "xml", tape::EXTENSION];
 
 /// Files that only their own CAD program reads, or that would take a whole CAD kernel.
 const OF_CAD_PROGRAMS: [&str; 22] = [
@@ -31,7 +35,7 @@ pub fn extension(path: &Path) -> String {
 
 /// Files that hold a whole scene; the others hold objects to add to one.
 pub fn is_scene(path: &Path) -> bool {
-    matches!(extension(path).as_str(), "k3d" | "afoil")
+    matches!(extension(path).as_str(), "k3d" | "afoil" | tape::EXTENSION)
 }
 
 fn cannot_read(path: &Path, detail: impl std::fmt::Display) -> Message {
@@ -74,6 +78,9 @@ fn cause(path: &Path, detail: &str) -> (String, String) {
             &format!("yüzeylerin çoğu çözülemedi ({detail}). Aynı modeli STL olarak kaydedip deneyin."),
             &format!("most of its faces could not be read ({detail}). Try the same model saved as STL."),
         ),
+        "recording: cut short" => known("kayıt yarım kalmış.", "the recording was cut short."),
+        "recording: memory" => known("bilgisayarın belleğine sığmıyor.", "it does not fit into the memory of the computer."),
+        _ if detail.starts_with("recording: ") => known("bozuk ya da bir Kutta 3D kaydı değil.", "it is damaged or not a recording of Kutta 3D."),
         "glTF: no scene" => known("içinde sahne yok.", "it holds no scene."),
         "SVG has no drawable outlines" => known("içinde çizilebilir bir dış hat yok.", "it holds no outline that can be drawn."),
         "wing: panel without length" => known(
@@ -121,12 +128,17 @@ fn cause(path: &Path, detail: &str) -> (String, String) {
 
 /// Write to a temporary file in the same folder first, so that a failure never damages the old one.
 pub fn write_atomically(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_atomically_with(path, |file| file.write_all(content))
+}
+
+/// The same for content that is written piece by piece.
+pub(crate) fn write_atomically_with(path: &Path, content: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
     let write = || -> std::io::Result<()> {
         let mut file = fs::File::create(&temporary)?;
-        file.write_all(content)?;
+        content(&mut file)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)
@@ -154,6 +166,10 @@ pub fn cannot_save(detail: impl std::fmt::Display) -> Message {
 
 /// Any supported file as a scene, with what else a scene file holds.
 pub fn open(path: &Path) -> Result<(Scene, Extras), Message> {
+    if extension(path) == tape::EXTENSION {
+        let (tape, extras) = Tape::load(path).map_err(|e| cannot_read(path, e))?;
+        return Ok(((*tape.about.scene).clone(), Extras { tape: Some(Arc::new(tape)), ..extras }));
+    }
     if extension(path) == "xml" {
         let (scene, metres, note) = load_plane(path)?;
         // The size comes with the file.
@@ -303,7 +319,7 @@ mod tests {
             power: crate::analysis::wing::flight::Power { on: false, battery_wh: 740.0, usable: 70.0, efficiency: 55.0, watts: 2400.0, propeller: 0.55, electronics: 12.0 },
             camera_path: vec![camera, CameraKey { t: 2.5, yaw: 40.1, ..camera }],
         };
-        let extras = Extras { setup: Some(setup), camera: Some(camera), analysis: Some(crate::project::setup::Page::Span), note: None };
+        let extras = Extras { setup: Some(setup), camera: Some(camera), analysis: Some(crate::project::setup::Page::Span), note: None, tape: None };
         let save = |scene: &Scene, path: &Path| super::save(scene, &extras, path);
         save(&scene, &path).unwrap();
         save(&scene, &path).unwrap(); // overwrites

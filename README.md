@@ -58,9 +58,15 @@ cargo run --release -p kutta3d
   and, for a helicopter of the mass you enter, the power over speed; the program finds the blade angles by itself. The flow gets that thrust
   and swirl as a disc, so you see the slipstream speed up, contract and turn, and what it does to a wing behind it.
   The "windmilling propeller" is another thing: its blades are walls that turn in the flow, so their wake and tip vortices are simulated, but slowly and without thrust.
-- **Rockets below the speed of sound:** nose, body, boat tail and three to six fins, with the mass and the centre of gravity that you enter.
+- **Rockets up to Mach 5:** nose, body, boat tail and three to six fins, with the mass and the centre of gravity that you enter.
   Whether it is stable, by how many calibres, where the centre of pressure lies and what the drag is made of comes from the method of Barrowman and
-  changes while you drag; both centres are marked on the rocket. The flow shows it coasting, with the motor off. No motors, flight paths, stages or supersonic flow.
+  changes while you drag; both centres are marked on the rocket. The flow shows it coasting, with the motor off, as slow air without shocks.
+- **Flight of a rocket (in the Analysis window):** choose a motor, or drop its thrust curve on the window (`.eng`, as [thrustcurve.org](https://www.thrustcurve.org) has them), and see
+  how high and how fast the rocket goes, how fast it leaves the rail and whether it stays stable all the way, also past the speed of sound. "Show its shock waves"
+  puts its body into the supersonic flow at the top speed. Still air; no wind, stages or parachute.
+- **Supersonic, Mach 1.2 to 5:** wedge, cone, sphere, the body of your rocket and a wing section, with their shocks live while you drag the speed or the shape.
+  A flow of its own beside the tunnel, a slice or a round body, without friction; the exact answer stands below every number that has one.
+  Colours show the shocks, Mach number, pressure, temperature or entropy, the last as the total pressure that the air has lost in its shocks.
 - **Compare two designs (key C):** freezes the present design as B and shows its flow beside the one you go on editing, with the same
   wind, angle, camera and cells; the differences stand in the measurement panel, each from one source.
 - **Fast analysis (key A):** CL, CD, L/D, Cm, polars, span loading and stability of wings within seconds, from classical methods, shown
@@ -76,10 +82,16 @@ cargo run --release -p kutta3d
   A wing goes out as a CSV table or as a plane of XFLR5 (XML with its `.dat` sections), and such a plane opens here; flaps are not part of that
   format. We checked the files by reading them back and against a plane that XFLR5 had read, not by opening a wing with breaks in XFLR5 itself.
 - **Camera path and video** at 1080p60 (needs `ffmpeg`).
+- **Recording:** the flow is worked out on a fine grid, which takes minutes, and then plays without a hitch, also slowly and back and forth, with a free
+  camera. It holds the smoke lines, the pressure on the surface and the lift over time; the other layers belong to the live flow. It can be kept as a file (`.k3rec`) or made into a video.
 - **Scene files (`.k3d`)** keep the angles, Reynolds number, real size and speed, mass, centre of gravity and camera path with the
   objects, and undo covers all of them.
 
 ![The start screen: wings, propellers, rockets or any other body, and a place for your own file](docs/baslangic.jpg)
+
+![A recording of the flow over a stalling wing, with the time line below and the lift over time on the right](docs/kayit.jpg)
+
+![A sphere faster than sound, with the shock ahead of it and the measured numbers beside the known ones](docs/supersonik.jpg)
 
 ![Air bending around a sphere](docs/kure.jpg)
 
@@ -98,6 +110,10 @@ cargo run --release -p kutta3d
 ![The windmilling propeller: blades that turn in the flow, with the wake they leave](docs/donen-pervane.jpg)
 
 ![A model rocket with its centre of pressure and centre of gravity, and the stability margin on the right](docs/roket.jpg)
+
+![The flight of a rocket: height, speed, drag over the Mach number and stability margin with a chosen motor](docs/roket-ucus.jpg)
+
+![The same rocket at its top speed, Mach 1.6: shock at the nose, expansion and second shock behind the base](docs/roket-sok.jpg)
 
 ![A sailplane of three panels, with the table of its stations](docs/planor.jpg)
 
@@ -118,6 +134,8 @@ cargo run --release -p kutta3d
 | [ ] | wind speed | Q / H / P / S / B / D | smoke / air grid / rain and dust / streamlines / smoke lines / dye |
 | Tab | next NACA section | L | play the animation |
 | A / C | analysis window / compare two designs | F1 / F11 | help / full screen |
+
+While a recording plays, Space pauses it, the left and right arrows jump by a second and . goes back to its beginning.
 
 Mouse: left button turns, right button pans, wheel zooms. Command line: `kutta3d --help`.
 
@@ -153,8 +171,8 @@ Sections compared with wind tunnel measurements, drag at the same lift, about tw
 
 So the calculated drag is on the optimistic side, more so the smaller and slower the wing is. Whole wings were not compared with measurements.
 
-Fuselages, booms and pods: friction of a turbulent layer on the skin, raised for the thickness (Hoerner), and the flow across an inclined body. Lift and
-moment of bodies are left out, so the real static margin is smaller. Only bodies that end in a slender tail and lie along the wind are counted; for an
+Fuselages, booms and pods: friction of a turbulent layer on the skin, raised for the thickness (Hoerner), and the flow across an inclined body. Their moment
+is that of a slender body (Munk) in the flow that the wing leaves at every slice; it takes stability away in pitch and yaw. The little lift of the body itself is counted (0.1% of the whole for the ready-made glider, 0.8% for the airliner), what it does to that of the wing is not. Only bodies that end in a slender tail and lie along the wind are counted; for an
 imported model or a box the program says that something is missing. Compared with the variable-density tunnel of the NACA:
 
 | Case | Drag |
@@ -163,8 +181,30 @@ imported model or a box the program says that something is missing. Compared wit
 | The same, Re 1.35e6 and 2.85e6, where a part of the layer was laminar | 3 to 27% high |
 | Round fuselage of fineness 5.9, at 0 to 12° / at 16° (TR 540) | 7% low to 2% high / 13% high |
 
+| Case (TR 540) | Measured | Here |
+|---|---|---|
+| Neutral point moved forward by the round fuselage, wing 0 / 0.25 / 0.75 chords behind its quarter point, per cent of the chord | 3.0 / 4.4 / 5.7 | 3.4 / 4.6 / 5.9 |
+| The same, wing 0.25 / 0.64 chords ahead of it, near the nose | 1.5 / 0.2 | 3.3 / 2.5 |
+| Moment of the fuselage alone at 4° / 8° / 16° | 0.016 / 0.028 / 0.038 | 0.020 / 0.037 / 0.064 |
+
+So the calculated margin is on the careful side. The ready-made glider loses 4% of its chord to its fuselage and boom, the airliner 12%.
+
 What a fuselage adds to a wing through its middle was 7 to 24% less in the same tunnel than its drag alone, as each hides a part of the other; the program
 adds all of it. Gaps, antennas and landing gear are not in it. The ready-made glider comes to a best L/D of 42 with its fuselage, 50 without.
+
+Supersonic: the Euler equations by finite volumes (MUSCL, HLLC and HLL fluxes) on square cells. Compared with exact answers (NACA Report 1135, Taylor and
+Maccoll), 384 to 640 cells high:
+
+| Case | Difference |
+|---|---|
+| Wedges and cones, Mach 1.5 to 5, half angle 5 to 20°: angle of the shock / pressure coefficient on the skin | within 0.3° / 0.3% |
+| Sphere, Mach 1.5 to 5: pressure in front | within 1% |
+| Sphere: distance of the shock, against the formula of Billig | 1% nearer to 10% further |
+| Double wedge, four cases, Mach 1.6 to 3: wave drag / lift | within 2% / 7% |
+
+Without friction there is no boundary layer, no real wake and no drag of a base, so it gives a rocket the drag of its nose and tail only; the total stands beside it from the fast analysis.
+Entropy behind four wedge shocks is within 0.8% of the exact value, behind the shock ahead of a sphere within 1.6%. Not every faint line in the picture is a wave: at Mach 2 the one that
+falls back from where a shock leaves the picture at the top or bottom, a second one at sharp tips and the fine stripes of a cone come from the calculation.
 
 Flight performance: at every speed the angle that carries the weight, with the Reynolds number of that speed; the propeller is an ideal disc (momentum theory)
 times an efficiency that you enter. Still air at sea level, without trim drag, landing gear and take-off, so take it as the upper limit. The arithmetic is tested against
@@ -195,16 +235,36 @@ sounding rocket in the tunnel ([NASA TN D-4013](https://ntrs.nasa.gov/citations/
 | Normal force at 4° and Mach 0.6, short / long | 0.92 / 0.87 | 0.78 / 0.82 |
 | The same at 8° | 2.20 / 2.20 | 1.75 / 1.92 |
 | Body without fins at 8°, short / long | 0.48 / 0.53 | 0.49 / 0.65 |
-| Drag at 0° without the base, Mach 0.6, short / long | 0.298 / 0.347 | 0.303 / 0.355 |
-| The same at Mach 0.8 | 0.332 / 0.372 | 0.383 / 0.433 |
+| Drag at 0° without the base, Mach 0.6, short / long | 0.298 / 0.347 | 0.250 / 0.301 |
+| The same at Mach 0.8 | 0.332 / 0.372 | 0.244 / 0.295 |
+| The same at Mach 1.0 | 0.688 / 0.725 | 0.613 / 0.661 |
+| The same at Mach 1.2 | 0.595 / 0.622 | 0.577 / 0.624 |
+| The same, Mach 1.5 to 4.6 ([TN D-4014](https://ntrs.nasa.gov/citations/19670020031)) | 0.491 to 0.181 / 0.451 to 0.210 | 5% low to 8% high |
+| Centre of pressure, Mach 1.2 to 4.6 | | 0.3 to 2 calibres too far forward, the safe side |
 
 The measured values are read from printed curves. So keep a reserve in the margin, more of it near Mach 0.8. At Mach 0.6 and 4° to 8° the real centre
 lay 0.5 to 1.7 calibres further back than calculated, on the safe side; near Mach 0.8 that holds at 8° only. Above Mach 0.6 the verdict asks for up to 0.8 calibres
 more, a precaution after this one rocket. For the launch enter the centre of gravity with the full motor: it lies further back. The drag at the base was not compared, because the tunnel held the model there. The surface counts as
-painted and turbulent all along, so a small, smooth rocket has less drag. Above Mach 0.8 and 10° the program shows no numbers. That one calibre is enough and more
+painted and turbulent all along, so a small, smooth rocket has less drag. The fins of the Arcas are sharp and sit on small anchors, which the calculation does not know. Above Mach 5 and 10° the program shows no numbers. That one calibre is enough and more
 than two are many is a rule of thumb, not theory.
 
-Sections are weakest at deep stall below Re 2e5. Not compared: aircraft with a tail, stability, the lattice on swept wings. Fuselages are not counted.
+The Basic Finner, a cone with a tube and four square wedge fins, was shot through a hall ([DREV TM-9703](https://archive.org/details/DTIC_ADA636861)). There the base counts as well:
+
+| Mach | 1.08 | 1.29 | 1.83 | 2.38 | 2.72 | 3.15 | 3.73 | 4.30 |
+|---|---|---|---|---|---|---|---|---|
+| Drag coefficient, measured | 0.863 | 0.731 | 0.585 | 0.484 | 0.435 | 0.373 | 0.309 | 0.271 |
+| Here | 0.847 | 0.737 | 0.549 | 0.422 | 0.374 | 0.328 | 0.272 | 0.231 |
+| Centre of pressure in diameters from the tip, measured / here | 8.35 / 8.26 | 8.29 / 8.19 | 7.87 / 7.66 | 7.30 / 7.25 | 7.19 / 7.03 | 6.93 / 6.80 | 6.65 / 6.53 | 6.51 / 6.32 |
+
+Faster than sound the drag of noses and tail cones comes from tables that the live supersonic flow filled in; it gives cones their exact drag within 2%. Friction, fins and
+base follow Barrowman's thesis, the lift of the fins linear theory, that of the tube behind the nose a fit to measurements (NACA Report 1328). Between Mach 0.8 and 1.2
+the methods are only bridged: there the drag is the least certain, up to 19% too low for the Arcas with its fins and up to 35% too high for its body alone.
+
+The flight itself: against the Super Loki Dart, which radar followed up to 113 km ([final report](https://ntrs.nasa.gov/citations/19680026183)). With the drag of the report the program
+finds 113.6 km where the report has 113.4; with the drag of this program and a shape read from a picture 118.6 km. Not compared: a small rocket with a motor of today.
+A real flight usually stays lower than the calculated one, because wind turns it and rails, lugs and paint cost something.
+
+Sections are weakest at deep stall below Re 2e5. Not compared: aircraft with a tail, stability, the lattice on swept wings.
 
 ### Flow simulation
 
@@ -283,6 +343,7 @@ On the first start the program measures the card and picks a resolution that sui
 | `crates/geom` | sections, wing lofting, model import, signed distance fields, scene files |
 | `crates/sim` | the lattice-Boltzmann solver |
 | `crates/aero` | the fast analysis |
+| `crates/gas` | the flow faster than sound |
 | `crates/render` | offscreen 3D renderer |
 | `crates/core` | the program without its window: engine, reports, files, undo, films |
 | `crates/app` | window, editor, timeline |

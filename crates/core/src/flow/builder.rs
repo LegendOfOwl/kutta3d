@@ -127,6 +127,8 @@ pub(crate) struct Request {
     pub(crate) beside: Option<Arc<Scene>>,
     /// The box of the first of two flows, which the second one takes over.
     pub(crate) follow: Option<Domain>,
+    /// The box of a recording.
+    pub(crate) given: Option<Domain>,
 }
 
 pub(crate) struct Built {
@@ -209,7 +211,7 @@ impl Builder {
 }
 
 fn build(request: Request, cache: &mut BakeCache) -> Result<Built, Message> {
-    let Request { generation, scene, change, current, tunnel, alpha, beta, beside, follow, .. } = request;
+    let Request { generation, scene, change, current, tunnel, alpha, beta, beside, follow, given, .. } = request;
     let wanted_parts: usize = scene.objects.iter().map(|o| o.hinges().len()).sum();
     if wanted_parts > MAX_PARTS {
         return Err(Message::new(
@@ -222,7 +224,7 @@ fn build(request: Request, cache: &mut BakeCache) -> Result<Built, Message> {
     let kept = current.filter(|_| change == Change::Geometry);
     let reference = scene.reference();
     let taken_over = follow.map(|d| Domain { ref_len: reference.chord, ..d });
-    let domain = kept.or(taken_over).unwrap_or_else(|| choose_domain(&scene, other, &tunnel, alpha, beta, symmetric));
+    let domain = kept.or(taken_over).or(given).unwrap_or_else(|| choose_domain(&scene, other, &tunnel, alpha, beta, symmetric));
     check_memory(&domain, &tunnel)?;
     // Two designs are compared fairly only with their walls sampled at the same distance.
     let compared = other.is_some() || follow.is_some();
@@ -367,7 +369,7 @@ mod tests {
         Tunnel { million_cells: 5, margin: None, symmetry: true, clearance: 0.02, memory_budget: 4 << 30, max_cells: u64::MAX, compact: false };
 
     fn request(scene: k3d_geom::scene::Scene, change: Change, current: Option<Domain>) -> Request {
-        Request { generation: 0, scene: Arc::new(scene), change, current, lacks_discs: false, tunnel: TUNNEL, alpha: 6.0, beta: 0.0, beside: None, follow: None }
+        Request { generation: 0, scene: Arc::new(scene), change, current, lacks_discs: false, tunnel: TUNNEL, alpha: 6.0, beta: 0.0, beside: None, follow: None, given: None }
     }
 
     #[test]

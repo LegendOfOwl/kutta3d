@@ -1,7 +1,7 @@
 //! What the layers are built from: bind group layouts, the making of pipelines, render targets, vertex buffers.
 //! Nothing here depends on the scene.
 
-use crate::{air, bodies, drops, dye, mean, oil, overlay, post, smoke, studio, vortices};
+use crate::{air, bodies, drops, dye, mean, oil, overlay, post, smoke, studio, tape, vortices};
 use std::sync::Arc;
 use wgpu::*;
 
@@ -113,6 +113,8 @@ pub struct Layouts {
     pub parts: BindGroupLayout,
     pub nodes_rw: BindGroupLayout,
     pub smoke: BindGroupLayout,
+    pub tape_take: BindGroupLayout,
+    pub tape_play: BindGroupLayout,
     pub stream: BindGroupLayout,
     pub lines_rw: BindGroupLayout,
     pub mean_w: BindGroupLayout,
@@ -142,6 +144,7 @@ pub struct Pipes {
     pub post: post::Pipes,
     pub smoke: smoke::Pipes,
     pub studio: studio::Pipes,
+    pub tape: tape::Pipes,
     pub vortices: vortices::Pipes,
 }
 
@@ -271,9 +274,10 @@ const COMMON: &str = include_str!("shaders/common.wgsl");
 const SMOKE_CS: &str = include_str!("shaders/smoke.wgsl");
 
 /// Complete WGSL modules.
-pub fn sources() -> [(&'static str, String); 21] {
+pub fn sources() -> [(&'static str, String); 23] {
     // The streamline tracer shares the seed function of the smoke.
     let seeds = SMOKE_CS.split("// xyz: position;").next().unwrap();
+    let tape = include_str!("shaders/tape.wgsl");
     let j = |parts: &[&str]| parts.concat();
     [
         ("scene", j(&[COMMON, include_str!("shaders/scene.wgsl")])),
@@ -296,6 +300,8 @@ pub fn sources() -> [(&'static str, String); 21] {
         ("oil_draw", j(&[COMMON, include_str!("shaders/oil_draw.wgsl")])),
         ("drops", j(&[COMMON, include_str!("shaders/drops.wgsl")])),
         ("drops_draw", j(&[COMMON, include_str!("shaders/drops_draw.wgsl")])),
+        ("tape_take", j(&[COMMON, tape, include_str!("shaders/tape_take.wgsl")])),
+        ("tape_play", j(&[COMMON, seeds, tape, include_str!("shaders/tape_play.wgsl")])),
         ("post", j(&[COMMON, include_str!("shaders/post.wgsl")])),
     ]
 }
@@ -332,6 +338,13 @@ fn layouts(dev: &Device) -> Layouts {
             "smoke",
             ShaderStages::VERTEX_FRAGMENT,
             &[(0, storage(true)), (1, tex(D2, true)), (2, tex(D2, false))],
+        ),
+        tape_take: layout(dev, "tape take", ShaderStages::COMPUTE, &[(0, storage(true)), (1, storage(false)), (2, storage(false))]),
+        tape_play: layout(
+            dev,
+            "tape play",
+            ShaderStages::COMPUTE,
+            &[(0, storage(false)), (1, storage(true)), (2, storage(true)), (3, storage(true)), (4, buf(BufferBindingType::Uniform)), (5, write_3d)],
         ),
         lines_rw: layout(dev, "lines", ShaderStages::COMPUTE, &[(0, storage(false)), (1, tex(D3, true))]),
         mean_w: layout(dev, "mean", ShaderStages::COMPUTE, &[(0, tex(D3, true)), (1, write_3d)]),
@@ -373,6 +386,7 @@ fn pipes(m: &Maker) -> Pipes {
         post: post::Pipes::new(m),
         smoke: smoke::Pipes::new(m),
         studio: studio::Pipes::new(m),
+        tape: tape::Pipes::new(m),
         vortices: vortices::Pipes::new(m),
     }
 }

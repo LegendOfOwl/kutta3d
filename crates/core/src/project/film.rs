@@ -8,10 +8,11 @@ use crate::{
     colours,
     flow::{
         builder::Change,
-        engine::Engine,
+        engine::{Deck, Engine},
         gpu::Card,
         headless::{advance, pixels, wait_for_build},
         pair::Pair,
+        tape::Tape,
     },
     project::{
         camera_path::{CameraKey, camera_at, curve},
@@ -54,6 +55,8 @@ pub(crate) struct Shot {
     /// A second design on the right half of the picture, in the same air and with the same camera:
     /// a file, or the name of a preset.
     pub(crate) beside: Option<PathBuf>,
+    /// A recording instead of both: it plays once, and only the camera, the size and the layers of the plan count.
+    pub(crate) tape: Option<PathBuf>,
     /// Million cells; none = automatic. With `beside` for each of the two.
     pub(crate) cells: Option<u32>,
     pub(crate) seconds: f32,
@@ -97,6 +100,7 @@ impl Default for Shot {
             preset: "wing".into(),
             scene: None,
             beside: None,
+            tape: None,
             cells: None,
             seconds: 4.0,
             warmup: 10.0,
@@ -160,6 +164,9 @@ pub fn run(card: &Card, plan: &Path, out: &Path, only: &str, still: Option<f32>)
 
 fn shoot(card: &Card, film: &Film, shot: &Shot, still: Option<f32>, out: &Path) -> Result<(), String> {
     let clock = std::time::Instant::now();
+    if let Some(path) = &shot.tape {
+        return shoot_tape(card, film, shot, path, still, out);
+    }
     let (scene, extras) = match &shot.scene {
         Some(path) => files::open(path).map_err(|e| e.text(Lang::English).to_string())?,
         None => (presets::get(&shot.preset).ok_or("unknown preset")?, setup::of_preset(&shot.preset)),
@@ -303,6 +310,51 @@ fn shoot(card: &Card, film: &Film, shot: &Shot, still: Option<f32>, out: &Path) 
     Ok(())
 }
 
+fn shoot_tape(card: &Card, film: &Film, shot: &Shot, path: &Path, still: Option<f32>, out: &Path) -> Result<(), String> {
+    let (scene, extras) = files::open(path).map_err(|e| e.text(Lang::English).to_string())?;
+    let tape = extras.tape.ok_or("no recording")?;
+    let conditions = extras.setup.as_ref().map(Setup::conditions);
+    // The smallest tunnel, only until that of the recording is there.
+    let mut engine = Engine::new(&card.device, &card.queue, &card.adapter, Arc::new(scene), conditions, Some(1));
+    let [w, h] = film.size.map(|n| n & !1);
+    engine.render.resize(w, h);
+    wait_for_build(&mut engine)?;
+    engine.load_tape(tape.clone());
+    wait_for_build(&mut engine)?;
+    // The first picture places the walls and chooses the layers.
+    advance(&mut engine, 0)?;
+    patch_view(&mut engine.view, &shot.view)?;
+    let mut keys = shot.camera.clone();
+    keys.sort_by(|a, b| a.t.total_cmp(&b.t));
+    if keys.is_empty() {
+        keys.push(CameraKey::of(&engine.camera, 0.0));
+    }
+    let mut show = |t: f32| -> Result<Vec<u8>, String> {
+        engine.camera = camera_at(&keys, t, shot.ease).unwrap_or(engine.camera);
+        match &mut engine.deck {
+            Deck::Playing(p) => (p.at, p.running) = (t, false),
+            _ => return Err("the recording does not fit its scene".into()),
+        }
+        advance(&mut engine, 0)?;
+        pixels(&engine)
+    };
+    if let Some(t) = still {
+        let path = out.join(format!("{}_{t:.1}.png", shot.name));
+        return image::save_buffer(path, &show(t)?, w, h, image::ColorType::Rgba8).map_err(|e| e.to_string());
+    }
+    let mut video = encoder(&out.join(format!("{}.mp4", shot.name)), [w, h], film.fps)?;
+    let frames = (tape.seconds() * film.fps as f32).round() as u32;
+    for k in 0..frames {
+        let picture = show(k as f32 / film.fps as f32)?;
+        video.stdin.as_mut().ok_or("no video")?.write_all(&picture).map_err(|e| format!("ffmpeg stopped: {e}"))?;
+    }
+    drop(video.stdin.take());
+    match video.wait() {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err("ffmpeg failed".into()),
+    }
+}
+
 /// Pixels between the two pictures of a comparison.
 const LINE: u32 = 2;
 
@@ -382,7 +434,7 @@ fn encoder(path: &Path, [w, h]: [u32; 2], fps: u32) -> Result<Child, String> {
 /// second copy of the program does it, frame by frame, while this one stays usable.
 pub fn record(path: &Path, scene: &Scene, extras: &Extras, beside: Option<&Scene>, e: &Engine, card: &Wanted, l: Lang) -> Result<Child, String> {
     let text = |e: std::io::Error| e.to_string();
-    let work = std::env::temp_dir().join(format!("kutta3d-film-{}", std::process::id()));
+    let work = work_folder();
     std::fs::create_dir_all(&work).map_err(text)?;
     let file = work.join("scene.k3d");
     files::save(scene, extras, &file).map_err(|e| e.text(l).to_string())?;
@@ -413,6 +465,39 @@ pub fn record(path: &Path, scene: &Scene, extras: &Extras, beside: Option<&Scene
         real: Some(e.real),
         ..Default::default()
     };
+    start(path, shot, card)
+}
+
+fn work_folder() -> PathBuf {
+    std::env::temp_dir().join(format!("kutta3d-film-{}", std::process::id()))
+}
+
+/// The recording in the work folder is as large as a video.
+pub fn clean_up() {
+    let _ = std::fs::remove_file(work_folder().join("tape.k3rec"));
+}
+
+/// Write a recording to the video file `path` as the engine shows it now. Its camera path is used if there is one.
+pub fn play(path: &Path, tape: &Tape, extras: &Extras, e: &Engine, card: &Wanted, l: Lang) -> Result<Child, String> {
+    let work = work_folder();
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let file = work.join("tape.k3rec");
+    tape.save(&file, extras).map_err(|e| e.text(l).to_string())?;
+    let keys = extras.setup.as_ref().map(|s| s.camera_path.clone()).filter(|k| k.len() > 1);
+    let shot = Shot {
+        name: path.file_stem().unwrap_or_default().to_string_lossy().into(),
+        tape: Some(file),
+        view: serde_json::to_value(&e.view).map_err(|e| e.to_string())?,
+        camera: keys.unwrap_or_else(|| vec![CameraKey::of(&e.camera, 0.0)]),
+        ..Default::default()
+    };
+    start(path, shot, card)
+}
+
+/// Have a copy of the program write this shot to the file `path`.
+fn start(path: &Path, shot: Shot, card: &Wanted) -> Result<Child, String> {
+    let text = |e: std::io::Error| e.to_string();
+    let work = work_folder();
     let film = Film { size: [1920, 1080], fps: 60, shots: vec![shot] };
     let plan = work.join("plan.json");
     std::fs::write(&plan, serde_json::to_string_pretty(&film).map_err(|e| e.to_string())?).map_err(text)?;

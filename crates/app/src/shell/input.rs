@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use eframe::egui::*;
+use k3d_core::flow::engine::{Deck, Playing};
 use k3d_render::Field;
 use std::f32::consts::FRAC_PI_2;
 
@@ -35,12 +36,13 @@ impl Studio {
     pub fn handle_shortcuts(&mut self) {
         for (key, modifiers) in std::mem::take(&mut self.pressed_keys) {
             let ctrl = modifiers.command || modifiers.ctrl;
-            if self.panels.start && !(ctrl && key == Key::O || matches!(key, Key::F11 | Key::Escape)) {
+            let covered = self.panels.start || self.panels.shock;
+            if covered && !(ctrl && matches!(key, Key::O | Key::N) || matches!(key, Key::F11 | Key::Escape)) {
                 continue;
             }
             if modifiers.command || modifiers.ctrl {
                 self.file_shortcut(key, modifiers.shift);
-            } else if self.panels.start || !self.flow_shortcut(key) {
+            } else if covered || !self.flow_shortcut(key) {
                 self.view_shortcut(key);
             }
         }
@@ -48,6 +50,8 @@ impl Studio {
 
     fn file_shortcut(&mut self, key: Key, shift: bool) {
         match key {
+            // These would end a recording without a question.
+            Key::Z | Key::Y | Key::D if !self.engine.is_live() => {}
             Key::Z if shift => self.redo(),
             Key::Z => self.undo(),
             Key::Y => self.redo(),
@@ -67,6 +71,9 @@ impl Studio {
 
     /// Returns whether the key was used.
     fn flow_shortcut(&mut self, key: Key) -> bool {
+        if !self.engine.is_live() {
+            return self.tape_shortcut(key);
+        }
         match key {
             Key::Space => self.playback.running ^= true,
             Key::N => {
@@ -81,6 +88,24 @@ impl Studio {
             Key::Tab => self.next_naca(),
             Key::L => self.engine.playing ^= true,
             Key::Delete => self.delete_selection(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Keys that would change the flow do nothing while it is recorded, and move through a recording that plays.
+    fn tape_shortcut(&mut self, key: Key) -> bool {
+        let to = |p: &mut Playing, by: f32| p.at = (p.at + by).clamp(0.0, p.tape.seconds());
+        match (key, &mut self.engine.deck) {
+            (Key::Space, Deck::Playing(p)) => p.running ^= true,
+            (Key::Period, Deck::Playing(p)) => p.at = 0.0,
+            (Key::ArrowLeft, Deck::Playing(p)) => to(p, -1.0),
+            (Key::ArrowRight, Deck::Playing(p)) => to(p, 1.0),
+            (Key::Escape, Deck::Taking(_)) => {}
+            (Key::B, _) => return false,
+            (Key::Space | Key::N | Key::Period | Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight, _) => {}
+            (Key::OpenBracket | Key::CloseBracket | Key::Tab | Key::L | Key::Delete | Key::C | Key::W | Key::E | Key::R, _) => {}
+            (Key::V | Key::S | Key::H | Key::P | Key::D | Key::Q, _) => {}
             _ => return false,
         }
         true
@@ -112,6 +137,7 @@ impl Studio {
             Key::F1 => self.panels.help ^= true,
             Key::F11 => self.toggle_fullscreen(),
             Key::Escape if self.panels.start => self.panels.start = false,
+            Key::Escape if self.panels.shock => self.panels.start = true,
             Key::Escape => {
                 if self.aiming {
                     self.aiming = false;

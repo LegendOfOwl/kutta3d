@@ -116,7 +116,7 @@ pub struct Airplane {
     pub reference: Reference,
     #[serde(default)]
     pub mass: Option<Mass>,
-    /// Their drag counts with that of the sections; lift and moment of bodies are left out.
+    /// Their drag counts with that of the sections; the moment always.
     #[serde(default)]
     pub bodies: Vec<Body>,
 }

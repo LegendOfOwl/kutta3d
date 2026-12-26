@@ -46,6 +46,9 @@ impl Studio {
         if files::is_scene(&path) && !matches!(how, How::Replace | How::Beside) {
             return self.replace_scene(Replace::File(path));
         }
+        if files::extension(&path) == "eng" && self.scene().is_led_by_rocket() {
+            return areas::take_motor(self, &path);
+        }
         let has_place = self.selected_object().is_some_and(|o| areas::takes_outline(&o.shape));
         if how == How::Open && has_place && files::extension(&path) == "dat" {
             return self.import_section(&path);
@@ -93,7 +96,7 @@ impl Studio {
                 format!("{name} was opened in place of the unchanged preset."),
             ));
         }
-        self.panels.start = false;
+        (self.panels.start, self.panels.shock) = (false, false);
         let mut objects = scene.objects;
         import::put_beside(self.scene(), &mut objects);
         self.add_objects(objects);

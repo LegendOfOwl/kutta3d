@@ -15,8 +15,9 @@ UI language: Turkish on Turkish systems, English elsewhere, switchable. Code and
 | `k3d-geom` | crates/geom | sections, lofts, mesh import, SDF baking, scene model, file formats | aero (only the shapes of a blade and a rocket) |
 | `k3d-aero` | crates/aero | fast classical analysis: section solver, lifting line, vortex lattice, stability, rotors, rockets | - |
 | `k3d-sim` | crates/sim | GPU lattice-Boltzmann solver, loads, `validate` example | geom |
+| `k3d-gas` | crates/gas | flow faster than sound on the GPU, a slice or a round body, and its picture | - (aero and sim only for tests) |
 | `k3d-render` | crates/render | offscreen 3D renderer | geom (sim only as a dev-dependency for the `shots` example) |
-| `k3d-core` | crates/core | everything of the program that is not interface: engine, reports, scene files, undo, films, settings | geom, aero, sim, render; never egui or eframe |
+| `k3d-core` | crates/core | everything of the program that is not interface: engine, reports, scene files, undo, films, settings | geom, aero, sim, gas, render; never egui or eframe |
 | `kutta3d` | crates/app | window, panels, input; shows what core knows and passes on what the user does | all |
 
 ### Where to find what
@@ -370,6 +371,12 @@ wind and is off near hover.
 In film mode `Engine::lead` hands the fraction of a solver step to what the flow carries, so lines pass evenly at any pace.
 Film mode (`crates/core/src/project/film.rs`): a JSON plan of shots (camera keys, tracks over time, cuts of layer settings), rendered with a fixed
 flow step per frame and piped to ffmpeg. The camera panel writes such a plan and starts a second process.
+Recordings (`tape.rs`, `tape*.wgsl`): `start_tape` and `take_shot` gather a moment after a picture has been encoded: every node of the smoke lines
+as three times 16 bits across the box, and the pressure in the cells up to 3.1 cells off a wall as one byte (Cp -1.6..1.6, a little beyond the colours).
+The list of those cells is made once for a body at rest and anew whenever the walls have moved. `play` puts back what lies between two moments: nodes
+move in a straight line between them, one that left the rake in between comes from its place there, and their speed for the colours is the way they made.
+The pressure goes into the solver's own texture, so bodies are drawn as always; the next step of the solver writes it anew. The rest of the renderer
+does not know whether the smoke is live.
 Frame cost target: < 5 ms at 1600x900 on the RTX 4080 with everything on except fog.
 A `shots` example runs solver + renderer headlessly and writes PNGs; it is how the look is checked.
 
@@ -390,20 +397,45 @@ XFLR5 are GPL, so none of their code, text or icons may enter this project. Thei
 * `rotor`: sections at all angles from polars of `foil`, blade elements with momentum theory in axial flow (`axial`, after Ning), a rotor in edgewise flow
   with flapping blades and its trim (`forward`, Glauert and Drees), power over speed of a helicopter (`helicopter`). Checked against NACA and NASA reports in the
   example `rotor_compare`; its numbers from the propeller database of the University of Illinois have no licence and are not in the repository, the example skips them.
-* `rocket`: finned rockets below Mach 0.8 (`MAX_MACH`) and 10 degrees (`MAX_ANGLE`); beyond them it returns `Problem` or None, never a number.
+* `rocket`: finned rockets up to Mach 5 (`MAX_MACH`) and 10 degrees (`MAX_ANGLE`); beyond them it returns `Problem` or None, never a number. Below `SUBSONIC` (0.8)
+  and above `SUPERSONIC` (1.2) the parts have methods of their own; `up_to_sound` and `rise` lead from one to the other.
   `normal`: slopes and centres of nose, tail cone and fins after Barrowman and Barrowman (1966) with Prandtl's rule for the fins, and the crossflow lift of the
   body after Allen and Jorgensen (NASA TR R-474). Of the interference only the gain of the fins, 1 + r / (s + r), is counted. The lift that the fins leave on
   the body (NACA Report 1307) would raise the slope of the Arcas from 9.8 to 12.8, measured about 10 near zero angle, and move the centre back, the
   dangerous way. The factor for six fins (half the gain) is that of R. Nakka's appendix B; five lie between.
   `drag`: chapter 4 of Barrowman's thesis (NASA TM-2001-209983). Two changes: his corrections with K fit the value at Mach 1 but
   lower the one at rest; here the curve goes through both. Equation 4-50 has a misprint (0.29 for 0.029), and 3-96 lacks a pi / 4, so it is not used.
-  There is no curve for elliptic noses, they count as ogives. Fins have a round front and a square back.
-  `Verdict::of` takes the Mach number: beyond 0.6 it asks for up to 0.8 calibres more (`allowance`), because the Arcas lost that much there.
-  `tests/rocket.rs` holds theory, limits and the Arcas (NASA TN D-4013, read from its figures; works of the US government); `--nocapture` prints the table.
+  Below Mach 1 there is no curve for elliptic noses, they count as ogives. `Edges`: a sheet with a round front and a square back, sharp at both ends, or a wedge (for a
+  measured rocket, not offered in the window). Sharp fins near Mach 1: 4 t^(5/3), the factor set after the Arcas.
+  `wave`: tables for noses and tail cones faster than sound, from `crates/gas/tests/waves.rs` (half an hour on a card), cones exact. Do not edit them by hand.
+  Faster than sound the lift of the fins is the exact linear one of a rectangle and of a triangle, mixed by taper; the tube behind the nose lifts too
+  (`Part::Tube`, fitted to the tables of NACA Report 1328). What the fins leave on the body is still not counted: the slope is 10 to 25% low, the centre a little too far forward.
+  `flight`: a point mass with the 1976 atmosphere, Runge-Kutta, on a rail and then along its own path. `fly` takes any drag, `Rocket::launch` that of the shape;
+  the jet takes its part of the base away while the motor burns. A launch takes one or two milliseconds. `Motor::read`: RASP files.
+  `Verdict::of` takes the Mach number: between 0.6 and 1.2 it asks for up to 0.8 calibres more (`allowance`), because the Arcas lost that much there.
+  `tests/rocket.rs` holds theory, limits, the Arcas (NASA TN D-4013 and D-4014, read from their figures; works of the US government) and the Basic Finner (DREV TM-9703);
+  `tests/flight.rs` the closed formulas and the Super Loki Dart (NASA CR-61238); `--nocapture` prints the tables.
   Nothing comes from OpenRocket or RASAero.
 * In the program: `analysis/wing/` runs on a worker thread, converts the scene to an `Airplane` and caches section polars;
   `panels/analysis.rs` is the frame of the window (key A), `areas/wing/analysis.rs` its pages about wings.
-* Bodies: `aero/src/body.rs` has the drag of one, `analysis/wing/bodies.rs` finds those of the scene (`is_counted`: fuselages and long ellipsoids along the
+* Faster than sound: a page in place of the tunnel (`Panels::shock`, `areas/shock.rs`), with a flow of its own (`k3d_gas::Gas`); the tunnel rests meanwhile.
+  `core/analysis/supersonic.rs` has the bodies as outlines (`Case`), measures the flow (`measure`) and sets the exact answer beside it
+  (`aero/src/supersonic.rs`). In `euler.wgsl` a cell inside the body is the mirror image of the flow outside, found with the distance of every cell from the
+  outline, so any closed outline will do. Shocks: where neighbours differ by more than 1.8 in pressure, HLL takes the place of HLLC, else the bow shock of a
+  sphere buckles on the axis; both sides of a face must decide alike, therefore a pass of its own. A tip thinner than seven cells looks blunt to the grid:
+  `Outline::push` takes the pressure from further back there. Wedge and cone end in a shoulder, or a detached shock would run ahead for ever.
+  Steps per frame follow the card (`Flow::advance`); one that manages fewer than 12 gets half the cells each way.
+  Shade `Entropy`: (s - s ahead)/R on a logarithmic scale from 1e-4 (rounding stays under 1e-5 ahead of the body) to a shock across the flow; what is further below zero
+  is an error and violet. The legend gives it as lost total pressure, 1 - exp(-s). `entropy_behind_shocks` in `gas/tests/exact.rs` holds values and colours.
+  Which faint lines are real: `core/tests/lines.rs` (five minutes on a card; `Method`, hidden, switches the slopes and the fluxes, the usual shader stays as it is).
+  Real: the fan at a shoulder, the shocks and fans of tail cone and base, both shocks behind a sphere (their place moves with the wake, which friction would decide in real
+  air), and the pale line from the end of an ogive, where the slope of the pressure jumps. Made by the calculation: the line that falls back from where a shock meets the
+  upper or lower edge (as strong on every grid, 9% of the shock at a wedge of 12 degrees and Mach 2, but gone with more air above: the edge copies the air straight below it),
+  the second line behind a sharp tip or a sharp end, the band of entropy on the skin after it and the dark wake of a section (the cells see a blunt tip; all of it goes with
+  the cells, and changes when the body moves by half a cell), and the stripes behind the shock of a cone, under 0.1% of the pressure ahead. The fluxes and `STRONG` change only
+  how strong the second line at a sharp end is; first order smears every weak line, real or not.
+* Bodies: `aero/src/body.rs` has the drag and the moment of one (`push`: couple of a slender body slice by slice; the lattice gives the wind at every slice and `Lattice::leads`
+  says where a wing passes through, there the body adds nothing), `analysis/wing/bodies.rs` finds those of the scene (`is_counted`: fuselages and long ellipsoids along the
   wind), measures their skin on the mesh and leaves out what lies inside another body. `Coefficients::cdb`, part of `cd`; `readout` calls a scene complete
   when every visible object is counted.
 * Flight: `aero/src/performance.rs` turns pairs of CL and CD at one weight (`Level`) and a `Drive` into glide, climb, endurance and range, and is cheap enough
@@ -481,6 +513,12 @@ tests on the card, which GitHub cannot run:
 * Left: angle and speed, the few fields one changes most, then headings (`theme::fold`): more shape, controls, position, scene, tunnel, view. Right: CL, CD,
   L/D, state and one curve (`areas::main_chart`), everything else below "Details". `Studio::open` holds the open headings and is remembered with the
   settings, like the last files (`Settings::recent`). A new control goes below a heading unless most people need it every time.
+* Recording the flow (`flow/tape.rs` what a recording holds and its file, `flow/engine/tape.rs` recorder and player, `panels/tape.rs` the screens).
+  `Engine::deck` says where the picture comes from. While `Taking`, the engine chooses the steps itself: the flow settles for as long as the smoke lives
+  (1.3 lengths of the tunnel, at least 5 chord passages), then a moment is taken 30 times per second of the recording, however long the steps take. A
+  second is one chord passage, or a second of the scene's own animation. While `Playing` the solver rests; it only follows walls that move. Whatever
+  changes the flow ends both, and leaving gives back the layers and the cells of before. `Tape` needs nothing of the solver but the box, so a
+  recorder for another solver can fill it. A file (`.k3rec`: the JSON of the scene, that of the recording, then plain words) opens like a scene, with the very box it was made in.
 * Over the picture: one bar at the bottom with pause and the common layers, the others in its menu; colour scales at the top right.
 * Bottom: timeline (scrub, keys, drag keys, copy/paste pose, loop length, play), and the section editor
   as a mode: pen, drag nodes and handles, insert/delete, auto-smooth, cut into two parts, NACA/.dat/SVG load.
@@ -519,7 +557,10 @@ tests on the card, which GitHub cannot run:
   The panel compares only within one source: the fast analysis if it knows both, else the simulation. Differences below the
   fluctuation of the two are "unclear", the simulated drag of wings is left out, and a wing against another body gets no difference, because their
   reference areas are of different kinds. A full memory or a refused tunnel ends the comparison; a lost device still ends the program, because the window hangs on it.
-* Rockets (`analysis/rocket.rs`, `areas/rocket.rs`). `RocketReport::of` takes microseconds and is made anew wherever it is needed, so nothing is kept or late.
+* Rockets (`analysis/rocket.rs`, `areas/rocket/`; `flight.rs` there is the page about the flight, `flown` keeps the last two flights).
+  Motor and rail are `RocketParams::launch`, in metres and kilograms of the real one, so they take part in undo, files and comparisons but not in the mesh.
+  `areas/shock.rs`: `own` lets the supersonic page follow the rocket of the scene (`Case::of_rocket`), without fins, as the flow there is round.
+  `RocketReport::of` takes microseconds and is made anew wherever it is needed, so nothing is kept or late.
   `summary` takes the place of the coefficients in the measurement panel. Large numbers and the verdict are at zero angle, the centre of pressure at the present one;
   the simulation gives normal force and centre in a small table beside them, never a drag. Fields are in centimetres; the ranges of the sliders follow each other, so that no
   impossible rocket can be made with them; a value that another change left outside its range is shown as it is. With the centre of gravity outside the

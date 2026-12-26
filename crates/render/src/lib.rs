@@ -22,6 +22,7 @@ mod palette;
 mod post;
 mod smoke;
 mod studio;
+mod tape;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -30,6 +31,8 @@ mod vortices;
 pub use camera::{Camera, PITCH_LIMIT};
 pub use drops::{Caught, DropKind, DropMotion, Track, TrackPoint, drag_factor};
 pub use overlay::TRACK_COLORS;
+pub use smoke::{life as smoke_life, particles as smoke_particles};
+pub use tape::{Play, Shot};
 pub use palette::{Palette, catch_color, field_color, field_range, friction_color};
 pub use view::*;
 
@@ -226,6 +229,11 @@ pub struct Renderer {
     oil: oil::Layer,
     /// Whether the solver gives the wall shear.
     has_shear: bool,
+    /// What the solver writes: velocity and pressure.
+    field: Option<TextureView>,
+    recorder: Option<tape::Recorder>,
+    /// While a recording is shown in place of the flow, and what its shaders see of the flow.
+    player: Option<(tape::Player, BindGroup)>,
     mean: mean::Layer,
     studio: studio::Layer,
     overlay: overlay::Layer,
@@ -308,6 +316,9 @@ impl Renderer {
             allow_catch: true,
             oil: oil::Layer::default(),
             has_shear: false,
+            field: None,
+            recorder: None,
+            player: None,
             mean: mean::Layer::new(&card),
             studio: studio::Layer::new(dev),
             overlay: overlay::Layer::new(dev),
@@ -418,6 +429,7 @@ impl Renderer {
     pub fn bind_fields(&mut self, f: &Fields) {
         let shear = f.shear.filter(|b| b.size() == f.domain.cells() * 8);
         self.has_shear = shear.is_some();
+        self.field = Some(f.macro_view.clone());
         self.group0 = group0(&self.card.dev, &self.card.l, &self.globals, &self.sampler, f.macro_view, f.derived_view, f.geo, shear.unwrap_or(f.geo));
         if self.domain.map(|d| (d.n, d.symmetric)) != Some((f.domain.n, f.domain.symmetric)) {
             self.vortices.resize_grid(&self.card, &self.t, f.domain.n, f.domain.symmetric);
@@ -444,12 +456,56 @@ impl Renderer {
         self.vortices.forget(&self.card);
     }
 
+    /// Get ready to take moments of the smoke lines and of the pressure on the walls. `room`: for so many cells at the walls.
+    pub fn start_tape(&mut self, smoke: &Smoke, rake: &Rake, room: u32) {
+        self.recorder = self.domain.map(|d| tape::Recorder::new(&self.card, smoke::particles(smoke, rake, &d), room));
+    }
+
+    pub fn end_tape(&mut self) {
+        self.recorder = None;
+    }
+
+    /// Whether another moment can be taken before the next ones have arrived.
+    pub fn takes_shots(&self) -> bool {
+        self.recorder.as_ref().is_some_and(tape::Recorder::is_ready)
+    }
+
+    /// Take the moment of the picture just encoded, with the smoke that `start_tape` was told of. `moved`: the walls stand
+    /// elsewhere than at the last one.
+    pub fn take_shot(&mut self, enc: &mut CommandEncoder, moved: bool) {
+        if let (Some(recorder), Some(d)) = (&mut self.recorder, &self.domain) {
+            recorder.take(enc, &self.card, &self.group0, d, &self.smoke, moved);
+        }
+    }
+
+    /// The next moment that has arrived, in the order in which they were taken.
+    pub fn next_shot(&mut self) -> Option<Result<Shot, std::collections::TryReserveError>> {
+        self.recorder.as_mut()?.next()
+    }
+
+    /// Draw the smoke lines and the pressure from a recording until this is called with `None`. The solver writes them anew
+    /// with its next steps.
+    pub fn play(&mut self, play: Option<Play>) {
+        match (&mut self.player, play) {
+            (_, None) => self.player = None,
+            (Some((player, _)), Some(play)) => player.set(play),
+            (None, Some(play)) => {
+                let player = tape::Player::new(&self.card, play);
+                let around = group0(&self.card.dev, &self.card.l, &self.globals, &self.sampler, &player.blank, &player.blank, &player.no_geo, &player.no_geo);
+                self.player = Some((player, around));
+            }
+        }
+    }
+
     /// One picture of the flow as it is now.
     pub fn render(&mut self, enc: &mut CommandEncoder, f: &Frame) {
         let m = self.moment(f);
         let w = self.prepare(&m, f);
         self.card.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&self.uniforms(&m, f, &w)));
 
+        if let (Some((player, around)), Some(field)) = (&mut self.player, &self.field) {
+            player.encode(enc, &self.card, around, &m, (&self.smoke, &w.smoke), field);
+        }
         self.encode_flow(enc, &m, &w);
         if let (Some(layer), Some(work)) = (&mut self.drops, &w.drops) {
             layer.encode(enc, &self.card, &self.group0, work);
@@ -492,7 +548,10 @@ impl Renderer {
     fn prepare(&mut self, m: &Moment, f: &Frame) -> Work {
         let v = f.view;
         let (still, walls) = f.walls(self.bodies.parts.len());
-        let smoke = self.smoke.prepare(&self.card, &self.t, m, v);
+        let smoke = match &self.player {
+            Some((player, _)) => self.smoke.prepare_tape(&self.card, &self.t, m, v, player),
+            None => self.smoke.prepare(&self.card, &self.t, m, v),
+        };
         let air = self.air.prepare(&self.card, &self.t, m, &v.air_grid);
         let catch = m.flow && v.drops.on && self.allow_catch && v.body.show && v.body.color == BodyColor::Catch;
         let drops = self.prepare_drops(m, f, (&still, &walls), catch);
