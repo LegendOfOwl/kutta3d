@@ -18,6 +18,9 @@ use std::{sync::atomic::Ordering, time::Instant};
 /// Arrow length in chords for a coefficient of 1. The same for lift and drag, so they compare.
 const ARROW_SCALE: f32 = 2.2;
 
+/// Pictures between two moments of a recording for which the volume smoke is shown as it was.
+const SMOKE_RESTS: u32 = 3;
+
 /// Everything the picture depends on while the flow stands still.
 #[derive(PartialEq)]
 pub(super) struct Picture {
@@ -226,6 +229,8 @@ impl Engine {
         if self.is_rain_off() {
             thinned.get_or_insert_with(|| self.view.clone()).drops.on = false;
         }
+        // Gathering what there is to show of the volume smoke takes as long as two steps.
+        self.render.smoke_rests = if matches!(self.deck, Deck::Taking(_)) && !self.shot_due { SMOKE_RESTS } else { 0 };
         let Some(sim) = self.sim.as_mut() else { return };
         if solve {
             sim.set_transforms(&still, &walls, self.teleport || steps == 0);

@@ -13,6 +13,8 @@ baştan yazıldı.
 > **Doğrulanmış CFD değildir.** Akışın biçimini iyi gösterir, sayıları sınırlıdır. Neye ne kadar güvenebileceğin
 > aşağıda ölçümlerle yazıyor. Gerçek bir uçağın hesabında kullanma.
 
+**Projenin durumu:** 0.9 sürümüyle sonuna gelmiş bir deneme. Yeni sürüm planlanmıyor; açık kalan fikirler ve bilinen kusurlar [docs/IDEAS.md](docs/IDEAS.md) dosyasında (İngilizce). Lisansı MIT: istersen devam ettir.
+
 ## Çalıştırma
 
 [Sürümler sayfasından](https://github.com/LegendOfOwl/kutta3d/releases) indir:
@@ -46,7 +48,7 @@ cargo run --release -p kutta3d
 - **Kesit düzlemleri:** hız, basınç, girdaplılık, helisellik (hava kendi yolu çevresinde ne kadar dönüyor) veya Q ölçütü (dönmenin ezilmeye baskın olduğu yer). V tuşu sırayla gezer.
 - **Yağmur ve toz (P tuşu):** havaya tam uymayan yağmur, bulut damlacığı, kum veya kar. Sürüklenmeleri ve düşüşleri, girilen gerçek boyut ve hızdan hesaplanır. Yüzeyde "Birikme" nereye çarptıklarını (bulut damlacığında kanadın buzlanacağı yeri), ölçüm paneli ne kadarının çarptığını gösterir. "Bir parçacığı izle" bir parçacığın yolunu, onunla bırakılan ağırlıksız havanınkiyle birlikte çizer; hız ve basınç grafiği ölçüm panelinde çıkar.
 - **Kamera ve video:** Görünüm > Kamera bölümünde sayısal konum, anahtar kareli kamera yolu ve 1080p60 video kaydı (bilgisayarda `ffmpeg` gerekir).
-- **Kayıt:** akış ince ağda hesaplanır (dakikalar sürer), sonra takılmadan oynar: yavaşlatılır, ileri geri sarılır, kamera serbesttir. Kayıtta duman çizgileri, yüzey basıncı ve kaldırmanın zamana göre değişimi vardır; öteki katmanlar canlı akışa aittir. Dosya olarak saklanır (`.k3rec`) ya da videoya çevrilir.
+- **Kayıt:** akış ince ağda hesaplanır (dakikalar sürer), sonra takılmadan oynar: yavaşlatılır, ileri geri sarılır, kamera serbesttir. Kayıtta duman (kayda başlarken açıksa), duman çizgileri, yüzey basıncı ve kaldırmanın zamana göre değişimi vardır; öteki katmanlar canlı akışa aittir. Dosya olarak saklanır (`.k3rec`) ya da videoya çevrilir.
 - **Renkler:** Görünüm başlığında tek seçim. Standart, kırmızı-mavi veya eşit adımlı (renk körlüğünde de ayırt edilir). Yüzeye, kesit düzlemlerine, akım çizgilerine, dumana, boyaya ve panel yüklerine birlikte uygulanır.
 - **Kesit düzenleyici:** düğüm ve Bézier tutamaçları, kalemle çizim, kesiti iki parçaya ayırma. "Kesiti değiştir": flap, kalınlık, kamburluk, firar kenarı ve başka bir NACA kesitiyle karışım. Kesit `.dat` olarak kaydedilir.
 - **Zaman çizelgesi:** nesnelere ve kumanda yüzeylerine anahtar kare; hareket akış sürerken hesaplanır.
@@ -54,6 +56,7 @@ cargo run --release -p kutta3d
 - **Yüzey akışı (Tünel başlığı):** otomatik, türbülanslı veya laminer. Otomatik seçim yalnız küre, elipsoit ve silindirden oluşan sahnelerde, Re 300 000'in altında laminerdir. Sahneyle birlikte saklanır.
 - **Pervane ve helikopter rotoru:** çap, pal sayısı, veter, hatve ya da burulma ve devir girilir. Pal elemanı hesabı itkiyi, gücü ve verimi verir; helikopterde kütleyi girince hıza göre güç eğrisi çıkar, pal açılarını program bulur. Akışa bu itki ve dönme bir disk olarak verilir: izin hızlandığı, daraldığı, döndüğü ve arkasındaki kanada etkisi görülür. "Rüzgârla dönen pervane" ise başka bir şeydir: palları akışın içinde dönen duvarlardır, izi ve uç girdapları simüle edilir, ama yavaş döner ve itki vermez.
 - **Süpersonik, Mach 1,2-5:** kama, koni, küre, roketinin gövdesi ve kanat kesiti; hızı ya da biçimi sürüklerken şok dalgaları canlı değişir. Tünelden ayrı, sürtünmesiz bir akıştır (kesit ya da dönel cisim); kesin cevabı olan her sayının altında o cevap da yazar. Renkler şoku, Mach sayısını, basıncı, sıcaklığı ya da entropiyi gösterir; entropi, havanın şoklarda kaybettiği toplam basınç olarak yazılır.
+- **Süpersonik, 3B, Mach 1,5-5:** kanatçıklarıyla bütün roket, türbülanslı akışta, rüzgâra en çok 10° açıyla. Canlı değildir: önce hesaplanır, sonra her kayıt gibi oynar; şoklar, izin dumanı ve yüzey basıncı görünür. RTX 4080 Laptop'ta taslak yaklaşık 40 saniye, ince düzeyler 2,5 ile 7 dakika sürer; süre ve dosya boyu önceden yazar, istediğin an vazgeçebilirsin. Büyük sürükleme sayısı hızlı hesabındır; kayıt buna burun ve gövdenin (yaklaşık %10 doğrulukla), taslak dışında kanatçıkların da (%10-20) basınç sürüklemesini ekler. Açılı akış yalnız görüntüdür. Şimdilik yalnız roketler; bu akışta sürtünme yok.
 - **Roket, Mach 5'e kadar:** burun, gövde, kuyruk konisi ve üç ile altı arasında kanatçık; kütleyi ve ağırlık merkezini sen girersin. Kararlı mı, kaç kalibre payı var, basınç merkezi nerede, sürükleme nelerden oluşuyor: hepsi Barrowman yöntemiyle, sen sürüklerken hesaplanır. İki merkez roketin üzerinde işaretlidir. Akış, roketi motoru sönük süzülürken ve şoksuz, yavaş havada gösterir.
 - **Roketin uçuşu (Analiz penceresinde):** bir motor seç ya da itki eğrisini pencereye bırak (`.eng`; [thrustcurve.org](https://www.thrustcurve.org) her motor için verir). Ne kadar yükselir, ne kadar hızlanır, rampadan kaç m/s ile çıkar, ses hızını geçerken bile kararlı kalır mı: hepsi görünür. "Şok dalgalarını göster" gövdesini en yüksek hızında süpersonik akışa koyar. Hava durgundur; rüzgâr, kademe ve paraşüt yoktur.
 - **İki tasarımı karşılaştır (C tuşu):** tasarımın şimdiki hâlini B olarak dondurur, akışını düzenlemeye devam ettiğin A'nın yanında gösterir. Rüzgâr, açı, kamera ve hücre boyu ikisinde aynıdır. Farklar ölçüm panelinde durur, her satır tek bir kaynaktandır.
@@ -92,6 +95,8 @@ cargo run --release -p kutta3d
 ![Roketin uçuşu: seçilen motorla yükseklik, hız, Mach'a göre sürükleme ve kararlılık payı](docs/roket-ucus.jpg)
 
 ![Aynı roket en yüksek hızında, Mach 1,6: burunda şok, tabanın arkasında genişleme ve ikinci şok](docs/roket-sok.jpg)
+
+![Bütün roket Mach 2'de, türbülanslı akışta: burnun ve kanatçıkların şokları, duman olarak izi, yüzeydeki basınç](docs/roket-3b.jpg)
 
 ![Üç bölümlü kanadıyla planör ve kesit tablosu](docs/planor.jpg)
 
@@ -265,13 +270,17 @@ Koni burunlu, dört kare kanatçıklı Basic Finner bir salonda serbest uçuşta
 | Basınç merkezi, uçtan çap olarak, ölçülen / burada | 8,35 / 8,26 | 8,29 / 8,19 | 7,87 / 7,66 | 7,30 / 7,25 | 7,19 / 7,03 | 6,93 / 6,80 | 6,65 / 6,53 | 6,51 / 6,32 |
 
 Ses hızının üstünde burnun ve kuyruk konisinin sürüklemesi, canlı süpersonik akışın doldurduğu tablolardan gelir; o akış konilerin kesin sürüklemesini %2 içinde verir. Sürtünme, kanatçık
-ve taban Barrowman'ın tezinden, kanatçığın kaldırması doğrusal kuramdan, burnun arkasındaki borununki ölçümlere (NACA Rapor 1328) uydurulmuş bir eğridendir. Mach 0,8 ile 1,2 arasında iki
-yöntem yalnız birbirine bağlanır; sürükleme en çok orada belirsizdir: Arcas'ta kanatçıklarla %19'a kadar az, yalnız gövdede %35'e kadar fazla.
+ve taban Barrowman'ın tezinden, kanatçığın kaldırması doğrusal kuramdan, burnun arkasındaki borununki ölçümlere (NACA Rapor 1328) uydurulmuş bir eğridendir. Kanatçıklara göre Mach 0,8-0,9'dan 1,05'e kadar iki
+yöntem, kanatçıklı gövdelerin serbest uçuşlarının ([NASA TR R-100](https://ntrs.nasa.gov/citations/19630004995)) gösterdiği gibi birleştirilir; sürükleme en çok orada belirsizdir. O gövdelerin
+36'sına göre Mach 0,8-1,2'de ortalama %10-20 fazla, tek tek bakınca Mach 0,9'da iki katına kadar fazla çıkar (28'i birleştirmenin biçimini seçmekte kullanıldı; ayrı tutulan
+8'inde ortalama karesel fark Mach 0,9'da %39, 0,95'te %24, 1,0'da %18); Arcas'ta %23 az ile %26 fazla arasındadır.
 
 Uçuşun kendisi, radarın 113 km'ye kadar izlediği Super Loki roketiyle sınandı ([rapor](https://ntrs.nasa.gov/citations/19680026183)): raporun sürüklemesiyle program 113,6 km buluyor, raporda 113,4 yazıyor;
 programın kendi sürüklemesi ve resimden okunan biçimle 118,6 km. Bugünün motoruyla uçan küçük bir roketle karşılaştırılmadı. Gerçek uçuş genellikle hesaplanandan alçak kalır: rüzgâr roketi
 çevirir, ray ayakları ve boya da biraz götürür.
 
+- **Daha çok hücre ya da kayıt** görüntüyü düzeltir, her sayıyı değil: 8, 20 ve 30 milyon hücreyle hazır küre 0,61 / 0,65 / 0,69 (deney 0,47), küp
+  1,02 / 0,94 / 0,98 (1,05) verdi, her biri tek koşu. Panel bunu böyle bir sürüklemenin yanında yazar.
 - **En zayıf yeri:** kesitte düşük Reynolds sayısında (1e5-2e5) derin perdövites.
 - **Kaldırma çizgisi karşılaştırması:** XFLR5'in kendi kesit polarları kullanılarak yapıldı, yalnızca kanat yöntemini sınar.
 - **Ok açılı kanat:** Cm yaklaşık %5 farklı, nedeni bulunamadı. Girdap ağı ok açılı kanatta karşılaştırılmadı.

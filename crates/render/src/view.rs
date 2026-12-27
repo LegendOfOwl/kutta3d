@@ -21,6 +21,7 @@ pub struct ViewSettings {
     pub air_grid: AirGrid,
     pub drops: Drops,
     pub vortices: Vortices,
+    pub shocks: Shocks,
     /// Force arrows given in `Frame::arrows`.
     pub arrows: Arrows,
     pub lattice: Lattice,
@@ -82,6 +83,8 @@ pub struct Body {
     pub color: BodyColor,
     /// Short lines along the wall shear, as oil shows them.
     pub friction_lines: bool,
+    /// Pressure coefficient at the ends of its colours. Slender bodies faster than sound need less than the usual 1.5.
+    pub pressure: f32,
 }
 
 impl Body {
@@ -278,6 +281,15 @@ pub struct Vortices {
     pub tint: f32,
 }
 
+/// Where the air is squeezed at once, as veils of light. Only in flows faster than sound, see `Renderer::bind_shocks`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shocks {
+    pub on: bool,
+    /// 0..2.
+    pub strength: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Arrows {
@@ -304,7 +316,7 @@ impl Default for Studio {
 }
 impl Default for Body {
     fn default() -> Self {
-        Body { show: true, color: BodyColor::Neutral, friction_lines: false }
+        Body { show: true, color: BodyColor::Neutral, friction_lines: false, pressure: 1.5 }
     }
 }
 impl Default for Slice {
@@ -357,6 +369,11 @@ impl Default for Drops {
 impl Default for Vortices {
     fn default() -> Self {
         Vortices { on: true, mode: VortexMode::Smoke, threshold: 8.0, opacity: 0.5, weak: 0.4, fog_floor: 1.5, tint: 0.55 }
+    }
+}
+impl Default for Shocks {
+    fn default() -> Self {
+        Shocks { on: false, strength: 1.0 }
     }
 }
 impl Default for Arrows {

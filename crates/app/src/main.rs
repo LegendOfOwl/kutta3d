@@ -16,7 +16,7 @@ use k3d_core::{
     text::{Lang, Message},
 };
 use k3d_geom::presets;
-use std::{sync::Arc, time::Instant};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
 
 const MIN_WINDOW: [f32; 2] = [1100.0, 680.0];
 
@@ -37,7 +37,7 @@ fn run() -> Result<(), String> {
             .ok_or_else(|| Message::with_detail("Bilinmeyen hazır sahne", "unknown preset", &options.preset)),
     };
     // The window opens with the default wing and shows the error; a capture fails.
-    let ((scene, extras), error) = match loaded {
+    let ((scene, mut extras), error) = match loaded {
         Ok(loaded) => (loaded, None),
         Err(e) if options.shot.is_none() => ((presets::get("wing").ok_or("default preset missing")?, Default::default()), Some(e)),
         Err(e) => return Err(e.text(Lang::English).into()),
@@ -64,6 +64,8 @@ fn run() -> Result<(), String> {
     let remembers = options.script.is_none() && options.ui_shot.is_none();
     let settings = if remembers { settings::Settings::load() } else { Default::default() };
     let size = options.size.map(|size| size.map(|n| n as f32)).or(settings.window);
+    // Only for the first window that opens: a recording is large and must not stay when that is done with it.
+    let tape = Rc::new(Cell::new(extras.tape.take()));
     loop {
         let card = match cards.open() {
             Ok(card) => card,
@@ -92,11 +94,15 @@ fn run() -> Result<(), String> {
         };
         native.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::Existing(existing);
         let (options, settings, error) = (options.clone(), settings.clone(), error.clone());
-        let opened = shell::app::Opened { scene: scene.clone(), extras: extras.clone(), error };
+        let mut opened = shell::app::Opened { scene: scene.clone(), extras: extras.clone(), error };
+        let tape = tape.clone();
         let window = eframe::run_native(
             "Kutta 3D",
             native,
-            Box::new(move |cc| Ok(Box::new(shell::app::Studio::new(cc, options, settings, opened, started)?))),
+            Box::new(move |cc| {
+                opened.extras.tape = tape.take();
+                Ok(Box::new(shell::app::Studio::new(cc, options, settings, opened, started)?))
+            }),
         );
         match window {
             // The card computes but cannot show anything on this screen; another one may.

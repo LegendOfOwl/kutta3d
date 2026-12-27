@@ -187,9 +187,14 @@ fn mark_model(app: &Studio, ui: &Ui, view: Projection) {
 }
 
 fn move_camera(app: &mut Studio, ui: &Ui, response: &Response, rect: Rect) {
-    let camera = &mut app.engine.camera;
+    let turns = app.gizmo_drag.is_none() && app.station_drag.is_none();
+    steer(&mut app.engine.camera, ui, response, rect, turns);
+}
+
+/// The mouse moves a camera. `turns`: also with the first button.
+pub fn steer(camera: &mut k3d_render::Camera, ui: &Ui, response: &Response, rect: Rect, turns: bool) {
     let delta = response.drag_delta();
-    if response.dragged_by(PointerButton::Primary) && app.gizmo_drag.is_none() && app.station_drag.is_none() {
+    if response.dragged_by(PointerButton::Primary) && turns {
         camera.orbit(-delta.x * ORBIT_SPEED, delta.y * ORBIT_SPEED);
     }
     if response.dragged_by(PointerButton::Secondary) || response.dragged_by(PointerButton::Middle) {
@@ -413,7 +418,7 @@ pub fn label(painter: &Painter, at: Pos2, align: Align2, text: String, color: Co
     painter.galley(place.min, galley, color);
 }
 
-fn color_scale(ui: &Ui, bottom_right: Pos2, name: &str, [low, high]: [f32; 2], color: impl Fn(f32) -> [u8; 3]) {
+pub fn color_scale(ui: &Ui, bottom_right: Pos2, name: &str, [low, high]: [f32; 2], color: impl Fn(f32) -> [u8; 3]) {
     const SIZE: Vec2 = vec2(190.0, 7.0);
     const SAMPLES: usize = 48;
     let painter = ui.painter();

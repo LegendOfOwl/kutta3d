@@ -3,35 +3,39 @@
 
 use crate::{
     areas,
+    panels::player::{self, GO, RED, about, box_frame, megabytes, time_left, timeline, track},
     shell::{
         app::{Plot, Studio},
         plots::{self, Chart, Series},
         theme::{self, Unit},
-        viewport::{OVERLAY_FILL, bar_area},
     },
 };
 use eframe::egui::*;
 use k3d_core::{
     flow::{
-        engine::{Deck, LiftTrust, Playing},
+        engine::{Deck, LiftTrust},
         tape::{EXTENSION, SECONDS, Tape},
     },
     project::film,
     text::{Lang, Message},
 };
 use k3d_render::BodyColor;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 
 /// Height that the bar takes with the gap below it.
 pub const BAR: f32 = 104.0;
 
-const RED: Color32 = Color32::from_rgb(240, 104, 106);
-const GO: Color32 = Color32::from_rgb(31, 111, 143);
-/// Offered for a recording, million cells.
-const CELLS: [u32; 3] = [8, 20, 30];
-/// Longer than this nobody waits without having chosen it.
-const PATIENCE: f32 = 300.0;
-const SPEEDS: [(&str, f32); 3] = [("¼", 0.25), ("½", 0.5), ("1", 1.0)];
+/// What goes on once the recording on screen is gone.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Leave {
+    /// The live flow of the tunnel.
+    Live,
+    /// Faster than sound: another recording is made, or nothing is shown.
+    Again,
+    Close,
+    /// The window closes.
+    Quit,
+}
 
 /// What the window remembers about recordings.
 pub struct TapePage {
@@ -40,22 +44,28 @@ pub struct TapePage {
     seconds: f32,
     /// None: what suits the card.
     cells: Option<u32>,
-    /// The one on screen has a file.
-    saved: Option<Arc<Tape>>,
-    /// Leave it without a file?
-    leaving: bool,
+    /// This one has a file. It must not stay in memory for that.
+    saved: Weak<Tape>,
+    /// Leave it without a file? And what comes then.
+    leaving: Option<Leave>,
+    /// What comes once the file is written: until then the recording stays, or it would be gone if that failed.
+    afterwards: Option<Leave>,
     saving: Option<(Arc<Tape>, mpsc::Receiver<Result<(), Message>>)>,
 }
 
 impl Default for TapePage {
     fn default() -> Self {
-        TapePage { asking: false, seconds: 10.0, cells: None, saved: None, leaving: false, saving: None }
+        TapePage { asking: false, seconds: 10.0, cells: None, saved: Weak::new(), leaving: None, afterwards: None, saving: None }
     }
 }
 
 impl TapePage {
     pub fn is_busy(&self) -> bool {
         self.saving.is_some()
+    }
+
+    pub fn is_saved(&self, tape: &Arc<Tape>) -> bool {
+        self.saved.upgrade().is_some_and(|s| Arc::ptr_eq(&s, tape))
     }
 }
 
@@ -93,14 +103,15 @@ fn obstacle(app: &Studio) -> Option<Message> {
 /// The question over the picture.
 pub fn ask(app: &mut Studio, ui: &Ui, rect: Rect) {
     if !app.tape.asking || !app.engine.is_live() {
-        return;
+        return app.engine.forget_smoke();
+    }
+    if app.engine.watch_smoke() {
+        // A flow at rest asks for no pictures.
+        ui.ctx().request_repaint();
     }
     let l = app.lang;
-    let all: Vec<u32> = CELLS.into_iter().filter(|c| app.engine.tunnel.affords(*c)).collect();
-    // A small card: the grid of the live flow.
-    let all = if all.is_empty() { vec![app.engine.tunnel.million_cells] } else { all };
-    let quick = |c: &&u32| app.engine.tape_cost(app.tape.seconds, **c).seconds.is_none_or(|s| s < PATIENCE);
-    let cells = app.tape.cells.filter(|c| all.contains(c)).unwrap_or_else(|| *all.iter().rev().find(quick).unwrap_or(&all[0]));
+    let all = app.engine.tape_grids();
+    let cells = app.tape.cells.filter(|c| all.contains(c)).unwrap_or_else(|| app.engine.suitable_tape_grid(app.tape.seconds));
     let cost = app.engine.tape_cost(app.tape.seconds, cells);
     let obstacle = obstacle(app);
     let place = rect.center_bottom() - vec2(0.0, 72.0);
@@ -110,7 +121,7 @@ pub fn ask(app: &mut Studio, ui: &Ui, rect: Rect) {
         box_frame().inner_margin(Margin::symmetric(18, 16)).show(ui, |ui| {
             ui.set_width(390.0);
             theme::heading(ui, l.t("Akışı kaydet", "Record the flow"));
-            theme::note(ui, l.t("Akış şimdiki ayarlarla ince ağda hesaplanır, sonra takılmadan oynar.", "The flow is worked out on a fine grid as it is set up now, then plays without a hitch."));
+            theme::note(ui, l.t("Akış şimdiki ayarlarla ince ağda hesaplanır, sonra takılmadan oynar. Görüntü içindir: sürükleme sayısı bununla güvenilir olmaz.", "The flow is worked out on a fine grid as it is set up now, then plays without a hitch. It is for the picture: a drag does not become reliable by it."));
             ui.add_space(4.0);
             theme::slider(ui, l.t("Süre", "Length"), &mut app.tape.seconds, SECONDS, Unit { suffix: " s", decimals: 0, logarithmic: false });
             app.tape.seconds = app.tape.seconds.round();
@@ -128,7 +139,15 @@ pub fn ask(app: &mut Studio, ui: &Ui, rect: Rect) {
             ui.separator();
             let wait = cost.seconds.map_or("–".into(), |s| about(l, s));
             theme::row(ui, l.t("Bekleme", "Wait"), wait);
-            theme::row(ui, l.t("Yer", "Size"), megabytes(cost.bytes));
+            let cloud = app.engine.records_cloud();
+            // How much air the volume smoke will fill is a guess.
+            let size = megabytes(cost.bytes);
+            theme::row(ui, l.t("Yer", "Size"), if cloud { format!("{} {size}", l.t("yaklaşık", "about")) } else { size });
+            theme::note(ui, if cloud {
+                l.t("Duman, duman çizgileri ve yüzey basıncı saklanır.", "Smoke, smoke lines and surface pressure are stored.")
+            } else {
+                l.t("Duman çizgileri ve yüzey basıncı saklanır. Duman da saklansın isterseniz önce onu açın.", "Smoke lines and surface pressure are stored. To store the smoke too, switch it on first.")
+            });
             ui.add_space(6.0);
             let go = Button::new(RichText::new(l.t("Hesapla", "Compute")).color(theme::TEXT)).fill(GO);
             let go = ui.add_enabled_ui(obstacle.is_none(), |ui| ui.add_sized([ui.available_width(), 32.0], go)).inner;
@@ -147,54 +166,14 @@ pub fn ask(app: &mut Studio, ui: &Ui, rect: Rect) {
     }
 }
 
-fn box_frame() -> Frame {
-    Frame::new().fill(OVERLAY_FILL.to_opaque()).stroke(Stroke::new(1.0, theme::RULE)).corner_radius(8.0)
-}
-
-/// A length of time that is only an estimate.
-fn about(l: Lang, seconds: f32) -> String {
-    if seconds < 90.0 {
-        return format!("{} {:.0} {}", l.t("yaklaşık", "about"), (seconds / 5.0).ceil() * 5.0, l.t("saniye", "seconds"));
-    }
-    let halves = (seconds / 30.0).round();
-    let minutes = if halves < 20.0 && halves % 2.0 != 0.0 { format!("{:.1}", halves * 0.5) } else { format!("{:.0}", (halves * 0.5).round()) };
-    format!("{} {minutes} {}", l.t("yaklaşık", "about"), l.t("dakika", "minutes"))
-}
-
-fn time_left(l: Lang, seconds: f32) -> String {
-    let s = (seconds / 5.0).ceil() as u32 * 5;
-    match (s / 60, s % 60) {
-        (0, s) if l == Lang::Turkish => format!("yaklaşık {s} saniye kaldı"),
-        (m, 0) if l == Lang::Turkish => format!("yaklaşık {m} dakika kaldı"),
-        (m, s) if l == Lang::Turkish => format!("yaklaşık {m} dakika {s} saniye kaldı"),
-        (0, s) => format!("about {s} s left"),
-        (m, s) => format!("about {m} min {s} s left"),
-    }
-}
-
-fn megabytes(bytes: u64) -> String {
-    let mb = bytes as f32 / 1e6;
-    if mb >= 1000.0 { format!("{:.1} GB", mb / 1000.0) } else { format!("{:.0} MB", mb.max(1.0)) }
-}
-
 // ---- meanwhile and afterwards ----
 
 /// In place of the bar with the layers.
 pub fn bar(app: &mut Studio, ui: &mut Ui, rect: Rect) {
-    let width = (rect.width() - 32.0).clamp(300.0, 1100.0);
-    let area = bar_area(rect);
-    area.show(ui.ctx(), |ui| {
-        box_frame().fill(OVERLAY_FILL).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-            ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-            ui.set_width(width - 28.0);
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.spacing_mut().button_padding = vec2(9.0, 4.0);
-            match &app.engine.deck {
-                Deck::Taking(_) => taking(app, ui),
-                Deck::Playing(_) => playing(app, ui),
-                Deck::Live => {}
-            }
-        });
+    player::bar(ui, rect, |ui| match &app.engine.deck {
+        Deck::Taking(_) => taking(app, ui),
+        Deck::Playing(_) => playing(app, ui),
+        Deck::Live => {}
     });
 }
 
@@ -225,76 +204,48 @@ fn taking(app: &mut Studio, ui: &mut Ui) {
 }
 
 fn playing(app: &mut Studio, ui: &mut Ui) {
+    /// Narrower than this the layers get a row of their own.
+    const ONE_ROW: f32 = 650.0;
     let l = app.lang;
     let mut leave = false;
+    let one_row = ui.available_width() >= ONE_ROW;
     ui.horizontal(|ui| {
         let Deck::Playing(p) = &mut app.engine.deck else { return };
-        let label = if p.running { l.t("Duraklat", "Pause") } else { l.t("Sürdür", "Resume") };
-        if theme::button(ui, label).on_hover_text("Space").clicked() {
-            p.running ^= true;
-        }
-        ui.separator();
-        ui.label(RichText::new(l.t("Hız", "Speed")).color(theme::MUTED));
-        for (name, speed) in SPEEDS {
-            if theme::toggle(ui, p.speed == speed, name).clicked() {
-                p.speed = speed;
-            }
-        }
-        ui.separator();
-        let view = &mut app.engine.view;
-        if theme::toggle(ui, view.smoke.on, l.t("Duman çizgileri", "Smoke lines")).clicked() {
-            view.smoke.on ^= true;
-        }
-        let painted = view.body.color != BodyColor::Neutral;
-        if theme::toggle(ui, painted, l.t("Yüzey basıncı", "Surface pressure")).clicked() {
-            view.body.color = if painted { BodyColor::Neutral } else { BodyColor::Cp };
+        player::pace(ui, l, &mut p.running, &mut p.speed);
+        if one_row {
+            ui.separator();
+            layers(app, ui);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             leave = theme::button(ui, l.t("Canlıya dön", "Back to live")).clicked();
         });
     });
+    if !one_row {
+        ui.horizontal(|ui| layers(app, ui));
+    }
     if let Deck::Playing(p) = &mut app.engine.deck {
-        timeline(ui, l, p);
+        timeline(ui, l, p.tape.seconds(), &mut p.at, &mut p.running);
     }
     if leave {
         app.leave_tape();
     }
 }
 
-fn timeline(ui: &mut Ui, l: Lang, p: &mut Playing) {
-    let length = p.tape.seconds().max(1e-3);
-    let response = track(ui, p.at / length, GO, true);
-    if let Some(at) = response.interact_pointer_pos() {
-        p.at = remap_clamp(at.x, response.rect.x_range(), 0.0..=length);
-        // It follows the pointer instead of the clock.
-        p.running &= !response.dragged();
+/// What of the recording is shown.
+fn layers(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    let has_cloud = app.engine.recorded_cloud();
+    let view = &mut app.engine.view;
+    if has_cloud && theme::toggle(ui, view.vortices.on, l.t("Duman", "Smoke")).on_hover_text("Q").clicked() {
+        view.vortices.on ^= true;
     }
-    theme::mark(ui, "recording", response.rect);
-    // Round seconds below it, some four to ten of them.
-    let step = [0.5, 1.0, 2.0, 5.0].into_iter().find(|s| length / s <= 7.0).unwrap_or(5.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 13.0), Sense::hover());
-    let count = (length / step + 0.05) as u32;
-    for i in 0..=count {
-        let t = i as f32 * step;
-        let last = i == count;
-        let text = l.digits(format!("{t}")) + if i == 0 || last { " s" } else { "" };
-        let align = if i == 0 { Align2::LEFT_TOP } else if length - t < 0.02 * length { Align2::RIGHT_TOP } else { Align2::CENTER_TOP };
-        ui.painter().text(pos2(remap_clamp(t, 0.0..=length, rect.x_range()), rect.top()), align, text, FontId::proportional(12.0), theme::MUTED);
+    if theme::toggle(ui, view.smoke.on, l.t("Duman çizgileri", "Smoke lines")).clicked() {
+        view.smoke.on ^= true;
     }
-}
-
-/// How far something is, with a handle where it can be moved.
-fn track(ui: &mut Ui, share: f32, color: Color32, handle: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), if handle { Sense::click_and_drag() } else { Sense::hover() });
-    let line = Rect::from_center_size(rect.center(), vec2(rect.width(), 5.0));
-    let x = rect.left() + rect.width() * share.clamp(0.0, 1.0);
-    ui.painter().rect_filled(line, 2.5, Color32::from_rgb(47, 61, 73));
-    ui.painter().rect_filled(line.with_max_x(x), 2.5, color);
-    if handle {
-        let knob = Rect::from_center_size(pos2(x, rect.center().y), vec2(10.0, 16.0));
-        ui.painter().rect(knob, 5.0, Color32::from_rgb(47, 61, 73), Stroke::new(1.3, theme::TEXT), StrokeKind::Middle);
+    let painted = view.body.color != BodyColor::Neutral;
+    if theme::toggle(ui, painted, l.t("Yüzey basıncı", "Surface pressure")).clicked() {
+        view.body.color = if painted { BodyColor::Neutral } else { BodyColor::Cp };
     }
-    response
 }
 
 /// The line at the top of the picture. Returns whether it has been written.
@@ -305,11 +256,7 @@ pub fn state_line(app: &Studio, ui: &Ui, rect: Rect) -> bool {
         Deck::Taking(_) => (l.t("Kayıt hesaplanıyor.", "Computing the recording."), l.t("Resim hesapla birlikte ilerler", "The picture moves on with it")),
         Deck::Playing(_) => (l.t("Kayıt oynuyor.", "Playing the recording."), l.t("Kamera serbest: sürükleyerek çevresinde dönün", "The camera is free: drag to look around")),
     };
-    let at = rect.left_top() + vec2(14.0, 11.0);
-    let font = FontId::proportional(12.0);
-    ui.painter().circle_filled(at + vec2(5.0, 7.5), 4.5, RED);
-    let title = ui.painter().text(at + vec2(17.0, 0.0), Align2::LEFT_TOP, title, font.clone(), theme::TEXT);
-    ui.painter().text(title.right_top() + vec2(5.0, 0.0), Align2::LEFT_TOP, text, font, theme::MUTED);
+    player::state_line(ui, rect, title, text);
     true
 }
 
@@ -349,8 +296,16 @@ pub fn measurements(app: &mut Studio, ui: &mut Ui) -> bool {
     theme::row(ui, l.t("Parçacık", "Particles"), if l == Lang::Turkish { format!("{thousands} bin") } else { format!("{thousands} 000") });
     theme::row(ui, l.t("Dosya", "File"), megabytes(tape.size()));
     ui.add_space(8.0);
+    keep_buttons(app, ui);
+    true
+}
+
+/// Write the recording on screen to a file, or make a video of it.
+pub fn keep_buttons(app: &mut Studio, ui: &mut Ui) {
+    let l = app.lang;
+    let Some(tape) = app.shown_tape() else { return };
     let (mut save, mut video) = (false, false);
-    let saved = app.tape.saved.as_ref().is_some_and(|s| Arc::ptr_eq(s, &tape));
+    let saved = app.tape.is_saved(&tape);
     ui.horizontal(|ui| {
         save = theme::button_if(ui, !saved && !app.tape.is_busy(), if saved { l.t("Saklandı", "Kept") } else { l.t("Sakla", "Keep") }).clicked();
         video = theme::button_if(ui, film::has_ffmpeg() && app.recording.is_none(), l.t("Videoya çevir", "Make a video"))
@@ -364,7 +319,6 @@ pub fn measurements(app: &mut Studio, ui: &mut Ui) -> bool {
     if video {
         app.video_of_tape();
     }
-    true
 }
 
 /// Lift for a wing, drag for anything else: at this moment, over all of it, and as a curve.
@@ -397,28 +351,33 @@ fn forces(app: &Studio, ui: &mut Ui, tape: &Tape, at: f32) {
 
 /// Before a recording without a file goes.
 pub fn dialog(app: &mut Studio, ctx: &Context) {
-    if !app.tape.leaving {
-        return;
-    }
+    let Some(then) = app.tape.leaving else { return };
     let l = app.lang;
     let (mut save, mut leave, mut stay) = (false, false, false);
     Modal::new(Id::unique("leave recording")).show(ctx, |ui| {
         ui.set_width(380.0);
         theme::heading(ui, l.t("Kayıt saklansın mı?", "Keep the recording?"));
         ui.add_space(4.0);
-        ui.label(l.t("Canlı akışa dönünce kayıt silinir.", "It is gone once you go back to live."));
+        ui.label(match then {
+            Leave::Live => l.t("Canlı akışa dönünce kayıt silinir.", "It is gone once you go back to live."),
+            Leave::Again => l.t("Yeni bir kayıt yapılınca bu kayıt silinir.", "It is gone once another one is made."),
+            Leave::Close => l.t("Kapatınca kayıt silinir.", "It is gone once you close it."),
+            Leave::Quit => l.t("Program kapanınca kayıt silinir.", "It is gone once the program closes."),
+        });
         ui.add_space(8.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            save = theme::button(ui, l.t("Sakla ve dön", "Keep and go back")).clicked();
-            leave = theme::button(ui, l.t("Saklamadan dön", "Go back without")).clicked();
+            save = theme::button(ui, if then == Leave::Live { l.t("Sakla ve dön", "Keep and go back") } else { l.t("Sakla ve sürdür", "Keep and go on") }).clicked();
+            leave = theme::button(ui, if then == Leave::Live { l.t("Saklamadan dön", "Go back without") } else { l.t("Saklamadan sürdür", "Go on without") }).clicked();
             stay = theme::button(ui, l.t("Vazgeç", "Cancel")).clicked();
         });
     });
     if save || leave || stay {
-        app.tape.leaving = false;
+        app.tape.leaving = None;
     }
-    if leave || save && app.save_tape() {
-        app.engine.go_live();
+    if leave {
+        app.go_on(then);
+    } else if save && (app.is_writing_shown_tape() || app.save_tape()) {
+        app.tape.afterwards = Some(then);
     }
 }
 
@@ -432,30 +391,78 @@ impl Studio {
         self.engine.record(seconds, cells);
     }
 
-    pub fn leave_tape(&mut self) {
-        let Deck::Playing(p) = &self.engine.deck else { return self.engine.go_live() };
-        if self.tape.saved.as_ref().is_some_and(|s| Arc::ptr_eq(s, &p.tape)) {
-            self.engine.go_live();
-        } else {
-            self.tape.leaving = true;
+    /// Without the recording on screen.
+    fn go_on(&mut self, then: Leave) {
+        match then {
+            Leave::Live => self.engine.go_live(),
+            Leave::Quit => {
+                if areas::plays_fast(self) { areas::leave_fast(self, Leave::Close) } else { self.engine.go_live() }
+                self.quit();
+            }
+            _ => areas::leave_fast(self, then),
         }
+    }
+
+    /// Close the window, after asking about recordings without a file.
+    pub fn quit(&mut self) {
+        if self.keeps_window_open() {
+            return;
+        }
+        self.quitting = true;
+        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Show a recording without a file, wherever there is one, and ask about it.
+    pub fn keeps_window_open(&mut self) -> bool {
+        let lost = |t: Option<Arc<Tape>>| t.is_some_and(|t| !self.tape.is_saved(&t));
+        let fast = lost(areas::fast_tape(self));
+        if !fast && !lost(if let Deck::Playing(p) = &self.engine.deck { Some(p.tape.clone()) } else { None }) {
+            return false;
+        }
+        areas::show_recording(self, fast);
+        self.asks_before_leaving(Leave::Quit)
+    }
+
+    fn is_writing_shown_tape(&self) -> bool {
+        self.tape.saving.as_ref().zip(self.shown_tape()).is_some_and(|((tape, _), shown)| Arc::ptr_eq(tape, &shown))
+    }
+
+    pub fn leave_tape(&mut self) {
+        if !self.asks_before_leaving(Leave::Live) {
+            self.engine.go_live();
+        }
+    }
+
+    /// The one that plays, in the tunnel or faster than sound.
+    pub fn shown_tape(&self) -> Option<Arc<Tape>> {
+        match &self.engine.deck {
+            _ if areas::plays_fast(self) => areas::fast_recording(self),
+            Deck::Playing(p) => Some(p.tape.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the recording on screen has no file, so that somebody has to say what becomes of it.
+    pub fn asks_before_leaving(&mut self, then: Leave) -> bool {
+        let asks = self.shown_tape().is_some_and(|t| !self.tape.is_saved(&t));
+        self.tape.leaving = asks.then_some(then);
+        asks
     }
 
     /// A recording that came from a file has one.
     pub fn take_tape(&mut self, tape: Arc<Tape>) {
-        self.engine.load_tape(tape.clone());
-        self.note_saved(tape);
-    }
-
-    fn note_saved(&mut self, tape: Arc<Tape>) {
-        self.tape.saved = Some(tape);
+        self.tape.saved = Arc::downgrade(&tape);
+        if tape.about.fast.is_some() {
+            areas::open_fast(self, tape);
+        } else {
+            self.engine.load_tape(tape);
+        }
     }
 
     /// Ask for a name and write the file on a thread. Returns whether there was a name.
     pub fn save_tape(&mut self) -> bool {
-        let Deck::Playing(p) = &self.engine.deck else { return false };
-        let tape = p.tape.clone();
-        let name = self.lang.name(&self.scene().name);
+        let Some(tape) = self.shown_tape() else { return false };
+        let name = self.lang.name(&tape.about.scene.name);
         let dialog = rfd::FileDialog::new().add_filter(self.lang.t("Kutta 3D kaydı", "Kutta 3D recording"), &[EXTENSION]).set_file_name(format!("{name}.{EXTENSION}"));
         let Some(path) = dialog.save_file() else { return false };
         self.write_tape(tape, path);
@@ -464,13 +471,15 @@ impl Studio {
 
     /// The recording as it plays now, from the present camera or along the camera path.
     pub fn video_of_tape(&mut self) {
-        let Deck::Playing(p) = &self.engine.deck else { return };
-        let tape = p.tape.clone();
-        self.start_video(|app, path| film::play(path, &tape, &app.extras(), &app.engine, &app.gpu_choice, app.lang));
+        if areas::plays_fast(self) {
+            return areas::video_of_fast(self);
+        }
+        let Some(tape) = self.shown_tape() else { return };
+        self.start_video(|app, path| film::play(path, &tape, &app.extras(), (&app.engine.view, &app.engine.camera), &app.gpu_choice, app.lang));
     }
 
     pub fn write_tape(&mut self, tape: Arc<Tape>, path: std::path::PathBuf) {
-        let extras = self.extras();
+        let extras = if tape.about.fast.is_some() { areas::extras_of_fast(self, &tape) } else { self.extras() };
         let (sender, receiver) = mpsc::channel();
         let copy = tape.clone();
         std::thread::spawn(move || {
@@ -490,25 +499,16 @@ impl Studio {
         };
         let tape = tape.clone();
         self.tape.saving = None;
+        let then = self.tape.afterwards.take().filter(|_| self.shown_tape().is_some_and(|t| Arc::ptr_eq(&t, &tape)));
         match result {
             Ok(()) => {
-                self.note_saved(tape);
+                self.tape.saved = Arc::downgrade(&tape);
                 self.show_message(Message::new("Kayıt saklandı. Dosyayı pencereye bırakınca yeniden oynar.", "The recording was kept. Drop the file on the window to play it again."));
+                if let Some(then) = then {
+                    self.go_on(then);
+                }
             }
             Err(e) => self.show_message(e),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn times_and_sizes_read_well() {
-        let l = Lang::Turkish;
-        assert_eq!([12.0, 88.0, 100.0, 141.0, 178.0, 3000.0].map(|s| about(l, s)), ["yaklaşık 15 saniye", "yaklaşık 90 saniye", "yaklaşık 1.5 dakika", "yaklaşık 2.5 dakika", "yaklaşık 3 dakika", "yaklaşık 50 dakika"]);
-        assert_eq!([3.0, 60.0, 79.0].map(|s| time_left(l, s)), ["yaklaşık 5 saniye kaldı", "yaklaşık 1 dakika kaldı", "yaklaşık 1 dakika 20 saniye kaldı"]);
-        assert_eq!([540_000_000, 1_080_000_000, 5].map(megabytes), ["540 MB", "1.1 GB", "1 MB"]);
     }
 }

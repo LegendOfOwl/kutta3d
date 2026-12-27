@@ -15,6 +15,7 @@ use k3d_geom::{
     scene::{Object, Scene, Shape},
 };
 use k3d_sim::{DiscTable, MAX_DISCS, WAKE_MAX};
+use serde::{Deserialize, Serialize};
 use std::{
     f64::consts::{PI, TAU},
     sync::{Arc, mpsc},
@@ -494,7 +495,7 @@ impl Rotors {
 const SLOWEST: f32 = 0.002;
 
 /// How the tunnel runs with rotors in it.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Pace {
     /// Inlet speed, cells per step.
     pub inlet: f32,

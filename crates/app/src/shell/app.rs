@@ -512,9 +512,14 @@ impl Studio {
 
     fn guard_window_close(&mut self, ctx: &Context) {
         let close = ctx.input(|i| i.viewport().close_requested());
-        if close && !self.quitting && self.has_work_to_lose() {
+        if !close || self.quitting {
+            return;
+        }
+        if self.has_work_to_lose() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.guarded = Some(Replace::Quit);
+        } else if self.keeps_window_open() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
     }
 
@@ -664,6 +669,7 @@ impl eframe::App for Studio {
         if self.engine.lost {
             self.quit_after_device_loss();
         }
+        areas::follow_fast_memory(self);
         self.follow_comparison();
         self.advance_sweep();
         self.engine.wander = if self.sweep.is_some() { SWEEP_WANDER } else { 0.0 };

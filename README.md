@@ -14,6 +14,9 @@ Rebuilt from scratch in Rust and wgpu, inspired by the 2D [kutta](https://github
 > **This is not validated CFD.** It is a tool for learning and for the first steps of a design. It shows the shape of the flow
 > well; how far each number can be trusted is measured [below](#how-far-to-trust-the-numbers). Do not base a real aircraft on it.
 
+**State of the project:** an experiment that has reached its end with version 0.9. No further versions are planned; what is still open stands in
+[docs/IDEAS.md](docs/IDEAS.md). The licence is MIT: take it further if you like.
+
 ## Download
 
 From the [releases page](https://github.com/LegendOfOwl/kutta3d/releases):
@@ -67,6 +70,10 @@ cargo run --release -p kutta3d
 - **Supersonic, Mach 1.2 to 5:** wedge, cone, sphere, the body of your rocket and a wing section, with their shocks live while you drag the speed or the shape.
   A flow of its own beside the tunnel, a slice or a round body, without friction; the exact answer stands below every number that has one.
   Colours show the shocks, Mach number, pressure, temperature or entropy, the last as the total pressure that the air has lost in its shocks.
+- **Supersonic in 3D, Mach 1.5 to 5:** the whole rocket with its fins in turbulent flow, up to 10° to the wind. Not live: it is worked out first, about 40 seconds
+  for a draft and 2.5 to 7 minutes for the finer levels on an RTX 4080 Laptop (you are told time and size beforehand and can stop at any time), then played like any recording,
+  with shocks, the smoke of the wake and the pressure on the surface. The large drag number is that of the fast analysis; the recording adds the pressure drag of nose and body
+  (good to about 10%) and, except in a draft, of the fins (10 to 20%). At an angle it is a picture only. Rockets only so far, and no friction in this flow.
 - **Compare two designs (key C):** freezes the present design as B and shows its flow beside the one you go on editing, with the same
   wind, angle, camera and cells; the differences stand in the measurement panel, each from one source.
 - **Fast analysis (key A):** CL, CD, L/D, Cm, polars, span loading and stability of wings within seconds, from classical methods, shown
@@ -83,7 +90,7 @@ cargo run --release -p kutta3d
   format. We checked the files by reading them back and against a plane that XFLR5 had read, not by opening a wing with breaks in XFLR5 itself.
 - **Camera path and video** at 1080p60 (needs `ffmpeg`).
 - **Recording:** the flow is worked out on a fine grid, which takes minutes, and then plays without a hitch, also slowly and back and forth, with a free
-  camera. It holds the smoke lines, the pressure on the surface and the lift over time; the other layers belong to the live flow. It can be kept as a file (`.k3rec`) or made into a video.
+  camera. It holds the smoke if that is on when you record, the smoke lines, the pressure on the surface and the lift over time; the other layers belong to the live flow. It can be kept as a file (`.k3rec`) or made into a video.
 - **Scene files (`.k3d`)** keep the angles, Reynolds number, real size and speed, mass, centre of gravity and camera path with the
   objects, and undo covers all of them.
 
@@ -114,6 +121,8 @@ cargo run --release -p kutta3d
 ![The flight of a rocket: height, speed, drag over the Mach number and stability margin with a chosen motor](docs/roket-ucus.jpg)
 
 ![The same rocket at its top speed, Mach 1.6: shock at the nose, expansion and second shock behind the base](docs/roket-sok.jpg)
+
+![A whole rocket at Mach 2 in turbulent flow: shocks of nose and fins, the wake as smoke, the pressure on the surface](docs/roket-3b.jpg)
 
 ![A sailplane of three panels, with the table of its stations](docs/planor.jpg)
 
@@ -257,8 +266,10 @@ The Basic Finner, a cone with a tube and four square wedge fins, was shot throug
 | Centre of pressure in diameters from the tip, measured / here | 8.35 / 8.26 | 8.29 / 8.19 | 7.87 / 7.66 | 7.30 / 7.25 | 7.19 / 7.03 | 6.93 / 6.80 | 6.65 / 6.53 | 6.51 / 6.32 |
 
 Faster than sound the drag of noses and tail cones comes from tables that the live supersonic flow filled in; it gives cones their exact drag within 2%. Friction, fins and
-base follow Barrowman's thesis, the lift of the fins linear theory, that of the tube behind the nose a fit to measurements (NACA Report 1328). Between Mach 0.8 and 1.2
-the methods are only bridged: there the drag is the least certain, up to 19% too low for the Arcas with its fins and up to 35% too high for its body alone.
+base follow Barrowman's thesis, the lift of the fins linear theory, that of the tube behind the nose a fit to measurements (NACA Report 1328). Up to Mach 1.05, from Mach 0.8 to 0.9 on
+depending on the fins, they are joined as free flights of finned bodies show it ([NASA TR R-100](https://ntrs.nasa.gov/citations/19630004995)); there the drag is the least certain. Against 36 of those bodies it
+comes out 10 to 20% too high on average between Mach 0.8 and 1.2, single ones up to twice as high at Mach 0.9 (28 of them served to choose how the two are joined; the 8 others
+are off by 39% at Mach 0.9, 24% at 0.95 and 18% at 1.0, root mean square); against the Arcas between 23% too low and 26% too high.
 
 The flight itself: against the Super Loki Dart, which radar followed up to 113 km ([final report](https://ntrs.nasa.gov/citations/19680026183)). With the drag of the report the program
 finds 113.6 km where the report has 113.4; with the drag of this program and a shape read from a picture 118.6 km. Not compared: a small rocket with a motor of today.
@@ -310,6 +321,8 @@ Blodgett (1946). Measured with 26 cells across the cylinder and 32 across the sp
   a wide tunnel. In the program the walls are nearer and raise the value, so scenes without a wing get twice the free space of a wing:
   the sphere then reads 0.62-0.68 (0.74 with the space of a wing) and the preset cylinder 1.07-1.14 (1.45). The number of cells and the
   speed stay the same, with fewer cells along the body (37 instead of 65 for the sphere).
+- **More cells or a recording** mend the picture, not every number. With 8, 20 and 30 million cells the ready sphere read 0.61 / 0.65 / 0.69
+  (experiment 0.47) and a cube 1.02 / 0.94 / 0.98 (1.05), one run each. The panel says so beside such a drag.
 - **Stall** is qualitative. At 40° the lift goes on falling for about 20 chord passages, and "Measurement settled" waits for that; a flow
   that sways by itself gets an average with its spread instead.
 - **Coarse models:** a whole airliner has 16 cells per chord at 8 million cells. Below 32 cells per chord (24 along other bodies) the

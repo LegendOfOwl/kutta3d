@@ -12,6 +12,7 @@ mod tape;
 mod trust;
 
 pub use tape::{Cost, Deck, Playing, Progress, Taking};
+pub(crate) use tape::recorded_lines;
 pub use trust::{LiftTrust, RELIABLE_CELLS_PER_DIAMETER};
 
 use crate::{
@@ -202,6 +203,8 @@ pub struct Engine {
     pub deck: Deck,
     /// A moment of the recording is to be taken with the next picture.
     shot_due: bool,
+    /// While somebody thinks about a recording.
+    watch: tape::Watch,
     /// The box for the next tunnel, that of a recording.
     given_box: Option<Domain>,
     /// Pictures drawn so far.
@@ -364,6 +367,7 @@ impl Engine {
             gone,
             deck: Deck::Live,
             shot_due: false,
+            watch: Default::default(),
             given_box: None,
             draws: 0,
             builder: Builder::spawn(dev.clone(), queue.clone()),

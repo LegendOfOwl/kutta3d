@@ -17,7 +17,10 @@ pub use wing::stations::StationDrag;
 /// What the page that changes one measure of the wing is asked for, and its answers.
 pub use wing::sweep::SweepPage;
 /// Faster than sound, in place of the tunnel.
-pub use shock::{ShockPage, is_busy as shock_is_busy, is_current as shock_is_current, show as show_shock};
+pub use shock::{
+    ShockPage, confirmed as leave_fast, current_recording as fast_recording, extras as extras_of_fast, follow_memory as follow_fast_memory, is_busy as shock_is_busy, is_current as shock_is_current, open_recording as open_fast, plays as plays_fast, shortcut as fast_shortcut,
+    show as show_shock, show_recording, start_scripted as start_fast, tape as fast_tape, video as video_of_fast,
+};
 /// Put the motor of a file into the rocket of the scene.
 pub use rocket::flight::take_motor;
 /// Likewise the page about flying.

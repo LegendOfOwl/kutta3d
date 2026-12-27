@@ -122,11 +122,17 @@ pub(crate) struct Layer {
     /// What every rotor turned meanwhile.
     swept: [f32; MAX_SPINNERS],
     light_age: u32,
+    /// The flow itself tells its smoke, so none has to be carried.
+    pub told: bool,
+    /// Pictures since `show` was made, None before the first.
+    show_age: Option<u32>,
 }
 
 /// What one picture has to do.
 pub(crate) struct Work {
     pub on: bool,
+    /// `show` comes from a recording, see tape_cloud.rs.
+    tape: bool,
     /// Cells by which the cloud is carried, mostly 0.
     carry: f32,
     /// Angles over which the blades leave smoke with that.
@@ -145,6 +151,8 @@ impl Layer {
             cloud_lag: 0.0,
             swept: [0.0; MAX_SPINNERS],
             light_age: 0,
+            show_age: None,
+            told: false,
         }
     }
 
@@ -155,20 +163,30 @@ impl Layer {
 
     pub fn resize_grid(&mut self, card: &Card, t: &Targets, n: [u32; 3], symmetric: bool) {
         self.volume = Volume::new(card, n, symmetric);
-        self.light_age = 0;
+        (self.light_age, self.show_age) = (0, None);
         self.rebind(card, t);
         self.bind_cloud(card);
     }
 
     /// Clean air.
     pub fn forget(&mut self, card: &Card) {
-        self.cloud = None;
+        (self.cloud, self.show_age) = (None, None);
         self.bind_cloud(card);
     }
 
     fn bind_cloud(&mut self, card: &Card) {
         let density = self.cloud.as_ref().map_or(&self.blank, |c| &c.density[c.now]);
         self.show_group = show_group(card, &self.volume.show, density);
+    }
+
+    /// Whether `show` holds the smoke of the flow.
+    pub fn has_smoke(&self) -> bool {
+        self.cloud.is_some() && self.show_age.is_some()
+    }
+
+    /// What there is to show per cell, see occupancy.wgsl.
+    pub fn show(&self) -> &TextureView {
+        &self.volume.show
     }
 
     pub fn light(&self) -> &TextureView {
@@ -181,11 +199,11 @@ impl Layer {
     }
 
     /// The cloud moves by whole cells: many tiny steps would blur it. What is left over is
-    /// made up for when it is shown.
-    pub fn prepare(&mut self, card: &Card, m: &Moment, f: &Frame) -> Work {
-        let on = m.flow && f.view.vortices.on && f.view.vortices.opacity > 0.0;
-        let mut work = Work { on, carry: 0.0, swept: [0.0; MAX_SPINNERS] };
-        if on && f.view.vortices.mode == VortexMode::Smoke {
+    /// made up for when it is shown. `recorded`: a recording is shown, and whether it has smoke.
+    pub fn prepare(&mut self, card: &Card, m: &Moment, f: &Frame, recorded: Option<bool>) -> Work {
+        let on = m.flow && f.view.vortices.on && f.view.vortices.opacity > 0.0 && recorded != Some(false);
+        let mut work = Work { on, tape: recorded.is_some(), carry: 0.0, swept: [0.0; MAX_SPINNERS] };
+        if on && !work.tape && !self.told && f.view.vortices.mode == VortexMode::Smoke {
             if self.cloud.is_none() {
                 self.cloud = Some(Cloud::new(card, m.d.n));
                 self.cloud_lag = 0.0;
@@ -210,20 +228,21 @@ impl Layer {
     pub fn uniforms(&self, w: &Work, m: &Moment, v: &Vortices) -> [Vec4; 3] {
         let mode = match v.mode {
             _ if !w.on => 0.0,
+            _ if w.tape || self.told => 3.0,
             VortexMode::Surface => 1.0,
             VortexMode::Vapour => 2.0,
             VortexMode::Smoke => 3.0,
         };
-        let fog_floor = if self.cloud.is_some() { 0.02 } else { v.fog_floor.max(0.0) };
+        let fog_floor = if self.cloud.is_some() || w.tape || self.told { 0.02 } else { v.fog_floor.max(0.0) };
         [
             Vec4::new(v.threshold.max(1e-3), v.opacity.clamp(0.0, 1.0), fog_floor, mode),
-            Vec4::new(v.weak.clamp(0.0, 1.0), v.tint.clamp(0.0, 1.0), if m.economy { ECONOMY_STRIDE } else { 1.0 }, 0.0),
+            Vec4::new(v.weak.clamp(0.0, 1.0), v.tint.clamp(0.0, 1.0), if m.economy { ECONOMY_STRIDE } else { 1.0 }, f32::from(u8::from(self.told))),
             Vec4::new(w.carry, self.cloud_lag, (-w.carry / (3.0 * m.d.n[0] as f32)).exp(), 0.0),
         ]
     }
 
-    /// `lit`: something else wants the light too.
-    pub fn compute(&mut self, p: &mut ComputePass, card: &Card, m: &Moment, w: &Work, lit: bool) {
+    /// `lit`: something else wants the light too. `rests`: for so many pictures the old one will do.
+    pub fn compute(&mut self, p: &mut ComputePass, card: &Card, m: &Moment, w: &Work, lit: bool, rests: u32) {
         let pipes = &card.p.vortices;
         if w.carry > 0.0
             && let Some(c) = &mut self.cloud
@@ -240,9 +259,16 @@ impl Layer {
         if !w.on && !lit {
             return;
         }
-        p.set_pipeline(&pipes.show);
-        p.set_bind_group(1, &self.show_group, &[]);
-        over_cells(p, m.d.n);
+        if let Some(age) = self.show_age.as_mut().filter(|age| **age < rests) {
+            *age += 1;
+            return;
+        }
+        self.show_age = Some(0);
+        if !w.tape {
+            p.set_pipeline(&pipes.show);
+            p.set_bind_group(1, &self.show_group, &[]);
+            over_cells(p, m.d.n);
+        }
         p.set_pipeline(&pipes.peak);
         p.set_bind_group(1, &self.volume.peak_group, &[]);
         let [x, y, z] = self.volume.peak_size.map(|n| n.div_ceil(4));

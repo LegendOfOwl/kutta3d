@@ -19,7 +19,7 @@ struct Globals {
   smoke2: vec4f,      // radius, strength, tint, whole inlet
   stream: vec4f,      // points per line, radius, pulse, clock (reference lengths)
   vort: vec4f,        // threshold, opacity, fog floor, mode (0 off, 1 surface, 2 vapour, 3 smoke)
-  vort2: vec4f,       // opacity of the weak eddies, colour of the vapour, stride of the march through smoke
+  vort2: vec4f,       // opacity of the weak eddies, colour of the vapour, stride of the march through smoke, 1 if the flow itself tells its smoke
   cloud: vec4f,       // carry by (cells of flow), since the last carry, what a carry keeps, w: share of the new field in the mean
   dye: vec4f,         // grains, life (cells of flow), clock 0..1, advance (cells of flow)
   dye2: vec4f,        // optical depth, size (world), colour, whole lives gone by
@@ -39,7 +39,7 @@ struct Globals {
   stream_c: array<vec4f, 3>, // streamlines at wind speed (w: gain), slower, faster; these and the next linear
   tint: array<vec4f, 2>,
   mist: array<vec4f, 2>,
-  // x: speed of the wind in the unit of the field, 1 but for rotors near hover; y: turning rotors.
+  // x: speed of the wind in the unit of the field, 1 but for rotors near hover; y: turning rotors, z: pressure coefficient at the ends of its colours.
   wind: vec4f,
   // Per rotor: centre, radius | axis, angle between two blades | direction of a blade, angle that they turned since the last carry of the smoke.
   rotor: array<vec4f, 12>,
@@ -123,7 +123,7 @@ fn key_light() -> vec3f {
   return normalize(g.right.xyz * -0.55 + g.up.xyz * 0.80 - g.fwd.xyz * 0.30);
 }
 // The layer of air on a wall is full of smoke.
-fn smoke_source(phi: f32) -> f32 { return 1.0 - smoothstep(0.9, 2.0, phi); }
+fn smoke_source(phi: f32) -> f32 { return select(1.0 - smoothstep(0.9, 2.0, phi), 0.0, g.vort2.w > 0.5); }
 // And smoke leaves the tips of turning blades, over the arc that they swept since the last time.
 fn blade_smoke(p: vec3f) -> f32 {
   var most = 0.0;
@@ -227,7 +227,7 @@ fn ramp(k: u32, t: f32) -> vec3f {
   return to_linear(mix(g.ramps[k * 9u + i].rgb, g.ramps[k * 9u + i + 1u].rgb, x - f32(i)));
 }
 fn speed_map(t: f32) -> vec3f { return ramp(0u, t); }
-fn cp_map(cp: f32) -> vec3f { return ramp(1u, cp / 3.0 + 0.5); }
+fn cp_map(cp: f32) -> vec3f { return ramp(1u, 0.5 * cp / g.wind.z + 0.5); }
 fn vort_map(w: f32) -> vec3f { return ramp(2u, w * 0.5 + 0.5); }
 // Friction: from the middle up along the wind, down where it runs against it.
 fn friction_map(t: vec3f) -> vec3f {
@@ -292,7 +292,7 @@ fn flow_near(p: vec3f) -> vec4f {
 fn slice_color(axis: i32, v: f32) -> vec3f {
   let f = i32(g.slice_field[axis]);
   if f == 0 { return speed_map(v); }
-  if f == 1 { return cp_map(v * 1.5); }
+  if f == 1 { return ramp(1u, 0.5 * v + 0.5); }
   if f == 2 { return amount_map(v); }
   return vort_map(v);
 }

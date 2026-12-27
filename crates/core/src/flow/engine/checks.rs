@@ -23,6 +23,7 @@ use k3d_geom::{
     presets,
     scene::{Shape, SurfaceFlow},
 };
+use k3d_render::ShotError;
 use k3d_sim::Solver;
 use std::sync::Arc;
 
@@ -899,12 +900,18 @@ fn a_recording_shows_the_flow() {
             if p.done > before && seen.len() < 3 && p.done > 0.5 * (seen.len() + 1) as f32 {
                 let Deck::Taking(_) = &e.deck else { break };
                 let exact = e.taking_second().unwrap();
+                // Meanwhile the volume smoke is not brought to every picture.
+                (0..4).for_each(|_| e.submit(0, None, false));
                 seen.push((exact, pixels(&e).unwrap()));
             }
         }
         let Deck::Playing(p) = &e.deck else { panic!("{preset}: nothing recorded") };
         let tape = p.tape.clone();
+        // Like the live flow it begins with the volume smoke alone; the lines are there all the same.
+        assert!(!live.smoke.on && !e.view.smoke.on && e.view.vortices.on, "{preset}");
+        e.view.smoke.on = true;
         assert!((tape.seconds() - 2.0).abs() < 0.03 && tape.poses.len() == 61 && tape.loads.len() > 50, "{preset}: {} s, {} loads", tape.seconds(), tape.loads.len());
+        assert!(tape.has_cloud() && tape.shots.iter().all(|s| s.cloud.len() > 1000), "{preset}: no volume smoke");
         assert!(tape.shots[0].cells.len() > 1000 && e.sim.as_ref().unwrap().domain().cells() > 2 * cells);
         for (at, picture) in &seen {
             let again = play_at(&mut e, *at);
@@ -920,7 +927,7 @@ fn a_recording_shows_the_flow() {
         std::fs::remove_file(&path).unwrap();
         // JSON may lose the last digit of the clocks.
         assert!(other.about == tape.about && other.poses == tape.poses && other.loads == tape.loads, "{preset}");
-        assert!(other.shots.iter().zip(&tape.shots).all(|(a, b)| a.words == b.words && a.cells == b.cells && (a.clock - b.clock).abs() < 1e-12), "{preset}");
+        assert!(other.shots.iter().zip(&tape.shots).all(|(a, b)| a.words == b.words && a.cells == b.cells && a.cloud == b.cloud && (a.clock - b.clock).abs() < 1e-12), "{preset}");
         let camera = e.camera;
         let here = play_at(&mut e, 1.013);
         e.go_live();
@@ -933,6 +940,9 @@ fn a_recording_shows_the_flow() {
         fresh.load_tape(Arc::new(other));
         wait_for_build(&mut fresh).unwrap();
         fresh.camera = camera;
+        advance(&mut fresh, 0).unwrap();
+        assert!(!fresh.view.smoke.on && fresh.view.vortices.on, "{preset}");
+        fresh.view.smoke.on = true;
         let there = play_at(&mut fresh, 1.013);
         let d = apart(&here, &there);
         println!("{preset} from a file: {d:?}");
@@ -942,6 +952,166 @@ fn a_recording_shows_the_flow() {
         fresh.attitude_changed();
         advance(&mut fresh, 1).unwrap();
         assert!(fresh.is_live());
+    }
+}
+
+/// Near hover the wind is much slower than the air that the rotor moves. A recording knows that, whoever opens it.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_recorded_rotor_looks_the_same_from_a_file() {
+    let mut e = engine("helicopter", 1);
+    assert!(e.pace.wind() == 1.0 || e.pace.wind() < 0.5);
+    e.record(2.0, 1);
+    for _ in 0..100_000 {
+        if advance(&mut e, 1).is_err() || matches!(e.deck, Deck::Playing(_)) {
+            break;
+        }
+    }
+    let Deck::Playing(p) = &e.deck else { panic!("nothing recorded") };
+    let tape = p.tape.clone();
+    let (pace, wind) = (e.pace, e.wind);
+    assert!(pace.wind() < 0.5 && tape.has_cloud(), "{pace:?}");
+    e.view.smoke.on = true;
+    // Half way between two moments.
+    let at = 0.5 * (tape.poses[30].at + tape.poses[31].at);
+    let here = play_at(&mut e, at);
+    let path = std::env::temp_dir().join(format!("kutta3d-rotor-{}.k3rec", std::process::id()));
+    tape.save(&path, &Default::default()).unwrap();
+    let (tape, _) = Tape::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // As a film does: an engine that has seen no flow.
+    let mut fresh = engine("sphere", 1);
+    fresh.load_tape(Arc::new(tape));
+    wait_for_build(&mut fresh).unwrap();
+    fresh.camera = e.camera;
+    advance(&mut fresh, 0).unwrap();
+    fresh.view.smoke.on = true;
+    let there = play_at(&mut fresh, at);
+    println!("midway, from a file: {:?}", apart(&here, &there));
+    assert!(apart(&here, &there).0 < 0.02 && (fresh.pace, fresh.wind) == (pace, wind), "{:?} instead of {pace:?}", fresh.pace);
+}
+
+/// Real recordings with unusual settings, into a file and back.
+#[test]
+#[ignore = "needs a GPU"]
+fn whatever_is_recorded_can_be_read_again() {
+    let path = std::env::temp_dir().join(format!("kutta3d-kinds-{}.k3rec", std::process::id()));
+    // Preset, speed of the real thing and of the inlet, seconds, volume smoke, particles of lines of the user's own.
+    let kinds = [
+        ("wing", 0.0, 0.08, 20.0, true, None),
+        ("car", 30.0, 0.12, 0.0, true, Some((1_000_000, true))),
+        ("helicopter", 0.0, 0.08, 2.0, true, Some((10_000, false))),
+        ("sphere", 300.0, 0.02, 2.0, false, None),
+        ("rocket", 0.0, 0.12, 2.0, true, None),
+    ];
+    for (preset, real, inlet, seconds, cloud, lines) in kinds {
+        let mut e = engine(preset, 1);
+        (e.real[1], e.speed, e.view.vortices.on) = (real, inlet, cloud);
+        if let Some((particles, inlet)) = lines {
+            (e.view.smoke.on, e.view.smoke.particles, e.view.smoke.inlet) = (true, particles, inlet);
+        }
+        advance(&mut e, 1).unwrap();
+        e.record(seconds, 1);
+        while !matches!(e.deck, Deck::Playing(_)) {
+            advance(&mut e, 1).unwrap();
+        }
+        let Deck::Playing(p) = &e.deck else { unreachable!() };
+        let d = p.tape.about.domain;
+        println!("{preset}: {:.1} s, symmetric {}, ground {}, {:?}, wind {}", p.tape.seconds(), d.symmetric, d.ground, e.pace, e.wind);
+        p.tape.save(&path, &Default::default()).unwrap();
+        let (other, _) = Tape::load(&path).unwrap_or_else(|why| panic!("{preset}: {why}"));
+        assert!(other.about == p.tape.about && other.shots.len() == p.tape.shots.len() && other.has_cloud() == cloud, "{preset}");
+        assert!(p.tape.loads.iter().all(|l| l[0] <= p.tape.seconds()), "{preset}");
+        // What went before says nothing about a file that is silent about the wind.
+        let mut silent = other;
+        silent.about.air = None;
+        e.load_tape(Arc::new(silent));
+        wait_for_build(&mut e).unwrap();
+        advance(&mut e, 0).unwrap();
+        assert!(e.pace.wind() == 1.0 && matches!(e.deck, Deck::Playing(_)), "{preset}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// The size told beforehand comes from the smoke of the present flow, even if that stands still.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_size_of_a_recording_is_told_beforehand() {
+    let mut e = engine("wing", 1);
+    e.alpha = 30.0;
+    e.attitude_changed();
+    assert!(e.watch_smoke(), "nothing is known yet");
+    for _ in 0..300 {
+        advance(&mut e, 8).unwrap();
+    }
+    let guess = e.tape_cost(2.0, 1).bytes;
+    let draws = e.draws;
+    let looks = (0..100).take_while(|_| {
+        let waits = e.watch_smoke();
+        e.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        waits
+    });
+    assert!(looks.count() < 10 && e.draws == draws);
+    let told = e.tape_cost(2.0, 1).bytes;
+    e.record(2.0, 1);
+    while !matches!(e.deck, Deck::Playing(_)) {
+        advance(&mut e, 1).unwrap();
+    }
+    let Deck::Playing(p) = &e.deck else { unreachable!() };
+    println!("{told} bytes told, {guess} without a look, {} taken", p.tape.size());
+    assert!(told != guess && (told as f32 / p.tape.size() as f32 - 1.0).abs() < 0.1);
+}
+
+/// Room and faithfulness of the volume smoke in recordings. `KUTTA3D_MEASURE` holds presets, million cells, angle and distance
+/// of the camera (1: as usual), such as `wing 30 16 1;rocket 30 4 0.5`; `KUTTA3D_RECORD` a folder for the pictures.
+#[test]
+#[ignore = "measures"]
+fn how_much_smoke_a_recording_holds() {
+    let Ok(runs) = std::env::var("KUTTA3D_MEASURE") else { return };
+    let folder = std::env::var("KUTTA3D_RECORD").ok();
+    let save = |name: String, picture: &[u8]| {
+        if let Some(folder) = &folder {
+            image::save_buffer(format!("{folder}/{name}.png"), picture, 1280, 720, image::ColorType::Rgba8).unwrap();
+        }
+    };
+    for run in runs.split(';') {
+        let v: Vec<&str> = run.split_whitespace().collect();
+        let [preset, cells, alpha, distance] = v[..] else { panic!("four values") };
+        let mut e = engine(preset, 1);
+        e.alpha = alpha.parse().unwrap();
+        e.attitude_changed();
+        e.render.resize(1280, 720);
+        e.camera.dist *= distance.parse::<f32>().unwrap();
+        let clock = std::time::Instant::now();
+        e.record(2.0, cells.parse().unwrap());
+        wait_for_build(&mut e).unwrap();
+        let mut seen = vec![];
+        for _ in 0..100_000 {
+            advance(&mut e, 1).unwrap();
+            let Some(p) = e.tape_progress() else { break };
+            if p.done > 0.6 && seen.len() < 4 {
+                (0..4).for_each(|_| e.submit(0, None, false));
+                seen.push((e.taking_second().unwrap(), pixels(&e).unwrap()));
+            }
+        }
+        e.view.smoke.on = true;
+        let Deck::Playing(p) = &e.deck else { panic!("{preset}: nothing recorded") };
+        let (tape, took, d) = (p.tape.clone(), clock.elapsed().as_secs_f32(), *e.sim.as_ref().unwrap().domain());
+        let newest = &tape.shots[tape.shots.len() - 1].cloud;
+        let share = newest[0] as f32 * 64.0 * newest[1].pow(3) as f32 / d.cells() as f32;
+        let all: usize = tape.shots.iter().map(|s| 4 * s.cloud.len()).sum();
+        println!(
+            "{run}: {:.1} M cells, {took:.0} s, {:.2} cells between two moments, scale {}, smoke in {:.1} % of the tunnel, {:.0} MB in 10 s beside {:.0} MB",
+            d.cells() as f32 / 1e6, tape.about.pace / crate::flow::tape::RATE, newest[1], 100.0 * share,
+            all as f32 / tape.shots.len() as f32 * 301.0 / 1e6, (tape.size() - all as u64) as f32 / tape.shots.len() as f32 * 301.0 / 1e6
+        );
+        for (i, (at, picture)) in seen.iter().enumerate() {
+            let again = play_at(&mut e, *at);
+            let later = apart(picture, &play_at(&mut e, at + 0.3));
+            println!("  {:.2} of the way between two: {:?}, 0.3 s later {later:?}", (at * crate::flow::tape::RATE).fract(), apart(picture, &again));
+            save(format!("{preset}-{i}-live"), picture);
+            save(format!("{preset}-{i}-recorded"), &again);
+        }
     }
 }
 
@@ -1006,6 +1176,54 @@ fn a_recording_ends_in_the_live_flow() {
     e.turbulence = 3.0;
     e.tick(1, 16.0, None);
     assert!(e.is_live() && e.error.take().is_some());
+    // However long somebody asks for, it is a recording that can be made.
+    e.record(f32::INFINITY, 1);
+    assert!(matches!(&e.deck, Deck::Taking(t) if t.seconds == 20.0));
+    e.go_live();
+    wait_for_build(&mut e).unwrap();
+    // A moment that never arrives ends it with a word to the user: with what there is, or in the live flow.
+    e.record(3.0, 1);
+    run(&mut e, &|e| e.tape_progress().is_some_and(|p| p.done > 0.3));
+    e.cut_short(ShotError::Lost);
+    assert!(e.error.take().is_some());
+    assert!(matches!(&e.deck, Deck::Playing(p) if p.tape.shots.len() == p.tape.poses.len() && p.tape.seconds() > 0.1));
+    advance(&mut e, 1).unwrap();
+    e.go_live();
+    wait_for_build(&mut e).unwrap();
+    e.record(3.0, 1);
+    run(&mut e, &|e| e.tape_progress().is_some_and(|p| p.share > 0.05));
+    e.cut_short(ShotError::Memory);
+    assert!(e.error.take().is_some() && e.is_live());
+    wait_for_build(&mut e).unwrap();
+    // Lines that were on in the flow are on in the recording.
+    e.view.smoke.on = true;
+    e.record(3.0, 1);
+    run(&mut e, &|e| e.tape_progress().is_some_and(|p| p.done > 0.3));
+    e.finish_tape();
+    run(&mut e, &|e| matches!(e.deck, Deck::Playing(_)));
+    assert!(e.view.smoke.on && e.view.vortices.on);
+    e.go_live();
+    wait_for_build(&mut e).unwrap();
+    assert!(e.view.smoke.on);
+    e.view.smoke.on = false;
+    // Without the volume smoke in the flow there is none in the recording, and it cannot be switched on there.
+    e.view.vortices.on = false;
+    wait_for_build(&mut e).unwrap();
+    e.record(3.0, 1);
+    run(&mut e, &|e| e.tape_progress().is_some_and(|p| p.done > 0.3));
+    e.finish_tape();
+    run(&mut e, &|e| matches!(e.deck, Deck::Playing(_)));
+    let Deck::Playing(p) = &e.deck else { unreachable!() };
+    assert!(!p.tape.has_cloud() && p.tape.shots.iter().all(|s| s.cloud.is_empty()));
+    // With nothing else to show it begins with the lines.
+    assert!(e.view.smoke.on);
+    e.view.vortices.on = true;
+    assert!(!e.recorded_view().unwrap().vortices.on);
+    advance(&mut e, 1).unwrap();
+    e.go_live();
+    wait_for_build(&mut e).unwrap();
+    assert!(!e.view.vortices.on);
+    e.view.vortices.on = true;
     // Another scene, and full memory.
     e.record(3.0, 3);
     wait_for_build(&mut e).unwrap();

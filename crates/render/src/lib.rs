@@ -20,9 +20,11 @@ mod oil;
 mod overlay;
 mod palette;
 mod post;
+mod shocks;
 mod smoke;
 mod studio;
 mod tape;
+mod tape_cloud;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -32,7 +34,8 @@ pub use camera::{Camera, PITCH_LIMIT};
 pub use drops::{Caught, DropKind, DropMotion, Track, TrackPoint, drag_factor};
 pub use overlay::TRACK_COLORS;
 pub use smoke::{life as smoke_life, particles as smoke_particles};
-pub use tape::{Play, Shot};
+pub use tape::{Play, Shot, ShotError, shot_words};
+pub use tape_cloud::{cloud_bytes, is_cloud};
 pub use palette::{Palette, catch_color, field_color, field_range, friction_color};
 pub use view::*;
 
@@ -217,8 +220,11 @@ pub struct Renderer {
     /// For slow graphics cards: fewer grains of dye, and new light on the smoke only every few
     /// pictures while the flow runs, and longer strides through it.
     pub economy: bool,
+    /// For so many pictures the volume smoke may be shown as it was. It is carried along all the same.
+    pub smoke_rests: u32,
     domain: Option<Domain>,
     bodies: bodies::Layer,
+    shocks: shocks::Layer,
     smoke: smoke::Layer,
     air: air::Layer,
     dye: dye::Layer,
@@ -232,6 +238,8 @@ pub struct Renderer {
     /// What the solver writes: velocity and pressure.
     field: Option<TextureView>,
     recorder: Option<tape::Recorder>,
+    /// While it is under way.
+    count: Option<tape_cloud::Counter>,
     /// While a recording is shown in place of the flow, and what its shaders see of the flow.
     player: Option<(tape::Player, BindGroup)>,
     mean: mean::Layer,
@@ -318,10 +326,12 @@ impl Renderer {
             has_shear: false,
             field: None,
             recorder: None,
+            count: None,
             player: None,
             mean: mean::Layer::new(&card),
             studio: studio::Layer::new(dev),
             overlay: overlay::Layer::new(dev),
+            shocks: shocks::Layer::new(&card),
             smoke: smoke::Layer::new(&card, &t),
             air: air::Layer::new(&card, &t),
             t,
@@ -330,6 +340,7 @@ impl Renderer {
             group0,
             vortices,
             economy: false,
+            smoke_rests: 0,
             domain: None,
             bodies,
             dye,
@@ -436,6 +447,7 @@ impl Renderer {
             self.rebind_particles();
         }
         if self.domain != Some(f.domain) {
+            self.count = None;
             self.vortices.forget(&self.card);
             self.mean.forget();
             self.smoke.forget();
@@ -444,6 +456,17 @@ impl Renderer {
             self.drops.iter_mut().for_each(drops::Layer::forget);
         }
         self.domain = Some(f.domain);
+    }
+
+    /// The box in which shocks are told, which may be wider than that of the flow and has cells of its own, and how strong they are
+    /// in each (first channel, 0..1). Without a view only recordings have them.
+    pub fn bind_shocks(&mut self, d: Domain, strength: Option<&TextureView>) {
+        self.shocks.bind(d, strength.cloned());
+    }
+
+    /// The fourth channel of `Fields::derived_view` is smoke, 0..1, instead of the one that seeps from the walls. A recording of it is shown the same way.
+    pub fn take_smoke_of_flow(&mut self) {
+        self.vortices.told = true;
     }
 
     /// Release the smoke, the dye and the grid of air anew, filled in along the current flow.
@@ -457,12 +480,37 @@ impl Renderer {
     }
 
     /// Get ready to take moments of the smoke lines and of the pressure on the walls. `room`: for so many cells at the walls.
-    pub fn start_tape(&mut self, smoke: &Smoke, rake: &Rake, room: u32) {
-        self.recorder = self.domain.map(|d| tape::Recorder::new(&self.card, smoke::particles(smoke, rake, &d), room));
+    /// `clouds`: of the volume smoke and of the shocks too, which have to be shown then. Once one takes more than so many bytes in
+    /// a moment, the next ones are taken at half resolution, which looks a little softer.
+    pub fn start_tape(&mut self, smoke: &Smoke, rake: &Rake, room: u32, clouds: [Option<u64>; 2]) {
+        self.recorder = self.domain.map(|d| {
+            let boxes = [Some(d), self.shocks.domain()];
+            let taker = |k: usize| clouds[k].zip(boxes[k]).map(|(most, d)| tape_cloud::Taker::new(&self.card, &d, most, k == 1));
+            tape::Recorder::new(&self.card, smoke::particles(smoke, rake, &d), room, [taker(0), taker(1)])
+        });
     }
 
     pub fn end_tape(&mut self) {
         self.recorder = None;
+    }
+
+    /// Count how much of the tunnel is full of the volume smoke of the last picture. Returns whether there is any to count.
+    pub fn count_smoke(&mut self, enc: &mut CommandEncoder) -> bool {
+        let Some(d) = self.domain.as_ref().filter(|_| self.vortices.has_smoke()) else { return false };
+        self.count = Some(tape_cloud::Counter::new(enc, &self.card, &self.group0, d, self.vortices.show()));
+        true
+    }
+
+    pub fn is_counting(&self) -> bool {
+        self.count.is_some()
+    }
+
+    /// The share of the tunnel, once, when `count_smoke` has it. Nothing if it got lost: then `is_counting` ends without it.
+    pub fn smoke_share(&mut self) -> Option<f32> {
+        let blocks = self.count.as_ref()?.result()?;
+        self.count = None;
+        let blocks = blocks?;
+        Some((64.0 * blocks as f32 / self.domain?.cells() as f32).min(1.0))
     }
 
     /// Whether another moment can be taken before the next ones have arrived.
@@ -474,16 +522,17 @@ impl Renderer {
     /// elsewhere than at the last one.
     pub fn take_shot(&mut self, enc: &mut CommandEncoder, moved: bool) {
         if let (Some(recorder), Some(d)) = (&mut self.recorder, &self.domain) {
-            recorder.take(enc, &self.card, &self.group0, d, &self.smoke, moved);
+            let shown = [Some((self.vortices.show(), *d)), self.shocks.live()];
+            recorder.take(enc, &self.card, &self.group0, d, (&self.smoke, shown), moved);
         }
     }
 
-    /// The next moment that has arrived, in the order in which they were taken.
-    pub fn next_shot(&mut self) -> Option<Result<Shot, std::collections::TryReserveError>> {
+    /// The next moment that has arrived or failed, in the order in which they were taken.
+    pub fn next_shot(&mut self) -> Option<Result<Shot, ShotError>> {
         self.recorder.as_mut()?.next()
     }
 
-    /// Draw the smoke lines and the pressure from a recording until this is called with `None`. The solver writes them anew
+    /// Draw the smoke and the pressure from a recording until this is called with `None`. The solver writes them anew
     /// with its next steps.
     pub fn play(&mut self, play: Option<Play>) {
         match (&mut self.player, play) {
@@ -505,7 +554,14 @@ impl Renderer {
 
         if let (Some((player, around)), Some(field)) = (&mut self.player, &self.field) {
             player.encode(enc, &self.card, around, &m, (&self.smoke, &w.smoke), field);
+            if w.vortices.on {
+                player.encode_cloud(enc, &self.card, &self.group0, &m, self.vortices.show());
+            }
         }
+        self.shocks.prepare(&m, &f.view.shocks);
+        let boxed = self.shocks.domain().filter(|_| self.shocks.is_on());
+        let recorded = self.player.as_mut().zip(boxed).and_then(|((player, _), d)| player.shocks(enc, &self.card, &self.group0, d.n));
+        self.shocks.show(&self.card, recorded, &self.t, w.vortices.on);
         self.encode_flow(enc, &m, &w);
         if let (Some(layer), Some(work)) = (&mut self.drops, &w.drops) {
             layer.encode(enc, &self.card, &self.group0, work);
@@ -517,7 +573,7 @@ impl Renderer {
         if w.dye.on {
             self.dye.splat(enc, &self.card, &self.group0, &self.t, &w.dye);
         }
-        if w.reads_depth() {
+        if w.reads_depth() || self.shocks.is_on() {
             self.encode_translucent(enc, &w);
         }
         if w.outline {
@@ -555,7 +611,8 @@ impl Renderer {
         let air = self.air.prepare(&self.card, &self.t, m, &v.air_grid);
         let catch = m.flow && v.drops.on && self.allow_catch && v.body.show && v.body.color == BodyColor::Catch;
         let drops = self.prepare_drops(m, f, (&still, &walls), catch);
-        let vortices = self.vortices.prepare(&self.card, m, f);
+        let recorded = self.player.as_ref().map(|(player, _)| player.has_cloud());
+        let vortices = self.vortices.prepare(&self.card, m, f, recorded);
         let mean = self.mean.prepare(&self.card, m, &v.streamlines, air.on, &still);
         let dye = self.dye.prepare(&self.card, dye::Around { t: &self.t, parts: &self.bodies.buf, light: self.vortices.light() }, m, &v.dye);
         let oil = self.oil.prepare(&self.card, m, &v.body, &self.dye, &self.bodies.buf);
@@ -638,13 +695,13 @@ impl Renderer {
             self.air.compute(&mut p, &self.card, &w.air, average);
         }
         // The dye is lit through the same clouds.
-        self.vortices.compute(&mut p, &self.card, m, &w.vortices, w.dye.on);
+        self.vortices.compute(&mut p, &self.card, m, &w.vortices, w.dye.on, self.smoke_rests);
     }
 
     /// Everything that is hidden or not by the depth buffer alone.
     fn encode_solids(&self, enc: &mut CommandEncoder, w: &Work) {
         let (t, pipes) = (&self.t, &*self.card.p);
-        let last = !w.reads_depth();
+        let last = !w.reads_depth() && !self.shocks.is_on();
         let mut p = enc.begin_render_pass(&RenderPassDescriptor {
             label: Some("solids"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -694,6 +751,7 @@ impl Renderer {
         });
         p.set_bind_group(0, &self.group0, &[]);
         self.vortices.composite(&mut p, &pipes.vortices, &w.vortices, t);
+        self.shocks.draw(&mut p, &pipes.shocks);
         self.dye.lay_over(&mut p, &pipes.dye, &w.dye, t);
         self.smoke.draw(&mut p, &pipes.smoke, &w.smoke);
         self.draw_on_top(&mut p, w);

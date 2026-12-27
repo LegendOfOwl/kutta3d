@@ -14,7 +14,9 @@ fn cs_show(@builtin(global_invocation_id) id: vec3u) {
   }
   let w = length(s.xyz);
   var thick = min(w, 6e4);
-  if g.vort.w > 2.5 {
+  if g.vort2.w > 0.5 {
+    thick = select(textureLoad(derived_t, id, 0).w, 0.0, phi_cell(vec3i(id)) <= 0.0);
+  } else if g.vort.w > 2.5 {
     // The smoke, moved on by the flow since it was last carried.
     let p = g.origin.xyz + vec3f(id) * g.lo.w;
     let q = p - flow(p).xyz * g.cloud.y * g.lo.w;

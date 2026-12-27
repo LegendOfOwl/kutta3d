@@ -1,8 +1,6 @@
-//! Faster than sound: a page of its own in place of the tunnel, with a flow of its own. Simple bodies, their shocks live, and
-//! the exact answer beside every number that has one.
+//! The live slice: simple bodies, their shocks as they form, and the exact answer beside every number that has one.
 
 use crate::{
-    panels::bars,
     shell::{
         app::Studio,
         theme::{self, DEGREES, PLAIN, Unit},
@@ -30,9 +28,6 @@ const SLOW: f32 = 12.0;
 const PATIENCE: u32 = 40;
 const PERCENT_OF_CHORD: Unit = Unit { suffix: "%", decimals: 0, logarithmic: false };
 
-/// The names under which the start screen and the menu know the bodies.
-pub const SCENES: [&str; 5] = ["shock wedge", "shock cone", "shock sphere", "shock rocket", "shock section"];
-
 struct Flow {
     gas: Gas,
     picture: Picture,
@@ -52,7 +47,7 @@ struct Flow {
     answers: Option<Answers>,
 }
 
-pub struct ShockPage {
+pub struct Page {
     case: Case,
     shade: Shade,
     running: bool,
@@ -63,32 +58,32 @@ pub struct ShockPage {
     flow: Option<Flow>,
 }
 
-impl Default for ShockPage {
+impl Default for Page {
     fn default() -> Self {
-        ShockPage { case: Case::default(), shade: Shade::Shocks, running: true, coarse: 0, own: false, flow: None }
+        Page { case: Case::default(), shade: Shade::Shocks, running: true, coarse: 0, own: false, flow: None }
     }
 }
 
-/// From the start screen or the menu. Returns whether the name is one of these.
-pub fn open(app: &mut Studio, name: &str) -> bool {
-    let Some(i) = SCENES.iter().position(|s| *s == name) else { return false };
-    app.shock_page.case.body = Body::ALL[i];
-    (app.panels.shock, app.panels.start) = (true, false);
-    true
+/// One of the simple bodies.
+pub fn choose(app: &mut Studio, body: Body) {
+    app.shock_page.slice.case.body = body;
 }
 
 /// The rocket of the scene, without its fins.
-pub fn open_rocket(app: &mut Studio, mach: f32) {
-    let page = &mut app.shock_page;
+pub fn choose_rocket(app: &mut Studio, mach: f32) {
+    let page = &mut app.shock_page.slice;
     page.own = true;
     (page.case.body, page.case.mach) = (Body::Rocket, mach.clamp(*MACHS.start(), *MACHS.end()));
-    (app.panels.shock, app.panels.start, app.panels.analysis) = (true, false, false);
+}
+
+pub fn body(app: &Studio) -> Body {
+    app.shock_page.slice.case.body
 }
 
 /// Take over the shape of the rocket of the scene, or go back to the nose alone.
 fn follow_scene(app: &mut Studio) {
-    let rocket = super::rocket::report(app).map(|r| r.rocket).filter(|r| r.check().is_ok());
-    let page = &mut app.shock_page;
+    let rocket = crate::areas::rocket::report(app).map(|r| r.rocket).filter(|r| r.check().is_ok());
+    let page = &mut app.shock_page.slice;
     let c = &mut page.case;
     match rocket.filter(|_| page.own && c.body == Body::Rocket) {
         Some(r) => {
@@ -97,10 +92,6 @@ fn follow_scene(app: &mut Studio) {
         }
         None => c.whole = None,
     }
-}
-
-pub fn is_current(app: &Studio, name: &str) -> bool {
-    app.panels.shock && SCENES.iter().position(|s| *s == name).is_some_and(|i| Body::ALL[i] == app.shock_page.case.body)
 }
 
 impl Flow {
@@ -189,7 +180,7 @@ impl Flow {
 /// Before the window is drawn. Returns whether another frame is wanted soon.
 fn follow(app: &mut Studio) -> bool {
     let window = app.render_state().clone();
-    let page = &mut app.shock_page;
+    let page = &mut app.shock_page.slice;
     let slow = page.flow.as_ref().is_some_and(|f| page.coarse == 0 && f.behind > PATIENCE);
     if slow {
         page.coarse = 1;
@@ -214,7 +205,6 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
     follow_scene(app);
     let again = follow(app);
     let bar = theme::frame();
-    Panel::top("shock bar").exact_size(46.0).frame(bar).show(ui, |ui| bars::small(app, ui));
     Panel::left("shock left").exact_size(theme::SIDE_PANEL_WIDTH).resizable(false).frame(bar).show(ui, |ui| {
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| controls(app, ui));
     });
@@ -274,7 +264,7 @@ fn story(case: &Case, l: Lang) -> &'static str {
 fn controls(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
     let has_rocket = app.scene().is_led_by_rocket();
-    let page = &mut app.shock_page;
+    let page = &mut app.shock_page.slice;
     let c = &mut page.case;
     ui.spacing_mut().item_spacing.y = 5.0;
     theme::caption(ui, l.t("Hız", "Speed"));
@@ -387,7 +377,7 @@ fn pair(ui: &mut Ui, l: Lang, title: &str, p: Pair, source: &str, write: &dyn Fn
 
 fn numbers(app: &Studio, ui: &mut Ui) {
     let l = app.lang;
-    let page = &app.shock_page;
+    let page = &app.shock_page.slice;
     let case = &page.case;
     let flow = page.flow.as_ref();
     let a = flow.and_then(|f| f.answers).unwrap_or_else(|| case.exact());
@@ -454,7 +444,7 @@ fn numbers(app: &Studio, ui: &mut Ui) {
 fn whole_drag(app: &Studio, ui: &mut Ui) {
     let l = app.lang;
     let air = k3d_aero::rotor::Air::default();
-    let state = super::rocket::report(app).and_then(|r| r.rocket.at(f64::from(app.shock_page.case.mach) * air.sound, &air).ok());
+    let state = crate::areas::rocket::report(app).and_then(|r| r.rocket.at(f64::from(app.shock_page.slice.case.mach) * air.sound, &air).ok());
     let Some(d) = state.map(|s| s.drag) else { return };
     ui.add_space(6.0);
     let block = ui.scope(|ui| {
@@ -500,7 +490,7 @@ fn picture(app: &mut Studio, ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
     theme::mark(ui, "shock picture", rect);
     let window = app.render_state().clone();
-    let (l, page) = (app.lang, &mut app.shock_page);
+    let (l, page) = (app.lang, &mut app.shock_page.slice);
     let Some(flow) = &mut page.flow else { return };
     let pixels = rect.size() * ui.pixels_per_point();
     if flow.picture.resize(&window.device, [pixels.x as u32, pixels.y as u32]) {
@@ -580,14 +570,11 @@ fn key(ui: &Ui, rect: Rect, high: f32, title: &str, numbers: [String; 3], l: Lan
 
 /// For test scripts.
 pub fn is_busy(app: &Studio) -> bool {
-    app.panels.shock && app.shock_page.flow.as_ref().is_none_or(|f| !f.is_settled() || f.answers.is_none())
+    app.shock_page.slice.flow.as_ref().is_none_or(|f| !f.is_settled() || f.answers.is_none())
 }
 
 pub fn state(app: &Studio) -> Value {
-    if !app.panels.shock {
-        return Value::Null;
-    }
-    let page = &app.shock_page;
+    let page = &app.shock_page.slice;
     let numbers = page.flow.as_ref().and_then(|f| f.answers).map(|a| {
         let p = |p: Pair| json!([p.measured, p.exact]);
         json!({ "shock": p(a.shock), "pressure": p(a.pressure), "distance": p(a.distance), "front": p(a.front), "drag": p(a.drag), "tail": a.tail, "lift": p(a.lift), "detached": a.detached, "escaped": a.escaped })

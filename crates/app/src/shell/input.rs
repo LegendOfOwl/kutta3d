@@ -37,6 +37,9 @@ impl Studio {
         for (key, modifiers) in std::mem::take(&mut self.pressed_keys) {
             let ctrl = modifiers.command || modifiers.ctrl;
             let covered = self.panels.start || self.panels.shock;
+            if !ctrl && crate::areas::fast_shortcut(self, key) {
+                continue;
+            }
             if covered && !(ctrl && matches!(key, Key::O | Key::N) || matches!(key, Key::F11 | Key::Escape)) {
                 continue;
             }
@@ -103,6 +106,7 @@ impl Studio {
             (Key::ArrowRight, Deck::Playing(p)) => to(p, 1.0),
             (Key::Escape, Deck::Taking(_)) => {}
             (Key::B, _) => return false,
+            (Key::Q, Deck::Playing(p)) if p.tape.has_cloud() => return false,
             (Key::Space | Key::N | Key::Period | Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight, _) => {}
             (Key::OpenBracket | Key::CloseBracket | Key::Tab | Key::L | Key::Delete | Key::C | Key::W | Key::E | Key::R, _) => {}
             (Key::V | Key::S | Key::H | Key::P | Key::D | Key::Q, _) => {}

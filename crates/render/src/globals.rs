@@ -54,7 +54,7 @@ impl Globals {
             n: vec3(d.n[0] as f32, d.n[1] as f32, d.n[2] as f32).extend(m.l),
             res: Vec4::new(w, h, 1.0 / w, 1.0 / h),
             colors: f.view.palette.uniforms(),
-            wind: Vec4::new(f.wind, f.spinners.len().min(MAX_SPINNERS) as f32, 0.0, 0.0),
+            wind: Vec4::new(f.wind, f.spinners.len().min(MAX_SPINNERS) as f32, f.view.body.pressure.max(1e-3), 0.0),
             ..Globals::zeroed()
         }
     }

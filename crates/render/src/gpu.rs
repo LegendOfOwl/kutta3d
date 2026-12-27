@@ -1,7 +1,7 @@
 //! What the layers are built from: bind group layouts, the making of pipelines, render targets, vertex buffers.
 //! Nothing here depends on the scene.
 
-use crate::{air, bodies, drops, dye, mean, oil, overlay, post, smoke, studio, tape, vortices};
+use crate::{air, bodies, drops, dye, mean, oil, overlay, post, shocks, smoke, studio, tape, tape_cloud, vortices};
 use std::sync::Arc;
 use wgpu::*;
 
@@ -115,6 +115,10 @@ pub struct Layouts {
     pub smoke: BindGroupLayout,
     pub tape_take: BindGroupLayout,
     pub tape_play: BindGroupLayout,
+    pub cloud_take: BindGroupLayout,
+    pub cloud_fill: BindGroupLayout,
+    pub cloud_play: BindGroupLayout,
+    pub shocks: BindGroupLayout,
     pub stream: BindGroupLayout,
     pub lines_rw: BindGroupLayout,
     pub mean_w: BindGroupLayout,
@@ -142,9 +146,11 @@ pub struct Pipes {
     pub oil: oil::Pipes,
     pub overlay: overlay::Pipes,
     pub post: post::Pipes,
+    pub shocks: shocks::Pipes,
     pub smoke: smoke::Pipes,
     pub studio: studio::Pipes,
     pub tape: tape::Pipes,
+    pub tape_cloud: tape_cloud::Pipes,
     pub vortices: vortices::Pipes,
 }
 
@@ -274,10 +280,11 @@ const COMMON: &str = include_str!("shaders/common.wgsl");
 const SMOKE_CS: &str = include_str!("shaders/smoke.wgsl");
 
 /// Complete WGSL modules.
-pub fn sources() -> [(&'static str, String); 23] {
+pub fn sources() -> [(&'static str, String); 27] {
     // The streamline tracer shares the seed function of the smoke.
     let seeds = SMOKE_CS.split("// xyz: position;").next().unwrap();
     let tape = include_str!("shaders/tape.wgsl");
+    let cloud = include_str!("shaders/tape_cloud.wgsl");
     let j = |parts: &[&str]| parts.concat();
     [
         ("scene", j(&[COMMON, include_str!("shaders/scene.wgsl")])),
@@ -302,6 +309,10 @@ pub fn sources() -> [(&'static str, String); 23] {
         ("drops_draw", j(&[COMMON, include_str!("shaders/drops_draw.wgsl")])),
         ("tape_take", j(&[COMMON, tape, include_str!("shaders/tape_take.wgsl")])),
         ("tape_play", j(&[COMMON, seeds, tape, include_str!("shaders/tape_play.wgsl")])),
+        ("tape_cloud_take", j(&[COMMON, cloud, include_str!("shaders/tape_cloud_take.wgsl")])),
+        ("tape_cloud_fill", j(&[COMMON, cloud, include_str!("shaders/tape_cloud_fill.wgsl")])),
+        ("tape_cloud_play", j(&[COMMON, include_str!("shaders/tape_cloud_play.wgsl")])),
+        ("shocks", j(&[COMMON, include_str!("shaders/shocks.wgsl")])),
         ("post", j(&[COMMON, include_str!("shaders/post.wgsl")])),
     ]
 }
@@ -312,11 +323,8 @@ fn layouts(dev: &Device) -> Layouts {
     let fs = ShaderStages::FRAGMENT;
     let depth_ms =
         BindingType::Texture { sample_type: TextureSampleType::Depth, view_dimension: D2, multisampled: true };
-    let write_3d = BindingType::StorageTexture {
-        access: StorageTextureAccess::WriteOnly,
-        format: TextureFormat::Rgba16Float,
-        view_dimension: D3,
-    };
+    let write_3d_as = |format| BindingType::StorageTexture { access: StorageTextureAccess::WriteOnly, format, view_dimension: D3 };
+    let write_3d = write_3d_as(TextureFormat::Rgba16Float);
     Layouts {
         globals: layout(
             dev,
@@ -345,6 +353,20 @@ fn layouts(dev: &Device) -> Layouts {
             "tape play",
             ShaderStages::COMPUTE,
             &[(0, storage(false)), (1, storage(true)), (2, storage(true)), (3, storage(true)), (4, buf(BufferBindingType::Uniform)), (5, write_3d)],
+        ),
+        cloud_take: layout(dev, "tape cloud take", ShaderStages::COMPUTE, &[(0, tex(D3, true)), (1, storage(false))]),
+        cloud_fill: layout(dev, "tape cloud fill", ShaderStages::COMPUTE, &[(0, storage(true)), (1, write_3d_as(TextureFormat::Rgba8Unorm))]),
+        cloud_play: layout(
+            dev,
+            "tape cloud play",
+            ShaderStages::COMPUTE,
+            &[(0, tex(D3, true)), (1, tex(D3, true)), (2, buf(BufferBindingType::Uniform)), (3, write_3d)],
+        ),
+        shocks: layout(
+            dev,
+            "shocks",
+            fs,
+            &[(0, buf(BufferBindingType::Uniform)), (1, tex(D3, true)), (2, tex(D3, true)), (3, depth_ms), (4, tex(D2, true)), (5, tex(D2, false))],
         ),
         lines_rw: layout(dev, "lines", ShaderStages::COMPUTE, &[(0, storage(false)), (1, tex(D3, true))]),
         mean_w: layout(dev, "mean", ShaderStages::COMPUTE, &[(0, tex(D3, true)), (1, write_3d)]),
@@ -384,9 +406,11 @@ fn pipes(m: &Maker) -> Pipes {
         oil: oil::Pipes::new(m),
         overlay: overlay::Pipes::new(m),
         post: post::Pipes::new(m),
+        shocks: shocks::Pipes::new(m),
         smoke: smoke::Pipes::new(m),
         studio: studio::Pipes::new(m),
         tape: tape::Pipes::new(m),
+        tape_cloud: tape_cloud::Pipes::new(m),
         vortices: vortices::Pipes::new(m),
     }
 }

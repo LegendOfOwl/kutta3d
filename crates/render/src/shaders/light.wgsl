@@ -18,8 +18,10 @@ fn cs_light(@builtin(global_invocation_id) id: vec3u) {
   // Strides grow: near neighbours carve the shapes, far ones shade the whole.
   var sun = 0.0;
   var at = 0.0;
-  for (var k = 0; k < 14; k++) {
-    let h = 1.2 * pow(1.22, f32(k));
+  // The wakes of fins are thin sheets, which wide strides would step over here and there: their shadow would end in stairs.
+  let thin = g.vort2.w > 0.5;
+  for (var k = 0; k < select(14, 28, thin); k++) {
+    let h = min(1.2 * pow(1.22, f32(k)), select(100.0, 3.0, thin));
     at += h;
     sun += body(p + key * at * dx) * h;
   }

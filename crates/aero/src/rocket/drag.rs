@@ -1,7 +1,7 @@
 //! Drag at zero angle, from [2] chapter 4. Its corrections for compressibility are tied to the values
 //! at Mach 1 that are given there; here they are written so that the values at rest stay as they are.
-//! Faster than sound the drag of nose and tail comes from `wave`. Between Mach 0.8 and 1.2 the parts are led from one
-//! method to the other; there the drag is the least certain.
+//! Faster than sound the drag of nose and tail comes from `wave`. Between Mach 0.9 and 1.05 the parts are led from one
+//! method to the other as free flights of finned bodies show it ([9]); there the drag is the least certain.
 
 use super::*;
 
@@ -53,16 +53,25 @@ fn compressed(still: f64, sonic: f64, power: f64, mach: f64) -> f64 {
     still / (1.0 - (1.0 - left) * mach * mach).powf(power)
 }
 
-/// From 0 to 1 between two Mach numbers, level at both.
-fn rise(mach: f64, from: f64, to: f64) -> f64 {
-    let t = ((mach - from) / (to - from)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+/// Where the drag of shocks begins on slender bodies with thin swept fins, and where all of it is there.
+const ONSET: f64 = 0.9;
+const RISEN: f64 = 1.05;
+
+/// The share of it in between, from the flights of finned bodies in [9]: the same for eight noses, sixteen tails and twelve
+/// bodies of other proportions within about a tenth.
+fn risen(mach: f64) -> f64 {
+    const CURVE: [(f64, f64); 5] = [(ONSET, 0.0), (0.95, 0.08), (0.975, 0.33), (1.0, 0.66), (RISEN, 1.0)];
+    along(&CURVE, mach)
 }
 
-/// Slow flight up to where shocks begin, and from there to the value at Mach 1.
-fn up_to_sound(mach: f64, slow: impl Fn(f64) -> f64, sonic: f64) -> f64 {
-    let left = slow(mach.min(SUBSONIC));
-    left + (sonic - left) * rise(mach, SUBSONIC, 1.0)
+/// From the method for slow flight to the one for fast flight. `early`: by how much Mach number the shocks of this part come
+/// before those of slender ones.
+fn through_sound(mach: f64, early: f64, slow: impl Fn(f64) -> f64, fast: impl Fn(f64) -> f64) -> f64 {
+    if mach >= RISEN {
+        return fast(mach);
+    }
+    let left = slow(mach.min(ONSET - early));
+    left + (fast(RISEN) - left) * risen(mach + early)
 }
 
 /// Straight between the points of a curve, level beyond its ends.
@@ -95,6 +104,13 @@ fn round_edge(mach: f64) -> f64 {
 }
 
 impl Fins {
+    /// Thick fins meet their shocks early, sweep delays them: the similarity rule for thin sections, thickness to the power 2/3,
+    /// with the wind across the front edge.
+    fn early(&self) -> f64 {
+        let across = self.span / self.span.hypot(self.sweep);
+        (1.2 * ((self.thickness / (0.5 * (self.root + self.tip))).powf(2.0 / 3.0) * across * across - 0.046)).clamp(0.0, 0.1)
+    }
+
     /// Wave drag of sharp fins over their area: Ackeret's theory for swept wings, and near Mach 1 no more than the similarity
     /// rule for thin sections allows, thickness to the power 5/3. Its factor 4 is set here after the Arcas of [4].
     fn wave(&self, mach: f64) -> f64 {
@@ -108,11 +124,19 @@ impl Fins {
         let sonic = strength * t.powf(5.0 / 3.0);
         let normal = (mach * cos).powi(2) - 1.0;
         let linear = if normal > 0.0 { strength * t * t * cos / normal.sqrt() } else { f64::MAX };
-        linear.min(sonic) * rise(mach, 0.85, 1.0)
+        linear.min(sonic) * risen(mach + if mach < RISEN { self.early() } else { 0.0 })
     }
 }
 
 impl Rocket {
+    fn nose_early(&self) -> f64 {
+        let f = self.nose_length / self.diameter;
+        match self.nose {
+            Nose::Cone => (0.09 / f).min(0.05),
+            Nose::Ogive | Nose::Ellipse => 0.03 * ((2.5 - f) / 1.2).clamp(0.0, 1.0),
+        }
+    }
+
     /// Lengths of the nose, over the diameter, that the measured drag of noses covers.
     pub const NOSES: std::ops::RangeInclusive<f64> = 1.0..=10.0;
 
@@ -145,25 +169,19 @@ impl Rocket {
             Nose::Cone => 0.88 / (f + 0.7).powf(1.29),
             Nose::Ogive | Nose::Ellipse => 0.88 / (f + 1.0).powf(2.22),
         };
-        out.nose = if mach < 1.0 {
-            up_to_sound(mach, |m| compressed(6.0 * nose * c / (f.powi(3) * area), sonic, 0.6, m), sonic)
-        } else {
-            sonic + (wave::nose(self.nose, f, mach) - sonic) * ((mach - 1.0) / (SUPERSONIC - 1.0)).min(1.0)
-        };
+        let slow = |m| compressed(6.0 * nose * c / (f.powi(3) * area), sonic, 0.6, m);
+        out.nose = through_sound(mach, self.nose_early(), slow, |m| sonic + (wave::nose(self.nose, f, m) - sonic) * ((m - 1.0) / (SUPERSONIC - 1.0)).min(1.0));
         if let Some(t) = self.tail {
-            out.tail = wave::tail(self.tail_angle(), t.diameter / self.diameter, mach) * rise(mach, 0.85, 1.0);
+            out.tail = through_sound(mach, 0.05 * ((self.tail_angle() - 9.0) / 6.0).clamp(0.0, 1.0), |_| 0.0, |m| wave::tail(self.tail_angle(), t.diameter / self.diameter, m));
         }
 
         // Equations 4-48 to 4-51, with the thickness of the fins at the base.
         let base = 0.25 * PI * self.base_diameter().powi(2);
         let back = self.fins.filter(|f| f.edges.has_back()).map_or(0.0, |f| f.thickness / f.root).min(0.1);
-        out.base = if mach < 1.0 {
-            let still = 0.029 * (base / area) / (c * body / base).sqrt();
-            let sonic = base / area * (0.185 + 1.15 * back);
-            up_to_sound(mach, |m| compressed(still, sonic, 0.5, m), sonic)
-        } else {
-            base / area * suction(mach) * (1.0 + 1.15 / 0.185 * back * crowded(mach))
-        };
+        let still = 0.029 * (base / area) / (c * body / base).sqrt();
+        let sonic = base / area * (0.185 + 1.15 * back);
+        let slow = |m| compressed(still, sonic, 0.5, m);
+        out.base = through_sound(mach, 0.0, slow, |m| base / area * suction(m) * (1.0 + 1.15 / 0.185 * back * crowded(m)));
 
         if let Some(f) = self.fins {
             let n = f64::from(f.count);
@@ -174,7 +192,7 @@ impl Rocket {
             let cos = f.cos_middle();
             // The corrections of slow flight end where shocks begin.
             let prandtl = |m: f64| (1.0 - (m * cos).powi(2)).sqrt();
-            let below = mach.min(SUBSONIC);
+            let below = mach.min(ONSET);
             out.fins = n * f.area() / area * (c * (4.0 * t * cos + 120.0 * t.powi(4) * cos * cos / prandtl(below).powi(3)) + f.wave(mach));
             let edge = n * f.span * f.thickness / area;
             if f.edges == Edges::Sheet {
@@ -186,7 +204,7 @@ impl Rocket {
                 // A base drag in two dimensions, equations 4-28 and 4-29.
                 let rub = 2.0 * c * f.root / f.thickness;
                 let fast = |m: f64| (1.0 - 0.52 * m.powf(-1.19)) / (m * m);
-                out.fins += edge * if mach < 1.0 { up_to_sound(mach, |m| 0.135 / rub.cbrt() / prandtl(m), fast(1.0)) } else { fast(mach) };
+                out.fins += edge * through_sound(mach, f.early(), |m| 0.135 / rub.cbrt() / prandtl(m), fast);
             }
         }
         out

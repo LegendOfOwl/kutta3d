@@ -72,6 +72,12 @@ impl Engine {
         }
     }
 
+    /// The grid is too coarse for the lift, but that of a recording would do.
+    pub fn recording_would_resolve(&self) -> bool {
+        let finest = self.tape_grids().last().copied().unwrap_or_default();
+        self.lift_trust() == LiftTrust::Coarse && would_resolve(self.cells_across(), self.cells_needed(), self.tunnel.million_cells, finest)
+    }
+
     /// Reynolds number of the flow in the tunnel, after the solver's viscosity limit: the one
     /// asked for, or the highest that the grid resolves.
     pub fn effective_re(&self) -> f32 {
@@ -100,6 +106,11 @@ impl Engine {
     }
 }
 
+/// Cells across the body grow with the third root of their number.
+fn would_resolve(across: f32, needed: f32, million_now: u32, million_then: u32) -> bool {
+    across > 0.0 && million_then > million_now && across * (million_then as f32 / million_now.max(1) as f32).cbrt() >= needed
+}
+
 /// Reynolds number that is simulated, with the measuring speed.
 pub(super) fn solved_re(sim: &Solver) -> f32 {
     sim.effective_re() * sim.params().measure() / sim.params().u
@@ -122,4 +133,15 @@ pub(super) fn catch_fits(sim: &Solver, tunnel: &Tunnel, laminar: bool) -> bool {
 fn fits(sim: &Solver, tunnel: &Tunnel, extra_per_cell: u64) -> bool {
     let d = sim.domain();
     Solver::memory_bytes(d, tunnel.compact) + d.cells() * extra_per_cell <= tunnel.memory_budget
+}
+
+#[cfg(test)]
+mod tests {
+    use super::would_resolve;
+
+    #[test]
+    fn a_recording_is_recommended_only_where_it_helps() {
+        assert!(would_resolve(20.0, 32.0, 1, 8) && would_resolve(25.0, 32.0, 3, 30));
+        assert!(!would_resolve(20.0, 32.0, 8, 8) && !would_resolve(5.0, 32.0, 1, 30) && !would_resolve(0.0, 32.0, 1, 30));
+    }
 }

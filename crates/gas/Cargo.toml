@@ -13,5 +13,7 @@ rayon.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+glam.workspace = true
 k3d-aero.workspace = true
+k3d-geom.workspace = true
 k3d-sim.workspace = true

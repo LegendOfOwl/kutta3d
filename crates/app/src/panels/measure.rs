@@ -42,6 +42,12 @@ pub fn show(app: &mut Studio, ui: &mut Ui) {
         let leads = coefficients && areas::leads_with_coefficients(app);
         if leads {
             large_numbers(app, ui);
+            if app.engine.recording_would_resolve() {
+                theme::note(ui, l.t("Kaldırma için hücreler iri. Kayıt daha ince bir ağda hesaplanır.", "The cells are large for the lift. A recording is worked out on a finer grid."));
+                let button = ui.button(l.t("Kaydet", "Record"));
+                theme::mark(ui, "record finer", button.rect);
+                app.tape.asking |= button.clicked();
+            }
             areas::coefficients_note(app, ui);
             ui.add_space(4.0);
             ratio(app, ui);
@@ -165,6 +171,14 @@ fn large_numbers(app: &Studio, ui: &mut Ui) {
     }
     if let Some(why) = areas::analysis_note(app) {
         theme::note(ui, why);
+    }
+    // Wings have the fast analysis, and words of their own where it does not hold.
+    if !coarse && !app.readout.fast && areas::drag_help(app).is_none() {
+        theme::note(ui, l.t("Bu cisim için güvenilir bir sürükleme sayısı yok; daha çok hücre ya da kayıt da düzeltmez.", "There is no reliable drag for this body; more cells or a recording do not mend it."))
+            .on_hover_text(l.t(
+                "8, 20 ve 30 milyon hücreyle ölçüldü: küre 0,61 / 0,65 / 0,69 (deney 0,47), küp 1,02 / 0,94 / 0,98 (deney 1,05). Daha ince ağ görüntüyü düzeltir, bu sayıyı değil.",
+                "Measured with 8, 20 and 30 million cells: sphere 0.61 / 0.65 / 0.69 (experiment 0.47), cube 1.02 / 0.94 / 0.98 (experiment 1.05). A finer grid mends the picture, not this number.",
+            ));
     }
 }
 

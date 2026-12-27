@@ -27,6 +27,11 @@ pub(crate) fn gpu() -> Gpu {
 impl Gpu {
     /// Bind a uniform wind without any body.
     pub fn blow(&self, r: &mut Renderer, d: Domain) {
+        self.blow_past(r, d, &[]);
+    }
+
+    /// The same with cells full of smoke, as at a wall.
+    pub fn blow_past(&self, r: &mut Renderer, d: Domain, smoky: &[u64]) {
         let size = Extent3d { width: d.n[0], height: d.n[1], depth_or_array_layers: d.n[2] };
         let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING | TextureUsages::COPY_DST;
         let wind = self.dev.create_texture(&TextureDescriptor {
@@ -51,8 +56,10 @@ impl Gpu {
         self.q.write_buffer(&geo, 0, bytemuck::cast_slice(&vec![0x4800u32; cells]));
         // Two cells off a wall, somewhere.
         self.q.write_buffer(&geo, 4 * WALL, bytemuck::cast_slice(&[0x4000u32; 5]));
+        for cell in smoky {
+            self.q.write_buffer(&geo, 4 * cell, bytemuck::cast_slice(&[0x3800u32]));
+        }
         r.bind_fields(&Fields { domain: d, macro_view: &wind.create_view(&Default::default()), derived_view: &still, geo: &geo, shear: None });
-
     }
 
     pub fn frame(&self, r: &mut Renderer, view: &ViewSettings, world: &[Mat4], cells: f32) {

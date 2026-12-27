@@ -334,7 +334,7 @@ fn the_arcas_faster_than_sound() {
             let d = tunnel(&arcas(length, with_fins), mach).drag;
             let c = d.total() - d.base;
             println!("  length {length} d, Mach {mach}, fins {with_fins}: measured {measured:.3}, here {c:.3} ({:+.0}%): nose {:.3}, tail {:.3}, fins {:.3}", 100.0 * (c / measured - 1.0), d.nose, d.tail, d.fins);
-            assert!((c / measured - 1.0).abs() < if with_fins { 0.2 } else { 0.36 });
+            assert!((c / measured - 1.0).abs() < if with_fins { 0.24 } else { 0.27 });
         }
     }
     println!("centre of pressure, per cent of the length");

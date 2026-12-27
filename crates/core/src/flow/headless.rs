@@ -1,7 +1,7 @@
 //! The engine without a window: `--shot`, and the steps that films and checks go through.
 
 use crate::{flow::engine::Engine, text::Lang};
-use k3d_render::Camera;
+use k3d_render::{Camera, Renderer};
 use std::{
     path::Path,
     sync::mpsc,
@@ -76,29 +76,33 @@ pub(crate) fn save(e: &Engine, path: &Path) -> Result<(), String> {
 
 /// The picture as RGBA, row by row.
 pub(crate) fn pixels(e: &Engine) -> Result<Vec<u8>, String> {
-    let (w, h) = e.render.size();
+    pixels_of(&e.dev, &e.queue, &e.render)
+}
+
+pub(crate) fn pixels_of(dev: &wgpu::Device, queue: &wgpu::Queue, render: &Renderer) -> Result<Vec<u8>, String> {
+    let (w, h) = render.size();
     let row = (w * 4).next_multiple_of(256);
-    let buf = e.dev.create_buffer(&wgpu::BufferDescriptor {
+    let buf = dev.create_buffer(&wgpu::BufferDescriptor {
         label: Some("capture"),
         size: u64::from(row) * u64::from(h),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut enc = e.dev.create_command_encoder(&Default::default());
+    let mut enc = dev.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
-        e.render.output_texture().as_image_copy(),
+        render.output_texture().as_image_copy(),
         wgpu::TexelCopyBufferInfo {
             buffer: &buf,
             layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
         },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
-    e.queue.submit([enc.finish()]);
+    queue.submit([enc.finish()]);
     let (tx, rx) = mpsc::channel();
     buf.map_async(wgpu::MapMode::Read, .., move |r| {
         let _ = tx.send(r);
     });
-    e.dev.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+    dev.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
     rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
     let data = buf.get_mapped_range(..).map_err(|e| e.to_string())?;
     let mut px = Vec::with_capacity(w as usize * h as usize * 4);

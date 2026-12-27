@@ -456,8 +456,7 @@ impl Studio {
     pub fn replace_scene_now(&mut self, with: Replace) {
         match with {
             Replace::Quit => {
-                self.quitting = true;
-                self.ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.quit();
             }
             Replace::Preset(name) => {
                 if let Some(scene) = presets::get(&name) {
@@ -507,9 +506,12 @@ impl Studio {
         self.engine.rotors.kept.retain(|_| scene.main_rotor().is_some());
         self.panels.timeline |= scene.objects.iter().any(|o| !o.keys.is_empty());
         self.select(areas::first_object(&scene));
-        match &extras.tape {
-            Some(tape) => self.take_tape(tape.clone()),
-            None => self.engine.request(scene, Change::Scene),
+        let of_tunnel = extras.tape.as_ref().is_some_and(|t| t.about.fast.is_none());
+        if !of_tunnel {
+            self.engine.request(scene, Change::Scene);
+        }
+        if let Some(tape) = &extras.tape {
+            self.take_tape(tape.clone());
         }
     }
 

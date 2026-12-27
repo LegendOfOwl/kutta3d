@@ -26,7 +26,7 @@ UI language: Turkish on Turkish systems, English elsewhere, switchable. Code and
 
 | folder | holds |
 |---|---|
-| `core/src/flow` | the simulated flow: `engine` (one frame, loads, rotors in the flow, trust), `pair` (two flows), `builder`, `metrics`, `tuning`, `gpu`, `headless` (`--shot`) |
+| `core/src/flow` | the simulated flow: `engine` (one frame, loads, rotors in the flow, trust, recording in `engine/tape/`), `tape` (what a recording holds), `pair` (two flows), `builder`, `metrics`, `tuning`, `gpu`, `headless` (`--shot`) |
 | `core/src/analysis` | the fast analysis of the scene: `wing`, `rotor`, `rocket`, their drawing on the wing (`lattice`), `readout`, `compare` |
 | `core/src/project` | `setup`, `history`, `files`, `import`, `export`, `section`, `reshape`, `objects`, `keys`, `camera_path`, `film`, `settings` |
 | `core/src/text.rs`, `colours.rs` | both languages and numbers in words; colours that picture and window share |
@@ -297,6 +297,8 @@ pub struct Arrow { pub from: Vec3, pub to: Vec3, pub color: [f32;3] }
 | `lib.rs` | what goes in (`Fields`, `Frame`, `Overlay`) and `Renderer`; `render` is the list of what happens for one picture |
 | `gpu.rs` | bind group layouts, the making of pipelines (`Maker`, `Draw`), render targets; `globals.rs` the uniform block |
 | `smoke.rs`, `dye.rs`, `oil.rs`, `air.rs`, `drops.rs` | one layer each: smoke (and where the streamlines start), dye and its ports, friction lines, grid of air, particles with weight |
+| `tape.rs`, `tape_cloud.rs` | recordings: moments of smoke lines and wall pressure, moments of the volume smoke |
+| `shocks.rs` | shocks of flows faster than sound, in a box of their own |
 | `mean.rs`, `vortices.rs` | the averaged flow with the streamlines; vortices as surface, vapour or smoke with their light |
 | `bodies.rs`, `studio.rs`, `overlay.rs`, `post.rs` | bodies and selection; room, rake and slice planes; arrows and analysis graphics; bloom and tone mapping |
 | `view.rs`, `palette.rs`, `camera.rs` | settings, colours, camera |
@@ -377,6 +379,16 @@ The list of those cells is made once for a body at rest and anew whenever the wa
 move in a straight line between them, one that left the rake in between comes from its place there, and their speed for the colours is the way they made.
 The pressure goes into the solver's own texture, so bodies are drawn as always; the next step of the solver writes it anew. The rest of the renderer
 does not know whether the smoke is live.
+The volume smoke of a recording (`tape_cloud.rs`, `tape_cloud*.wgsl`) is `show` itself, its density and the sense of rotation, at the full resolution of
+the grid: clean air is left out in blocks of 4 x 4 x 4 cells, a block takes 11 words (number, range, 4 bits per cell between its ends, 4 bits of sense
+per eighth). `cs_fill_cloud` unpacks a moment into a texture of its own and wipes the blocks of the one that was there. `cs_play_cloud` writes `show` from
+two of them: both move with the wind towards the time in between, because blended in place everything would be there twice (moments lie 1 to 9 cells apart), and
+the moment whose smoke would come off a wall counts less, or a veil shows before every nose. Light and march are those of the live smoke. Were a
+recording to take more than 1 GB for it, the moments after the first few are taken at half resolution (a helicopter, a wing far beyond stall for 20 s).
+Measured (picture against that of the flow, mean difference of 255, wing at 16 degrees, 8 M cells): 8 bits per cell 0.07, these blocks 0.08 with
+the full sense of rotation, half resolution 0.6 to 1.0. Without the shift a rocket (8 cells between two moments) is off by 1.2, with it by 0.3; the
+local velocity in place of the wind is no better. With everything, 30 M cells: 0.1 to 0.3 for wings and rockets, 0.2 to 0.5 for a sphere, 0.2 to 0.8 for a helicopter.
+While a recording is made the smoke is carried with every picture but gathered and lit only for the moments and every fourth picture (`smoke_rests`).
 Frame cost target: < 5 ms at 1600x900 on the RTX 4080 with everything on except fog.
 A `shots` example runs solver + renderer headlessly and writes PNGs; it is how the look is checked.
 
@@ -384,6 +396,57 @@ A `shots` example runs solver + renderer headlessly and writes PNGs; it is how t
   propeller that point is moved onto its axis, because blades make the bounds lopsided and thrust would show up as Cm.
 * `Scene::bounds()` for placing objects: quick, imported meshes count with their own box.
 * `profile::to_dat` writes a section in Selig order; `parse_dat` gives the very same points back. `profile::naca_problem` says why a code is refused.
+
+## k3d-gas
+
+The live page (a slice or a round body): `lib.rs` with `euler.wgsl` (the flow), `outline.rs` (the body), `picture.rs` with `picture.wgsl`; the program around it is described under k3d-aero.
+
+`les/` is turbulent flow faster than sound in three directions, implicit LES, calculated first and looked at afterwards. `core/src/flow/fast` records it, `app/src/areas/shock/turbulent` is its screen.
+
+| file | holds |
+|---|---|
+| `les/setup.rs` | what a caller chooses: `Scheme`, `Wind`, `Layer`; the oncoming wall layer and its eddies |
+| `les/body.rs` | `Body`: a distance function, or a `Mesh` of triangles with parts; what lies in it and where the way between two centres meets its skin |
+| `les/space.rs` | cells of changing width, weights of the face states on them, the walls that a body makes between them |
+| `les/fit.rs` | `Fit`: cells for a body of triangles, a Mach number and a budget, or the reason why none fit |
+| `les/card.rs` | buffers and pipelines |
+| `les/readout.rs` | what comes back: the flow, sums for means, save and load |
+| `les/sample.rs` | the flow on even cells in textures: velocity and pressure, rotation and lost pressure (`Sampler`), shocks (`Shocks`) |
+| `les/mod.rs` | `Les`: the steps in time, submissions sized by the measured time of a step |
+| `les/shaders/` | joined to one program in `card.rs`: `state` (bindings, access to cells, edges), `flux` (face states, HLLC and HLL), `shocks` (where the limiter works), `step` (a stage, the longest step), `body` (what lies behind a wall), `noise`, `means`, `budget` (mass through walls and edges, pressure on the walls) |
+| `examples/base/` | the blunt cylinder of Herrin and Dutton: `case` (cells, body, run), `measure` (base pressure, bubble, waves around the axis), `pictures` (files for numpy), `main` (command line) |
+
+| `examples/body/` | bodies of triangles (NACA RM-10, the rocket of the program): `shape`, `loads` (pressure drag by parts, friction of a plate by van Driest), `main` |
+
+`mod.rs` uses `card` and `readout`, `card` uses `setup` and `space`; `setup` uses `space`; nothing goes back except that `readout` adds to `Card` and `Les`. In the example `main` uses the others and `case` uses `measure`;
+`tests/base.rs` takes `case` and `measure` from there. `tests/les.rs` holds the exact answers, `tests/walls.rs` plates thinner than a cell, `tests/mesh.rs` triangles against distances and loads; all run their flows with `tests/flow`.
+
+Walls: a wall belongs to a free cell and one of its six sides, wherever the way to the next centre meets the body, even if that centre is free again. Its normal is that of the skin at the
+meeting point, and behind it stand the images of the cell and of the one before it. Never one image per cell of the body: at the rim of a base it served two walls and 1 to 2% of the wind
+blew out of the base, and a plate thinner than a cell carried half its load (`Les::budget` finds such leaks).
+A slanted skin still takes in a little through its steps: 3 to 4% of the mass on the front of a cone at 32 cells per radius, 0.8% for a sphere at 30 and 0.3% at 60.
+
+Triangles: the lines of centres are cut with the triangles themselves, so no fin is too thin; closed parts may overlap (surfaces are counted along the line), and where a hole leads one
+axis astray the other two outvote it. Loads are the pressure in the cell times the side of the cell, not the momentum of the flux: the little air that a slanted skin takes in made a cone's drag a fifth too small.
+
+What the numbers are worth, only what was measured (cells: per diameter; minutes on an RTX 4080 Laptop). Finer cells help the first two rows; the base pressure they move without settling it:
+
+| quantity | where | error | against | cells, minutes |
+|---|---|---|---|---|
+| pressure on a pointed nose, wave drag | cones, Mach 2 to 5 | -0.4 to -2.9% | exact | 64 at the end, under 1 |
+| pressure in front of a blunt nose | sphere, Mach 2 to 5 | -1 to -3%, -0.3% at 120 cells | exact | 60, under 1 |
+| pressure on plates and fins | plate at 5 degrees, Mach 2, from half a cell to 1.5 cells thick | up to 2% under it, 8% above | exact | 40 per chord, under 1 |
+| pressure drag of a slender body without base | RM-10 alone, Mach 1.6 | -11% (0.043 for 0.048) | tunnel | 40, 1 |
+| pressure of body and fins + van Driest friction, without base | RM-10, Mach 1.6 to 2.5 | +4 and -2% (tunnel), -4 to +18% (flight) | Report 1160, whose own tests differ by 10% | 40, 2 |
+| base pressure, wall layer given | cylinder, Mach 2.46 | -17, -8, +1, +7% at 60, 80, 100, 120 cells: not settled | Herrin and Dutton | 4, 11, 14, 19 |
+| the same | Mach 1.5, 2, 3, 4 at 80 cells | +6, -12, -24, -25%; Mach 3 at 120 cells -11%, Mach 4 at 100 -18% | NACA TN 3819 | 5 to 18 |
+| base pressure of a whole body | RM-10, Mach 1.6 to 2.5 | -39 to -51% of flight with friction on, 0 to +53% with it off; 64 cells as 40 | Report 1160 | 40 to 64, 2 to 9 |
+| length of the bubble behind a base | cylinder, Mach 2.46 | +40, +28, +19, +14% at 60, 80, 100, 120 cells | Herrin and Dutton | as above |
+
+So: picture always; pressure of nose, body and fins as a number; base pressure and with it the total drag of a blunt body never as a result of this solver, a table of measurements is better.
+Not measured at all: Mach below 1.5, angles of attack of whole bodies, separation from a round skin, side forces (at angle 0 the fins of the RM-10 give up to 0.014 where there should be none).
+
+Tried and left off: `Wind::viscosity` (friction of a turbulent layer on the walls). It thickens the layer ahead of the base as it should and makes the bubble behind it no shorter. Along the RM-10 it grows a layer as thick as that of a plate (momentum thickness 15 to 20% more), and the suction of the base falls to between a quarter and a half, below the measured one.
 
 ## k3d-aero
 
@@ -513,12 +576,31 @@ tests on the card, which GitHub cannot run:
 * Left: angle and speed, the few fields one changes most, then headings (`theme::fold`): more shape, controls, position, scene, tunnel, view. Right: CL, CD,
   L/D, state and one curve (`areas::main_chart`), everything else below "Details". `Studio::open` holds the open headings and is remembered with the
   settings, like the last files (`Settings::recent`). A new control goes below a heading unless most people need it every time.
-* Recording the flow (`flow/tape.rs` what a recording holds and its file, `flow/engine/tape.rs` recorder and player, `panels/tape.rs` the screens).
+* Recording the flow (`flow/tape.rs` what a recording holds and its file; `flow/engine/tape/`: `recorder.rs`, `player.rs`, `estimate.rs` time and size
+  before it is made, `mod.rs` what they share: which is at work, the layers, the way back; `panels/tape.rs` only shows and asks).
   `Engine::deck` says where the picture comes from. While `Taking`, the engine chooses the steps itself: the flow settles for as long as the smoke lives
   (1.3 lengths of the tunnel, at least 5 chord passages), then a moment is taken 30 times per second of the recording, however long the steps take. A
   second is one chord passage, or a second of the scene's own animation. While `Playing` the solver rests; it only follows walls that move. Whatever
   changes the flow ends both, and leaving gives back the layers and the cells of before. `Tape` needs nothing of the solver but the box, so a
-  recorder for another solver can fill it. A file (`.k3rec`: the JSON of the scene, that of the recording, then plain words) opens like a scene, with the very box it was made in.
+  recorder for another solver can fill it. The volume smoke is recorded too if it is shown when the recording begins; the question before it says so.
+  The smoke lines always are. Playback begins with those of the two that the live flow showed, with the lines if it showed neither.
+  Its size depends on how much of the tunnel the smoke fills (30 M cells: rocket 2 %, wing at 4 degrees 4 %, at 40 degrees 15 %, helicopter 25 %), so while the question is
+  open the blocks of the live smoke are counted now and then (`watch_smoke`), without fetching them. A file (`.k3rec`: the JSON of the scene, that of the recording, then plain words) opens like a scene, with the very box it was made in.
+  Version 2 has the volume smoke of every moment behind its other words; a recording without it is still written as version 1. `Tape::load` checks all that a file
+  says before anything of it reaches the player or the card. `Air` keeps the wind of the tunnel, which near a strong rotor is not that of the scene.
+* Recording flow faster than sound (`flow/fast/`: `setup` body, refusals, cells, boxes and levels; `cost` time and size beforehand; `run` the solver in portions of a tenth of a
+  second; `stage` body and flow for the renderer; `show` a recording without its solver; `result` pushes on the parts and what the file says; `desk` which of all that goes on, and the
+  way back when a recording is given up). `areas/shock/turbulent/` shows it (`controls`, `player`, `numbers`), `panels/player.rs` is the bar that both kinds of recordings share, and
+  `examples/fast.rs` makes and shows them without a window. A `Tape` like any other, of two boxes: a narrow one with
+  the cells of the solver for smoke, lines and wall pressure, and a wide, coarser one for the shocks. A second is two diameters of wind, after the wind has gone once along the body and 14 diameters
+  more. The smoke is not carried: it is the air that lost pressure for good (entropy over that of the wind), which shows the eddies as fine as the solver has them; smoke that seeps from the walls, as in the
+  tunnel, made white boards behind the fins. A shock is a change of density from cell to cell where the air is squeezed; not per length, or it would fade where the cells are wide.
+  `render/shocks.rs` marches through them as veils. A plane through the middle was tried in their place: it reads well from the side only.
+  Rocket at Mach 2, 19.5 M cells, 40 per diameter: 10 s of recording take 2 min 20 s and 820 MB (shocks 390, lines 320, smoke 115), playing 110 to 170 pictures a second at 1600x900 (RTX 4080 Laptop).
+  In the file `Tape::about.fast` holds Mach number, angle, level and pushes, always as version 3; a recording of the tunnel has none and keeps versions 1 to 3.
+  Drag of the parts of the ready rocket at angle 0, recording (fast analysis): body 0.082 at every level (0.083) at Mach 2, 0.075 (0.076) at Mach 3; fins at Mach 2 0.174 `Draft`,
+  0.266 `Normal`, 0.242 `Fine` (0.230), at Mach 3 0.123, 0.180 and 0.198 (0.216). The fins are 1.2, 1.8 and 2.4 cells thick there with blunt edges; below 1.7 cells no number is shown for them, whatever the level
+  (`Fast::doubt_of_fins`). The base is never shown from here.
 * Over the picture: one bar at the bottom with pause and the common layers, the others in its menu; colour scales at the top right.
 * Bottom: timeline (scrub, keys, drag keys, copy/paste pose, loop length, play), and the section editor
   as a mode: pen, drag nodes and handles, insert/delete, auto-smooth, cut into two parts, NACA/.dat/SVG load.
@@ -559,7 +641,7 @@ tests on the card, which GitHub cannot run:
   reference areas are of different kinds. A full memory or a refused tunnel ends the comparison; a lost device still ends the program, because the window hangs on it.
 * Rockets (`analysis/rocket.rs`, `areas/rocket/`; `flight.rs` there is the page about the flight, `flown` keeps the last two flights).
   Motor and rail are `RocketParams::launch`, in metres and kilograms of the real one, so they take part in undo, files and comparisons but not in the mesh.
-  `areas/shock.rs`: `own` lets the supersonic page follow the rocket of the scene (`Case::of_rocket`), without fins, as the flow there is round.
+  `areas/shock/slice.rs`: `own` lets the supersonic page follow the rocket of the scene (`Case::of_rocket`), without fins, as the flow there is round.
   `RocketReport::of` takes microseconds and is made anew wherever it is needed, so nothing is kept or late.
   `summary` takes the place of the coefficients in the measurement panel. Large numbers and the verdict are at zero angle, the centre of pressure at the present one;
   the simulation gives normal force and centre in a small table beside them, never a drag. Fields are in centimetres; the ranges of the sliders follow each other, so that no

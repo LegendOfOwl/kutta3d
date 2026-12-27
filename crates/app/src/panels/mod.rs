@@ -16,6 +16,7 @@ mod scene;
 pub mod section_editor;
 mod solver;
 pub mod start;
+pub mod player;
 pub mod tape;
 
 use crate::shell::{app::Studio, theme};

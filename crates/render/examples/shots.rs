@@ -100,7 +100,7 @@ fn main() {
             ("body", &|v| v.body.show = true),
             ("body cp", &|v| (v.body.show, v.body.color) = (true, BodyColor::Cp)),
             ("body friction", &|v| (v.body.show, v.body.color) = (true, BodyColor::Friction)),
-            ("body friction, lines", &|v| v.body = Body { show: true, color: BodyColor::Friction, friction_lines: true }),
+            ("body friction, lines", &|v| v.body = Body { show: true, color: BodyColor::Friction, friction_lines: true, ..Default::default() }),
             ("3 slices", &|v| (v.slices.x.on, v.slices.y.on, v.slices.z.on) = (true, true, true)),
             ("smoke 300k", &|v| v.smoke.on = true),
             ("smoke 1M", &|v| (v.smoke.on, v.smoke.particles) = (true, 1_000_000)),
@@ -250,7 +250,7 @@ fn main() {
     });
     let rub = |v: &mut ViewSettings, color: BodyColor, friction_lines: bool| {
         off(v);
-        v.body = Body { show: true, color, friction_lines };
+        v.body = Body { show: true, color, friction_lines, ..Default::default() };
         v.palette = [Palette::Classic, Palette::RedBlue, Palette::Uniform][num("pal", 0.0) as usize % 3];
     };
     run("rub", cam(yaw, pitch, 0.6), None, &|v| rub(v, BodyColor::Friction, true));

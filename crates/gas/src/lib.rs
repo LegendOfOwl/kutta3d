@@ -8,6 +8,7 @@
 //! No friction, so no boundary layer, no real wake and no drag of a base. Measured against exact answers in
 //! `tests/exact.rs`.
 
+pub mod les;
 mod outline;
 mod picture;
 

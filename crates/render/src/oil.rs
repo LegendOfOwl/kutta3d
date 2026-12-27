@@ -108,7 +108,7 @@ mod tests {
         r.set_parts(&parts);
         let mut view = ViewSettings::default();
         (view.dye.on, view.vortices.on) = (false, false);
-        view.body = Body { show: true, color: BodyColor::Friction, friction_lines: true };
+        view.body = Body { show: true, color: BodyColor::Friction, friction_lines: true, ..Default::default() };
         let bind = |r: &mut Renderer, sim: &k3d_sim::Solver| {
             r.bind_fields(&Fields { domain, macro_view: sim.macro_view(), derived_view: sim.derived_view(), geo: sim.geo_buffer(), shear: Some(sim.shear_buffer()) });
             gpu.frame(r, &view, &world, 1.0);

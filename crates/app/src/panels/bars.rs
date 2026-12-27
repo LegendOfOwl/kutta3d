@@ -43,8 +43,8 @@ pub fn top(app: &mut Studio, ui: &mut Ui) {
     });
 }
 
-/// Without what belongs to the tunnel.
-pub fn small(app: &mut Studio, ui: &mut Ui) {
+/// Without what belongs to the tunnel. `more`: what the page puts to the left of the language.
+pub fn small(app: &mut Studio, ui: &mut Ui, more: impl FnOnce(&mut Studio, &mut Ui)) {
     let l = app.lang;
     ui.horizontal_centered(|ui| {
         let place = ui.scope(name).response.interact(Sense::click()).on_hover_text(l.t("Başlangıç ekranı", "Start screen")).on_hover_cursor(CursorIcon::PointingHand);
@@ -58,6 +58,8 @@ pub fn small(app: &mut Studio, ui: &mut Ui) {
             if theme::button(ui, l.t("English", "Türkçe")).clicked() {
                 app.set_language(l.other());
             }
+            ui.separator();
+            more(app, ui);
         });
     });
 }

@@ -17,14 +17,20 @@ const FIELDS: [Field; 7] =
 
 pub fn show(app: &mut Studio, ui: &mut Ui) {
     let l = app.lang;
-    if !app.engine.is_live() {
-        theme::note(ui, l.t("Kayıtta duman çizgileri ve yüzey basıncı vardır; öteki katmanlar canlı akışta görünür.", "A recording holds smoke lines and surface pressure; the other layers show in the live flow."));
+    let live = app.engine.is_live();
+    let has_cloud = app.engine.recorded_cloud();
+    if !live {
+        theme::note(ui, if has_cloud {
+            l.t("Kayıtta duman, duman çizgileri ve yüzey basıncı vardır; öteki katmanlar canlı akışta görünür.", "A recording holds smoke, smoke lines and surface pressure; the other layers show in the live flow.")
+        } else {
+            l.t("Bu kayıtta duman çizgileri ve yüzey basıncı vardır; öteki katmanlar canlı akışta görünür.", "This recording holds smoke lines and surface pressure; the other layers show in the live flow.")
+        });
     }
     let tunnel = app.engine.sim.as_ref().map(|s| k3d_render::world_box(s.domain()));
     let view = &mut app.engine.view;
     palette(view, ui, l);
     ui.separator();
-    vortices(view, ui, l);
+    ui.add_enabled_ui(live || has_cloud, |ui| vortices(view, ui, l, live));
     dye(view, ui, l);
     smoke(view, ui, l);
     streamlines(view, ui, l);
@@ -245,18 +251,21 @@ fn drops(app: &mut Studio, ui: &mut Ui) {
     app.aiming ^= follow;
 }
 
-fn vortices(view: &mut ViewSettings, ui: &mut Ui, l: Lang) {
+/// `live`: a recording holds the smoke alone, not what the other two kinds are made from.
+fn vortices(view: &mut ViewSettings, ui: &mut Ui, l: Lang, live: bool) {
     let v = &mut view.vortices;
     layer(ui, "vortices", l.t("Duman ve girdaplar", "Smoke and vortices"), &mut v.on, |ui| {
-        choices(
-            ui,
-            &mut v.mode,
-            &[
-                (VortexMode::Smoke, l.t("Duman", "Smoke")),
-                (VortexMode::Vapour, l.t("Girdap buharı", "Vapour")),
-                (VortexMode::Surface, l.t("Yüzey", "Surface")),
-            ],
-        );
+        if live {
+            choices(
+                ui,
+                &mut v.mode,
+                &[
+                    (VortexMode::Smoke, l.t("Duman", "Smoke")),
+                    (VortexMode::Vapour, l.t("Girdap buharı", "Vapour")),
+                    (VortexMode::Surface, l.t("Yüzey", "Surface")),
+                ],
+            );
+        }
         theme::slider(ui, l.t("Opaklık", "Opacity"), &mut v.opacity, 0.0..=1.0, PLAIN);
         if v.mode != VortexMode::Surface {
             theme::slider(ui, l.t("Renk", "Colour"), &mut v.tint, 0.0..=1.0, PLAIN);

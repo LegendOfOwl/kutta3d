@@ -9,6 +9,7 @@ use crate::{
     flow::{
         builder::Change,
         engine::{Deck, Engine},
+        fast::Show,
         gpu::Card,
         headless::{advance, pixels, wait_for_build},
         pair::Pair,
@@ -22,7 +23,7 @@ use crate::{
     text::Lang,
 };
 use k3d_geom::{presets, scene::Scene};
-use k3d_render::ViewSettings;
+use k3d_render::{Camera, Renderer, ViewSettings};
 use k3d_sim::gpu::Wanted;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -312,31 +313,32 @@ fn shoot(card: &Card, film: &Film, shot: &Shot, still: Option<f32>, out: &Path) 
 
 fn shoot_tape(card: &Card, film: &Film, shot: &Shot, path: &Path, still: Option<f32>, out: &Path) -> Result<(), String> {
     let (scene, extras) = files::open(path).map_err(|e| e.text(Lang::English).to_string())?;
-    let tape = extras.tape.ok_or("no recording")?;
-    let conditions = extras.setup.as_ref().map(Setup::conditions);
-    // The smallest tunnel, only until that of the recording is there.
-    let mut engine = Engine::new(&card.device, &card.queue, &card.adapter, Arc::new(scene), conditions, Some(1));
+    let tape = extras.tape.clone().ok_or("no recording")?;
     let [w, h] = film.size.map(|n| n & !1);
-    engine.render.resize(w, h);
-    wait_for_build(&mut engine)?;
-    engine.load_tape(tape.clone());
-    wait_for_build(&mut engine)?;
-    // The first picture places the walls and chooses the layers.
-    advance(&mut engine, 0)?;
-    patch_view(&mut engine.view, &shot.view)?;
     let mut keys = shot.camera.clone();
     keys.sort_by(|a, b| a.t.total_cmp(&b.t));
-    if keys.is_empty() {
-        keys.push(CameraKey::of(&engine.camera, 0.0));
-    }
-    let mut show = |t: f32| -> Result<Vec<u8>, String> {
-        engine.camera = camera_at(&keys, t, shot.ease).unwrap_or(engine.camera);
-        match &mut engine.deck {
-            Deck::Playing(p) => (p.at, p.running) = (t, false),
-            _ => return Err("the recording does not fit its scene".into()),
-        }
-        advance(&mut engine, 0)?;
-        pixels(&engine)
+    let look = |t: f32, now: Camera| camera_at(&keys, t, shot.ease).unwrap_or(now);
+    let mut show: Box<dyn FnMut(f32) -> Result<Vec<u8>, String>> = if tape.about.fast.is_some() {
+        let mut show = Show::new(&card.device, &card.queue, Renderer::new(&card.device, &card.queue), tape.clone()).ok_or("not of fast flow")?;
+        show.render().resize(w, h);
+        show.camera = show.look_from(show.camera.yaw, show.camera.pitch);
+        patch_view(&mut show.view, &shot.view)?;
+        Box::new(move |t| {
+            show.camera = look(t, show.camera);
+            show.picture(t)
+        })
+    } else {
+        let mut engine = tunnel_with(card, scene, &extras, &tape, [w, h])?;
+        patch_view(&mut engine.view, &shot.view)?;
+        Box::new(move |t| {
+            engine.camera = look(t, engine.camera);
+            match &mut engine.deck {
+                Deck::Playing(p) => (p.at, p.running) = (t, false),
+                _ => return Err("the recording does not fit its scene".into()),
+            }
+            advance(&mut engine, 0)?;
+            pixels(&engine)
+        })
     };
     if let Some(t) = still {
         let path = out.join(format!("{}_{t:.1}.png", shot.name));
@@ -353,6 +355,20 @@ fn shoot_tape(card: &Card, film: &Film, shot: &Shot, path: &Path, still: Option<
         Ok(status) if status.success() => Ok(()),
         _ => Err("ffmpeg failed".into()),
     }
+}
+
+/// The engine of the tunnel, playing a recording.
+fn tunnel_with(card: &Card, scene: Scene, extras: &Extras, tape: &Arc<Tape>, [w, h]: [u32; 2]) -> Result<Engine, String> {
+    let conditions = extras.setup.as_ref().map(Setup::conditions);
+    // The smallest tunnel, only until that of the recording is there.
+    let mut engine = Engine::new(&card.device, &card.queue, &card.adapter, Arc::new(scene), conditions, Some(1));
+    engine.render.resize(w, h);
+    wait_for_build(&mut engine)?;
+    engine.load_tape(tape.clone());
+    wait_for_build(&mut engine)?;
+    // The first picture places the walls and chooses the layers.
+    advance(&mut engine, 0)?;
+    Ok(engine)
 }
 
 /// Pixels between the two pictures of a comparison.
@@ -477,8 +493,8 @@ pub fn clean_up() {
     let _ = std::fs::remove_file(work_folder().join("tape.k3rec"));
 }
 
-/// Write a recording to the video file `path` as the engine shows it now. Its camera path is used if there is one.
-pub fn play(path: &Path, tape: &Tape, extras: &Extras, e: &Engine, card: &Wanted, l: Lang) -> Result<Child, String> {
+/// Write a recording to the video file `path` with these layers, seen from this camera. Its camera path is used if there is one.
+pub fn play(path: &Path, tape: &Tape, extras: &Extras, (view, camera): (&ViewSettings, &Camera), card: &Wanted, l: Lang) -> Result<Child, String> {
     let work = work_folder();
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let file = work.join("tape.k3rec");
@@ -487,8 +503,8 @@ pub fn play(path: &Path, tape: &Tape, extras: &Extras, e: &Engine, card: &Wanted
     let shot = Shot {
         name: path.file_stem().unwrap_or_default().to_string_lossy().into(),
         tape: Some(file),
-        view: serde_json::to_value(&e.view).map_err(|e| e.to_string())?,
-        camera: keys.unwrap_or_else(|| vec![CameraKey::of(&e.camera, 0.0)]),
+        view: serde_json::to_value(view).map_err(|e| e.to_string())?,
+        camera: keys.unwrap_or_else(|| vec![CameraKey::of(camera, 0.0)]),
         ..Default::default()
     };
     start(path, shot, card)

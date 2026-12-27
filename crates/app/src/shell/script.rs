@@ -7,7 +7,7 @@
 //! is being built or calculated any more), `click T`, `double T`, `move T`,
 //! `drag DX DY T`, `rdrag DX DY T`, `press T`, `release T`, `leave` (the pointer leaves the window),
 //! `wheel AMOUNT T`, `key [ctrl+][shift+]NAME`, `text ...`, `import FILE`, `save FILE`, `load PRESET` (without asking),
-//! `cells MILLIONS`, `record SECONDS MILLIONS` (cells), `save` with a name in `.k3rec` keeps that, `view JSON` (merged into the view settings), `camera YAW PITCH DIST`, `alpha DEG`,
+//! `cells MILLIONS`, `record SECONDS MILLIONS` (cells), `fast LEVEL SECONDS MACH ANGLE` (faster than sound; 0 seconds: only the page), `save` with a name in `.k3rec` keeps either, `view JSON` (merged into the view settings), `camera YAW PITCH DIST`, `alpha DEG`,
 //! `speed METRES_PER_SECOND` (of the real thing), `probe X Y Z` (velocity of the air there, m/s),
 //! `beside NAME` (compare with a preset, a file or, for `present`, a copy), `swap`, `sweep`, `aim` (the next click
 //! releases a particle), `state`, `perf S`, `idle S` (stop asking for frames, then print how many came anyway), `log S EVERY` (memory, speed and lift for S seconds), `lose` (destroy the GPU device), `full` (act as if the graphics memory were full),
@@ -27,6 +27,7 @@ use crate::{
 use k3d_core::{
     flow::{
         engine::{Deck, GpuEvent},
+        fast::Level,
         tape::EXTENSION,
     },
     project::{files, film},
@@ -64,6 +65,8 @@ enum Command {
     Load(String),
     Cells(u32),
     Record(f32, u32),
+    /// Flow faster than sound: level, seconds of the recording (0: only the page), Mach number, angle.
+    Fast(Level, f32, f64, f32),
     View(String),
     Camera([f32; 3]),
     Alpha(f32),
@@ -188,6 +191,13 @@ fn parse_line(line: &str) -> Option<Command> {
         "record" => {
             let (seconds, cells) = rest.split_once(' ')?;
             Command::Record(seconds.parse().ok()?, cells.parse().ok()?)
+        }
+        "fast" => {
+            let word = rest.split(' ').next()?;
+            let level = [("draft", Level::Draft), ("normal", Level::Normal), ("fine", Level::Fine)].into_iter().find(|l| l.0 == word)?.1;
+            let v: Vec<f64> = rest.split(' ').skip(1).filter_map(|v| v.parse().ok()).collect();
+            let [seconds, mach, alpha] = v.try_into().ok()?;
+            Command::Fast(level, seconds as f32, mach, alpha as f32)
         }
         "view" => Command::View(rest.into()),
         "camera" => {
@@ -361,8 +371,9 @@ fn start(script: &mut Script, app: &mut Studio, ctx: &Context, command: Command)
         Command::Text(text) => script.frames.push_back(vec![Event::Text(text)]),
         Command::Import(path) => app.import(path),
         Command::Record(seconds, cells) => app.record_flow(seconds, cells),
-        Command::Save(path) if files::extension(&path) == EXTENSION => match &app.engine.deck {
-            Deck::Playing(p) => app.write_tape(p.tape.clone(), path),
+        Command::Fast(level, seconds, mach, alpha) => areas::start_fast(app, level, seconds, mach, alpha),
+        Command::Save(path) if files::extension(&path) == EXTENSION => match app.shown_tape() {
+            Some(tape) => app.write_tape(tape, path),
             _ => script.fail("nothing is recorded".into()),
         },
         Command::Save(path) => {

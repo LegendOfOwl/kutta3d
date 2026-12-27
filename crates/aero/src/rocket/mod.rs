@@ -22,6 +22,8 @@
 //!   Velocities, DREV TM-9703, 1997, <https://archive.org/details/DTIC_ADA636861>: measurements in free flight.
 //! * [8] Syvertson and Dennis, A Second-Order Shock-Expansion Method Applicable to Bodies of Revolution Near Zero
 //!   Lift, NACA Report 1328, 1957, <https://ntrs.nasa.gov/citations/19930091011>: measurements in its tables.
+//! * [9] Stoney, Collection of Zero-Lift Drag Data on Bodies of Revolution From Free-Flight Investigations, NASA TR
+//!   R-100, 1961, <https://ntrs.nasa.gov/citations/19630004995>: flights of finned bodies through the speed of sound.
 //!
 //! SI units; angles in degrees in the interface. Lengths along the axis count from the tip of the
 //! nose. Coefficients are over the frontal area of the body.
