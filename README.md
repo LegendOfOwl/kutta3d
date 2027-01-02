@@ -1,5 +1,7 @@
 # Kutta 3D
 
+![Partially Successful](https://img.shields.io/badge/Partially%20Successful-FACC15?style=for-the-badge)
+
 A real-time 3D wind tunnel for the desktop. Build a wing or drop in a model, turn the angle of attack and watch the air.
 Rebuilt from scratch in Rust and wgpu, inspired by the 2D [kutta](https://github.com/crgimenes/kutta) by Cesar Gimenes.
 
