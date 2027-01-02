@@ -1,5 +1,7 @@
 # Kutta 3D
 
+![Yarı Başarılmış](https://img.shields.io/badge/Yar%C4%B1%20Ba%C5%9Far%C4%B1lm%C4%B1%C5%9F-FACC15?style=for-the-badge)
+
 Masaüstünde gerçek zamanlı çalışan üç boyutlu bir rüzgâr tüneli. Kanadı kur, hücum açısını çevir, uç girdaplarını izle.
 Cesar Gimenes'in iki boyutlu [kutta](https://github.com/crgimenes/kutta) projesinden yola çıkılarak Rust ve wgpu ile
 baştan yazıldı.
